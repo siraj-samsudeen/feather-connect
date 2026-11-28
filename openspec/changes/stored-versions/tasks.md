@@ -69,8 +69,13 @@
 - [x] 3.8.2 (added) inner: a block lists its added rows (migration `20261128T1700Z_record_block_added_rows`), so a version's records show as added, changed or deleted; the `fcon data` commands' read functions in `fcon_server.data.listing`
 - [x] 3.9 Concurrency: two seals of one partition serialize; seals of two partitions in opposite order do not deadlock; a commit number is never visible before a lower one; a crash (an exception) inside sealing leaves the version open and record state untouched
 - [x] 3.9.1 (added) inner: a slice whose labels change while it waits to seal still seals (its counter is read under its row lock)
-- [x] 3.10 Moves: a record read in another slice is a change there only, marked moved from its old slice; the old slice's snapshot drops it from that commit on (the snapshot's half comes with 3.11)
-- [ ] 3.11 The snapshot: reading a partition as of N from base and tail; compaction builds a base and swaps it whole without the sealing lock; a replaced base kept while a pin needs it; a lost or expired version, or a removed base, fails the read naming it
+- [x] 3.10 Moves: a record read in another slice is a change there only, marked moved from its old slice; the old slice's snapshot drops it from that commit on, and as of the commit before still has it (the snapshot's half: `test_snapshot.py`, moves)
+- [x] 3.11 The snapshot: reading a partition as of N from base and tail; compaction builds a base and swaps it whole without the sealing lock; a replaced base kept while a pin needs it; a lost or expired version, or a removed base, fails the read naming it
+- [x] 3.11.1 (added) inner: an earlier copy of a key that sealing left out of its block is not part of its slice as of that commit
+- [x] 3.11.2 (added) inner: a version or a base missing blocks fails the read naming it; a commit above the dataset's last, or below 0, is refused
+- [x] 3.11.3 (added) inner: of two compactions racing, the second to swap loses (changed by someone else) and its base is removed; a base still building is never read
+- [x] 3.11.4 (added) inner: `record_as_of` finds a record as of N across the dataset's slices, in its slice then; None when it was not in the dataset
+- [x] 3.11.5 (added) inner: a pin records who and why, is refused above the last commit, and removing it removes the replaced base only it needed
 - [x] 3.12 Lost versions: a sealed version whose blocks are gone is marked lost (`sealed → lost`); only the transitions of the state machine are allowed
 - [x] 3.13 Tenants: another tenant's dataset, versions and records are never read or written
 - [ ] 3.14 The `fcon data` commands' parsing, output and the error helper's messages (an unknown dataset, a line that is not a JSON object, a refused read, an as-of that is no longer kept)
