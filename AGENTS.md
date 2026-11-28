@@ -135,6 +135,10 @@ weekly as a report, the Windows and macOS tests do not block, Dependabot propose
     `CHECK`, never an enum; `text`, not `varchar(n)`; text keys `collate pg_c_utf8`, lists for
     people sorted `collate "und-x-icu"` in the query only; no "deleted" flag; long lists paged by
     key, never `OFFSET`; rows written through the store's helpers, which write the audit record.
+    The one exception is the bulk data rows that sealing and compaction write set-based (record
+    state, record and snapshot blocks): stamped through `tx.stamp()`, audited once per sealed
+    version (ADR 0022). Record state's last-changed version is a plain id, unindexed, so its
+    updates stay HOT (ADR 0020). Checked by review.
 15. Migrations expand, then contract: a migration only adds (tables, columns that are optional or
     have a default); removing or renaming waits for a later release; a migration that ran is never
     edited. The code review checks every migration against this.
