@@ -225,7 +225,10 @@ it, never with newer state. Compaction builds a new base as of a sealed commit, 
 transactions, without the sealing lock, then swaps it in by marking the new base current and
 the old one replaced in one short transaction (`row_version` guards a race of two compactions).
 A replaced base is removed only when no pin in `fcon.snapshot_pin` needs it. A partition with no
-base yet starts from empty at N = 0.
+base yet starts from empty at N = 0. Bases are kept as rows with their state: a replaced base
+names the base and commit that replaced it, and a removed one is `expired` (its blocks deleted,
+its row kept), so a read whose newest base at or below N expired fails naming it; the audit log is
+never looked up.
 
 ### 10. Partitions: canonical values, UTC bounds, names made when shown
 
