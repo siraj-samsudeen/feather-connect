@@ -425,3 +425,92 @@ def only_administrator(reason: str) -> Problem:
     return Problem(
         Level.ERROR, reason, ("Make another user an administrator: fcon users set-role <name> administrator",)
     )
+
+
+# -- stored data (fcon data) ---------------------------------------------
+
+_JSON_LINES = "Give a JSON-lines file: one JSON object a line, in UTF-8."
+_READ_HELP = "For every option: fcon data read --help"
+
+
+def no_such_dataset(name: str) -> Problem:
+    """The problem when the catalog has no dataset of that full name."""
+    return Problem(Level.ERROR, f"the catalog has no dataset {name}.", ("Check the dataset's full name.",))
+
+
+def file_unreadable(path: str, reason: str) -> Problem:
+    """The problem when the records' file cannot be opened or is not UTF-8 text."""
+    return Problem(Level.ERROR, f"cannot read {path}: {reason}.", (_JSON_LINES,))
+
+
+def line_not_an_object(path: str, number: int) -> Problem:
+    """The problem when a line of the records' file is not one JSON object."""
+    return Problem(Level.ERROR, f"line {number} of {path} is not a JSON object.", (_JSON_LINES,))
+
+
+def record_not_readable(path: str, number: int, reason: str) -> Problem:
+    """The problem when the record on a line lacks its key or a field its slice comes from."""
+    return Problem(
+        Level.ERROR,
+        f"line {number} of {path} cannot be read into the dataset: {reason}.",
+        ("Check the record against --key and --by.",),
+    )
+
+
+def option_not_readable(message: str) -> Problem:
+    """The problem when `--by`, `--time-zone` or `--slice` cannot be read; `message` names the part."""
+    return Problem(Level.ERROR, f"{message}.", (_READ_HELP,))
+
+
+def complete_needs_slices() -> Problem:
+    """The problem when `--complete` names no slice."""
+    return Problem(
+        Level.ERROR,
+        "--complete needs the slices it reads in full.",
+        ("Name each with --slice, such as --slice shop=12,day=2026-10-18",),
+    )
+
+
+def slices_need_complete() -> Problem:
+    """The problem when `--slice` is given without `--complete`."""
+    return Problem(
+        Level.ERROR,
+        "--slice names a slice read in full, so it needs --complete.",
+        ("Add --complete, or leave out --slice for a read of changes only.",),
+    )
+
+
+def slice_read_already(slice_name: str, version_id: object) -> Problem:
+    """The problem when another read of the slice is open (stored-versions, decision 5)."""
+    return Problem(
+        Level.ERROR,
+        f'the slice "{slice_name}" is being read already (open version {version_id}); nothing was stored.',
+        ("Wait for that read to end, then run this one again.",),
+    )
+
+
+def slice_would_be_emptied(slice_name: str) -> Problem:
+    """The problem when a complete read returned nothing for a slice that may not be emptied (R3.9)."""
+    return Problem(
+        Level.ERROR,
+        f'the read returned no records for the slice "{slice_name}", which would empty it; nothing was stored.',
+        ("If the source really has none, read it again with --allow-empty; else check the source.",),
+    )
+
+
+def no_such_record(dataset: str, key: str) -> Problem:
+    """The problem when the dataset never had a record of that key."""
+    return Problem(
+        Level.ERROR,
+        f"the dataset {dataset} has no record {key}.",
+        ("Check the key: the value of the dataset's key field, such as 1002.",),
+    )
+
+
+def record_not_kept(key: str, commit: int, reason: str) -> Problem:
+    """The problem when a record cannot be shown exactly as of a commit; `reason` names what is not kept."""
+    return Problem(
+        Level.ERROR,
+        f"cannot show record {key} as of commit {commit}: {reason}.",
+        ("Pick a commit the dataset has reached and still keeps: fcon data versions <dataset> lists them.",),
+    )

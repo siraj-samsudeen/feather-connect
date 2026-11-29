@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
+from fcon_cli import data as data_commands
 from fcon_cli import problems
 from fcon_cli import users as user_commands
 from fcon_cli.db import show_status, upgrade_database
@@ -83,7 +84,53 @@ def _parser() -> argparse.ArgumentParser:
     set_role = users_commands.add_parser("set-role", help="give a user another role, from their next page")
     set_role.add_argument("name", help="the user's name")
     set_role.add_argument("role", choices=[r.value for r in Role], help="the new role")
+    _add_data_commands(commands)
     return parser
+
+
+def _add_data_commands(commands: Any) -> None:
+    """The `fcon data read|versions|record` commands (stored-versions, design decision 12)."""
+    data = commands.add_parser("data", help="read records into a dataset, list its versions, follow a record")
+    data_commands = data.add_subparsers(dest="data_command", required=True, metavar="command")
+    read = data_commands.add_parser("read", help="read a JSON-lines file into the dataset as one read")
+    read.add_argument("dataset", help="the dataset's full name in the catalog")
+    read.add_argument("file", type=Path, help="the records: one JSON object a line")
+    read.add_argument("--key", required=True, help="the field that identifies a record")
+    read.add_argument(
+        "--by", default="", help="the slices, in order: shop, day:ordered_at, month:ordered_at, bucket:32"
+    )
+    read.add_argument("--time-zone", default="UTC", help="the zone days and months are in (default UTC)")
+    read.add_argument("--fields", help="the fields a record's fingerprint covers, comma-separated (default all)")
+    read.add_argument("--complete", action="store_true", help="a complete read of the slices named by --slice")
+    read.add_argument(
+        "--slice", action="append", default=[], help="a slice read in full, such as shop=12,day=2026-10-18"
+    )
+    read.add_argument("--allow-empty", action="store_true", help="a complete read may empty a slice")
+    versions = data_commands.add_parser("versions", help="list the dataset's slices and their versions")
+    versions.add_argument("dataset", help="the dataset's full name in the catalog")
+    versions.add_argument("--records", action="store_true", help="each version's records, under it")
+    record = data_commands.add_parser("record", help="follow one record by its key")
+    record.add_argument("dataset", help="the dataset's full name in the catalog")
+    record.add_argument("key", help="the record's key")
+    record.add_argument("--as-of", type=int, metavar="N", help="the record as it was at commit N")
+
+
+def _data_command(args: argparse.Namespace) -> None:
+    """Run the `fcon data` command in `args` against the database the settings name."""
+    settings = load_database_settings(os.environ, Path.cwd())
+    data_commands.printable(sys.stdout)
+    if args.data_command == "versions":
+        data_commands.versions(settings, args.dataset, sys.stdout, with_records=args.records)
+        return
+    if args.data_command == "record":
+        data_commands.record(settings, args.dataset, args.key, sys.stdout, args.as_of)
+        return
+    fields = tuple(name.strip() for name in args.fields.split(",")) if args.fields else None
+    options = data_commands.ReadOptions(
+        args.dataset, args.file, args.key, args.by, args.time_zone, fields, tuple(args.slice), args.complete,
+        args.allow_empty,
+    )  # fmt: skip
+    data_commands.read(settings, options, sys.stdout)
 
 
 def _users_command(args: argparse.Namespace) -> None:
@@ -127,6 +174,9 @@ def main(
             return 0
         if args.command == "users":
             _users_command(args)
+            return 0
+        if args.command == "data":
+            _data_command(args)
             return 0
         settings = load_settings(os.environ, Path.cwd(), host=args.host, port=args.port)
         configure_logging(settings.log_format, sys.stderr)

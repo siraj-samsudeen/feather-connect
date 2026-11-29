@@ -1,0 +1,465 @@
+"""Tests of `fcon data read`, `fcon data versions` and `fcon data record` (stored-versions, design decision 12).
+
+Each test has an upgraded database of its own, named by FCON_DATABASE_URL, with one dataset of orders in the catalog
+(on a stand-in catalog table while issue 34's is not there). Every refusal goes through the error helper, exit code 2.
+"""
+
+import io
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from uuid import UUID
+
+import psycopg
+import pytest
+
+from fcon_cli.data import printable
+from fcon_cli.main import main
+from fcon_server.data.partitions import parse_scheme
+from fcon_server.data.reading import BLOCK_SIZE, start_read
+from fcon_server.data.versions import Dataset
+from fcon_server.store.clock import SystemClock
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.migrate import upgrade
+from fcon_server.store.pool import OneConnectionEach
+from fcon_server.store.transaction import Store
+
+pytestmark = pytest.mark.database
+
+DATASET = "shop-flows.orders"
+STAND_IN = (
+    "CREATE TABLE fcon.catalog_entry ("
+    " tenant_id text NOT NULL, id uuid NOT NULL, kind text NOT NULL, name text NOT NULL,"
+    " PRIMARY KEY (tenant_id, id))"
+)
+BY_SHOP_AND_DAY = ("--key", "order_id", "--by", "shop,day:ordered_at")
+SHOP_12_ON_18_OCT = "Shop 12 · 18 Oct 2026"
+SHOP_12_SLICE = "shop=12,day=2026-10-18"
+
+
+@pytest.fixture
+def database(empty_database_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[str]:
+    """An upgraded database of the test's own holding the dataset `DATASET`, named by FCON_DATABASE_URL; no .env."""
+    upgrade(empty_database_url, SystemClock())
+    with psycopg.connect(empty_database_url, autocommit=True) as connection:
+        connection.execute(STAND_IN)
+        connection.execute(
+            "INSERT INTO fcon.catalog_entry VALUES ('default', gen_random_uuid(), 'dataset', %s)", (DATASET,)
+        )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FCON_DATABASE_URL", empty_database_url)
+    yield empty_database_url
+
+
+def an_order(order_id: int, amount: str = "10.00", day: str = "2026-10-18") -> str:
+    """One order as a JSON line; the amount written as given, so 10.00 keeps its places."""
+    return f'{{"order_id": {order_id}, "shop": 12, "ordered_at": "{day}T09:30:00Z", "amount": {amount}}}'
+
+
+def a_file(tmp_path: Path, *lines: str) -> str:
+    """A JSON-lines file holding `lines`, one a line."""
+    path = tmp_path / f"orders-{len(list(tmp_path.iterdir()))}.jsonl"
+    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    return str(path)
+
+
+def fcon(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
+    """Runs `fcon` with `argv`; gives its exit code, stdout and stderr."""
+    code = main(list(argv))
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def read(capsys: pytest.CaptureFixture[str], tmp_path: Path, *lines: str, extra: tuple[str, ...] = ()) -> str:
+    """`fcon data read` of `lines` into the dataset by shop and day, which must end well; gives its output."""
+    code, out, err = fcon(capsys, "data", "read", DATASET, a_file(tmp_path, *lines), *BY_SHOP_AND_DAY, *extra)
+    assert code == 0, err
+    return out
+
+
+# -- fcon data read ---------------------------------------------------------
+
+
+def test_a_first_read_says_its_version_was_sealed(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    out = read(capsys, tmp_path, an_order(1001), an_order(1002), an_order(1003))
+
+    assert out.splitlines() == [
+        (
+            f'sealed version 1 of "{SHOP_12_ON_18_OCT}" (commit 1, changes only):'
+            " 3 read, 3 added, 0 changed, 0 deleted, 0 unchanged"
+        )
+    ]
+
+
+# -- fcon data versions -----------------------------------------------------
+
+
+def test_versions_lists_each_slice_with_its_versions(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    read(capsys, tmp_path, an_order(1001), an_order(1002))
+    read(capsys, tmp_path, an_order(1001), an_order(1002, amount="11.00"))
+
+    code, out, _ = fcon(capsys, "data", "versions", DATASET)
+
+    assert (code, out.splitlines()) == (
+        0,
+        [
+            SHOP_12_ON_18_OCT,
+            "  version 1  commit 1  changes only  2 read, 2 added, 0 changed, 0 deleted, 0 unchanged",
+            "  version 2  commit 2  changes only  2 read, 0 added, 1 changed, 0 deleted, 1 unchanged",
+        ],
+    )
+
+
+def test_versions_with_records_lists_what_each_version_changed(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001), an_order(1002))
+    read(capsys, tmp_path, an_order(1001), an_order(1002, amount="11.00"))
+
+    _, out, _ = fcon(capsys, "data", "versions", DATASET, "--records")
+
+    assert [line for line in out.splitlines() if line.startswith("    ")] == [
+        "    1001 added",
+        "    1002 added",
+        "    1002 changed",
+    ]
+
+
+def test_a_slice_whose_only_read_was_refused_has_no_versions(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    fcon(capsys, "data", "read", DATASET, a_file(tmp_path), *BY_SHOP_AND_DAY, "--complete", "--slice", SHOP_12_SLICE)
+
+    _, out, _ = fcon(capsys, "data", "versions", DATASET)
+
+    assert out.splitlines() == [SHOP_12_ON_18_OCT, "  no versions"]
+
+
+def test_a_dataset_never_read_has_no_slices_yet(database: str, capsys: pytest.CaptureFixture[str]):
+    _, out, _ = fcon(capsys, "data", "versions", DATASET)
+
+    assert out.splitlines() == [f"no slices yet: nothing has been read into {DATASET}."]
+
+
+# -- fcon data record -------------------------------------------------------
+
+
+def test_following_a_record_shows_its_slice_its_last_change_and_its_fields(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001), an_order(1002))
+    read(capsys, tmp_path, an_order(1002, amount="12.00"))
+
+    code, out, _ = fcon(capsys, "data", "record", DATASET, "1002")
+
+    assert (code, out.splitlines()) == (
+        0,
+        [
+            "record 1002",
+            f"slice: {SHOP_12_ON_18_OCT}",
+            "last changed by: version 2 (commit 2)",
+            "at the source: present",
+            "  amount: 12.00",
+            "  order_id: 1002",
+            "  ordered_at: 2026-10-18T09:30:00Z",
+            "  shop: 12",
+        ],
+    )
+
+
+def test_a_record_a_complete_read_left_out_was_removed_at_the_source(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001), an_order(1002))
+    read(capsys, tmp_path, an_order(1001), extra=("--complete", "--slice", SHOP_12_SLICE))
+
+    _, out, _ = fcon(capsys, "data", "record", DATASET, "1002")
+
+    assert "at the source: removed" in out.splitlines()
+
+
+def test_a_key_the_dataset_never_had_is_refused(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    read(capsys, tmp_path, an_order(1001))
+
+    code, _, err = fcon(capsys, "data", "record", DATASET, "1009")
+
+    assert (code, err.splitlines()[0]) == (2, f"error: the dataset {DATASET} has no record 1009.")
+
+
+def test_following_a_record_of_a_dataset_never_read_is_refused(database: str, capsys: pytest.CaptureFixture[str]):
+    code, _, err = fcon(capsys, "data", "record", DATASET, "1001")
+
+    assert (code, err.splitlines()[0]) == (2, f"error: the dataset {DATASET} has no record 1001.")
+
+
+# -- what a read refuses ----------------------------------------------------
+
+
+def first_error(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
+    """Runs `fcon` with `argv`; gives its exit code and the first line it said on stderr."""
+    code, _, err = fcon(capsys, *argv)
+    return code, err.splitlines()[0]
+
+
+def test_a_dataset_the_catalog_does_not_have_is_refused(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    refused = first_error(capsys, "data", "read", "shop-flows.returns", a_file(tmp_path, an_order(1001)), "--key", "id")
+
+    assert refused == (2, "error: the catalog has no dataset shop-flows.returns.")
+
+
+@pytest.mark.parametrize("line", ["[1, 2]", "{not json"], ids=["a-list", "not-json"])
+def test_a_line_that_is_not_a_json_object_is_refused_by_its_number(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path, line: str
+):
+    path = a_file(tmp_path, an_order(1001), "", line)
+
+    refused = first_error(capsys, "data", "read", DATASET, path, *BY_SHOP_AND_DAY)
+
+    assert refused == (2, f"error: line 3 of {path} is not a JSON object.")
+
+
+def test_a_file_that_cannot_be_read_is_refused(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    missing = str(tmp_path / "missing.jsonl")
+
+    code, message = first_error(capsys, "data", "read", DATASET, missing, *BY_SHOP_AND_DAY)
+
+    assert (code, message.startswith(f"error: cannot read {missing}: ")) == (2, True)
+
+
+def test_a_file_that_is_not_utf8_is_refused(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    path = tmp_path / "latin.jsonl"
+    path.write_bytes('{"order_id": 1, "name": "Ç"}\n'.encode("latin-1"))
+
+    code, message = first_error(capsys, "data", "read", DATASET, str(path), *BY_SHOP_AND_DAY)
+
+    assert (code, message.startswith(f"error: cannot read {path}: ")) == (2, True)
+
+
+def test_a_record_without_a_field_its_slice_comes_from_is_refused_by_its_line(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    path = a_file(tmp_path, an_order(1001), '{"order_id": 1002, "shop": 12}')
+
+    code, message = first_error(capsys, "data", "read", DATASET, path, *BY_SHOP_AND_DAY)
+
+    assert (code, message.startswith(f"error: line 2 of {path} cannot be read into the dataset: ")) == (2, True)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [("--by", "week:ordered_at"), ("--time-zone", "Mars/Olympus"), ("--slice", "shop=12", "--complete")],
+    ids=["by", "time-zone", "slice"],
+)
+def test_an_option_that_cannot_be_read_is_refused_naming_it(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path, options: tuple[str, ...]
+):
+    path = a_file(tmp_path, an_order(1001))
+
+    code, message = first_error(capsys, "data", "read", DATASET, path, *BY_SHOP_AND_DAY, *options)
+
+    assert (code, message.startswith(f"error: {options[0]}: ")) == (2, True)
+
+
+def test_a_complete_read_needs_its_slices(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    refused = first_error(capsys, "data", "read", DATASET, a_file(tmp_path), *BY_SHOP_AND_DAY, "--complete")
+
+    assert refused == (2, "error: --complete needs the slices it reads in full.")
+
+
+def test_a_slice_needs_a_complete_read(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    path = a_file(tmp_path)
+
+    refused = first_error(capsys, "data", "read", DATASET, path, *BY_SHOP_AND_DAY, "--slice", SHOP_12_SLICE)
+
+    assert refused == (2, "error: --slice names a slice read in full, so it needs --complete.")
+
+
+def test_an_empty_complete_read_is_refused_saying_it_would_empty_the_slice(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+
+    refused = first_error(
+        capsys, "data", "read", DATASET, a_file(tmp_path), *BY_SHOP_AND_DAY, "--complete", "--slice", SHOP_12_SLICE
+    )
+
+    assert refused == (
+        2,
+        (
+            f'error: the read returned no records for the slice "{SHOP_12_ON_18_OCT}", which would empty it;'
+            " nothing was stored."
+        ),
+    )
+
+
+def test_a_refused_empty_read_leaves_the_slice_free_for_the_next(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    complete = ("--complete", "--slice", SHOP_12_SLICE)
+    read(capsys, tmp_path, an_order(1001))
+    fcon(capsys, "data", "read", DATASET, a_file(tmp_path), *BY_SHOP_AND_DAY, *complete)
+
+    out = read(capsys, tmp_path, extra=(*complete, "--allow-empty"))
+
+    assert out.startswith(f'sealed version 2 of "{SHOP_12_ON_18_OCT}" (commit 2, complete): 0 read, 0 added')
+
+
+def test_a_read_that_changes_nothing_says_so(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    read(capsys, tmp_path, an_order(1001))
+
+    out = read(capsys, tmp_path, an_order(1001))
+
+    assert out.splitlines() == [f'nothing changed in "{SHOP_12_ON_18_OCT}": 1 read, 1 unchanged; no version stored']
+
+
+def test_a_record_shows_a_decimal_with_its_places(database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path):
+    read(capsys, tmp_path, an_order(1001, amount="12.50"))
+
+    _, out, _ = fcon(capsys, "data", "record", DATASET, "1001")
+
+    assert "  amount: 12.50" in out.splitlines()
+
+
+def test_a_record_shows_a_value_that_is_not_text_as_json(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, '{"order_id": 1001, "shop": 12, "ordered_at": "2026-10-18T09:30:00Z", "paid": true}')
+
+    _, out, _ = fcon(capsys, "data", "record", DATASET, "1001")
+
+    assert "  paid: true" in out.splitlines()
+
+
+def test_the_fingerprint_covers_only_the_fields_given(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    shape = ("--fields", "order_id,amount")
+    read(capsys, tmp_path, an_order(1001), extra=shape)
+
+    out = read(capsys, tmp_path, an_order(1001).replace("09:30", "10:45"), extra=shape)
+
+    assert out.startswith("nothing changed")
+
+
+# -- the console ------------------------------------------------------------
+
+
+def test_a_console_that_cannot_print_a_slice_name_prints_a_stand_in():
+    console = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+
+    printable(console)
+    console.write(SHOP_12_ON_18_OCT)
+    console.flush()
+
+    assert console.buffer.getvalue() == b"Shop 12 ? 18 Oct 2026"  # type: ignore[attr-defined]
+
+
+# -- a slice read already ---------------------------------------------------
+
+
+@pytest.fixture
+def open_read(database: str) -> None:
+    """Another read of the slice of shop 12 on 18 Oct 2026, open: as a worker leaves it mid-read."""
+    with psycopg.connect(database) as connection:
+        found = connection.execute("SELECT id FROM fcon.catalog_entry WHERE name = %s", (DATASET,)).fetchone()
+    assert found is not None
+    dataset_id: UUID = found[0]
+    store = Store(OneConnectionEach(database, "test"), SystemClock(), new_id)
+    context = Context(tenant_id="default", actor="system:test", request_id="test")
+    dataset = Dataset(dataset_id, "order_id", parse_scheme("shop,day:ordered_at"))
+    start_read(store, context, dataset).add([json.loads(an_order(1001))])
+
+
+@pytest.mark.usefixtures("open_read")
+@pytest.mark.parametrize("extra", [(), ("--complete", "--slice", SHOP_12_SLICE)], ids=["changes-only", "complete"])
+def test_a_read_of_a_slice_read_already_is_refused_naming_it(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, extra: tuple[str, ...]
+):
+    path = a_file(tmp_path, an_order(1002))
+
+    code, message = first_error(capsys, "data", "read", DATASET, path, *BY_SHOP_AND_DAY, *extra)
+
+    assert (code, message.startswith(f'error: the slice "{SHOP_12_ON_18_OCT}" is being read already')) == (2, True)
+
+
+@pytest.mark.usefixtures("open_read")
+def test_a_read_refused_after_its_first_block_leaves_none_of_its_own_open(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    other_day = an_order(1003, day="2026-10-19")
+    first_block = [an_order(order_id, day="2026-10-19") for order_id in range(1, BLOCK_SIZE + 1)]
+    fcon(capsys, "data", "read", DATASET, a_file(tmp_path, *first_block, an_order(1002)), *BY_SHOP_AND_DAY)
+
+    out = read(capsys, tmp_path, other_day)
+
+    assert out.startswith('sealed version 1 of "Shop 12 · 19 Oct 2026"')
+
+
+# -- fcon data record --as-of -----------------------------------------------
+
+
+def test_a_record_as_of_a_commit_shows_its_fields_then(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001), an_order(1002))
+    read(capsys, tmp_path, an_order(1002, amount="12.00"))
+
+    code, out, _ = fcon(capsys, "data", "record", DATASET, "1002", "--as-of", "1")
+
+    assert (code, out.splitlines()) == (
+        0,
+        [
+            "record 1002",
+            "as of commit 1",
+            f"slice: {SHOP_12_ON_18_OCT}",
+            "  amount: 10.00",
+            "  order_id: 1002",
+            "  ordered_at: 2026-10-18T09:30:00Z",
+            "  shop: 12",
+        ],
+    )
+
+
+def test_a_record_not_in_the_dataset_at_a_commit_says_so(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+    read(capsys, tmp_path, an_order(1002))
+
+    code, out, _ = fcon(capsys, "data", "record", DATASET, "1002", "--as-of", "1")
+
+    assert (code, out.splitlines()) == (0, ["record 1002", "not in the dataset as of commit 1"])
+
+
+def test_a_commit_the_dataset_has_not_reached_is_refused(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+
+    code, message = first_error(capsys, "data", "record", DATASET, "1001", "--as-of", "5")
+
+    assert (code, message.startswith("error: cannot show record 1001 as of commit 5: ")) == (2, True)
+
+
+def test_a_commit_whose_versions_are_no_longer_kept_is_refused(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+    with psycopg.connect(database) as connection:
+        connection.execute("DELETE FROM fcon.record_block")
+
+    code, message = first_error(capsys, "data", "record", DATASET, "1001", "--as-of", "1")
+
+    assert (code, message.startswith("error: cannot show record 1001 as of commit 1: ")) == (2, True)
+
+
+def test_a_stream_that_is_not_a_console_prints_a_slice_name_as_it_is():
+    stream = io.StringIO()
+
+    printable(stream)
+    stream.write(SHOP_12_ON_18_OCT)
+
+    assert stream.getvalue() == SHOP_12_ON_18_OCT

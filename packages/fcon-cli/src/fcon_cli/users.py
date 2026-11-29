@@ -63,7 +63,7 @@ def _caller() -> Caller:
     return Caller(context, Role.ADMINISTRATOR)
 
 
-def _store(settings: DatabaseSettings) -> Store:
+def command_store(settings: DatabaseSettings) -> Store:
     """The store on the app's address; raises ProblemError when the database is not ready for a command."""
     check = diagnose_database(settings.database_url)
     if check.problem is not None:
@@ -83,7 +83,7 @@ def add(  # noqa: PLR0913  # the command's own arguments, plus where it reads an
 
     Raises ProblemError when the database is not ready, no password is given, or the name or password is refused.
     """
-    store = _store(settings)
+    store = command_store(settings)
     password = read_password(stdin)
     try:
         added = add_user(store, _caller(), NewUser(name, password, role, display_name))
@@ -103,7 +103,7 @@ HEADINGS = ("NAME", "ROLE", "STATE", "DISPLAY NAME")
 
 def show_list(settings: DatabaseSettings, out: TextIO) -> None:
     """Print the users on `out` as a table of name, role, state and display name."""
-    listed = list_users(_store(settings), _caller())
+    listed = list_users(command_store(settings), _caller())
     if not listed:
         print("no users yet.", file=out)
         return
@@ -127,7 +127,7 @@ def _refusals() -> Generator[None]:
 
 def disable(settings: DatabaseSettings, name: str, out: TextIO) -> None:
     """Disable the user `name`, ending every session of theirs, and say on `out` whether that changed anything."""
-    store = _store(settings)
+    store = command_store(settings)
     with _refusals():
         changed = disable_user(store, SystemClock(), _caller(), name)
     name = normal_name(name)
@@ -139,7 +139,7 @@ def disable(settings: DatabaseSettings, name: str, out: TextIO) -> None:
 
 def enable(settings: DatabaseSettings, name: str, out: TextIO) -> None:
     """Let the disabled user `name` sign in again, and say on `out` whether that changed anything."""
-    store = _store(settings)
+    store = command_store(settings)
     with _refusals():
         changed = enable_user(store, _caller(), name)
     name = normal_name(name)
@@ -148,7 +148,7 @@ def enable(settings: DatabaseSettings, name: str, out: TextIO) -> None:
 
 def change_role(settings: DatabaseSettings, name: str, role: Role, out: TextIO) -> None:
     """Give the user `name` the role `role`, and say on `out` whether that changed anything."""
-    store = _store(settings)
+    store = command_store(settings)
     with _refusals():
         changed = set_role(store, _caller(), name, role)
     name = normal_name(name)
