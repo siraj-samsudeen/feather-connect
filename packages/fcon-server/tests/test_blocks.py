@@ -17,12 +17,14 @@ import pytest
 from fcon_server.data.blocks import (
     DELETED,
     ENCRYPTED,
+    FINGERPRINT,
     FORMAT,
     MOVED_FROM,
     PERSON,
     PERSON_KEY,
     BlockFormatError,
     BlockRecord,
+    decode_fingerprints,
     decode_keys,
     decode_records,
     encode_keys,
@@ -121,6 +123,33 @@ def test_a_block_has_the_hubs_columns_beside_the_fields():
         [False, False, True],
         [None, str(OLD_SLICE), None],
     )
+
+
+def test_a_records_fingerprint_comes_back_with_it():
+    record = BlockRecord({"order_id": 1001}, fingerprint=bytes(range(32)))
+
+    assert decode_records(encode_records([record])) == [record]
+
+
+def test_the_fingerprint_is_a_32_byte_hub_column():
+    field = parquet(encode_records(ORDERS)).schema.field(FINGERPRINT)
+
+    assert field.type == pa.binary(32)
+
+
+def test_a_blocks_keys_and_fingerprints_are_read_without_the_other_fields():
+    records = [
+        BlockRecord({"order_id": 1001, "note": "a"}, fingerprint=bytes(32)),
+        BlockRecord({"order_id": 1002, "note": "b"}, fingerprint=bytes(range(32))),
+    ]
+
+    assert decode_fingerprints(encode_records(records), "order_id") == [(1001, bytes(32)), (1002, bytes(range(32)))]
+
+
+def test_a_key_kept_as_json_text_is_read_back_as_it_went_in():
+    records = [BlockRecord({"ref": 12}, fingerprint=bytes(32)), BlockRecord({"ref": "A-12"}, fingerprint=bytes(32))]
+
+    assert [key for key, _ in decode_fingerprints(encode_records(records), "ref")] == [12, "A-12"]
 
 
 def test_an_empty_block_comes_back_empty():

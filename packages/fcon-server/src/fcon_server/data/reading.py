@@ -23,7 +23,7 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 
 from fcon_server.data import sealing
-from fcon_server.data.blocks import BlockRecord, decode_records, encode_keys, encode_records
+from fcon_server.data.blocks import BlockRecord, decode_fingerprints, encode_keys, encode_records
 from fcon_server.data.partitions import Partition, Values, business_name, ensure_partition, slice_values, values_key
 from fcon_server.data.versions import (
     VERSION_COLUMNS,
@@ -250,8 +250,8 @@ class Read:
         for block in stored_blocks(tx, [version.id for version in versions]):
             self._blocks = max(self._blocks, block.number)
             if block.kind == "records":
-                records = decode_records(block.data)
-                self._candidates |= {record_key(record.fields, self._dataset.key_field) for record in records}
+                keys = decode_fingerprints(block.data, self._dataset.key_field)
+                self._candidates |= {str(key) for key, _ in keys}
 
     def _open_version(self, tx: Transaction, partition: Partition, kind: VersionKind) -> VersionRow:
         """Opens a version of the slice for this read: its read lock, with a lease and the read's start.
@@ -312,7 +312,8 @@ class Read:
                 part.unchanged += 1
                 continue
             new_candidates.add(row.key)
-            part.candidates.append(BlockRecord(dict(row.fields), moved_from=_moved_from(state, partition_id)))
+            moved_from = _moved_from(state, partition_id)
+            part.candidates.append(BlockRecord(dict(row.fields), moved_from=moved_from, fingerprint=row.fingerprint))
         return new_candidates
 
     def _new_blocks(self, part: _SliceOfBlock) -> list[NewBlock]:

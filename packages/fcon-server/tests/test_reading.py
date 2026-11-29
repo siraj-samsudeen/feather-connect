@@ -10,9 +10,10 @@ from uuid import UUID
 
 import pytest
 
+from fcon_server.data.blocks import BlockRecord, decode_records
 from fcon_server.data.partitions import Field, Scheme, Values
 from fcon_server.data.reading import ReadSettings, resume_read, start_read
-from fcon_server.data.versions import Counts, Dataset, ReadInProgressError
+from fcon_server.data.versions import Counts, Dataset, ReadInProgressError, record_fingerprint
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
@@ -85,6 +86,23 @@ def block_numbers(store: Store, tenant: Context, read_id: UUID) -> list[int]:
             {"read_id": read_id},
         )
     return [row.number for row in rows]
+
+
+@dataclass(frozen=True)
+class BlockData:
+    data: bytes
+
+
+def records_of_read(store: Store, tenant: Context, read_id: UUID) -> list[BlockRecord]:
+    with store.transaction(tenant) as tx:
+        rows = tx.fetch_all(
+            BlockData,
+            "SELECT b.data FROM fcon.record_block b WHERE b.tenant_id = %(tenant_id)s AND b.kind = 'records'"
+            " AND b.version_id IN (SELECT v.id FROM fcon.version v WHERE v.tenant_id = %(tenant_id)s"
+            " AND v.read_id = %(read_id)s) ORDER BY b.number",
+            {"read_id": read_id},
+        )
+    return [record for row in rows for record in decode_records(row.data)]
 
 
 @pytest.fixture
@@ -197,6 +215,16 @@ def test_a_record_unchanged_at_read_time_is_written_in_no_block(store: Store, te
     read.add([an_order(1001)])
 
     assert blocks_of_read(store, tenant, read.read_id) == 0
+
+
+def test_a_candidate_is_written_with_the_fingerprint_it_was_read_with(store: Store, tenant: Context):
+    read = start_read(store, tenant, orders())
+
+    read.add([an_order(1001)])
+
+    assert [record.fingerprint for record in records_of_read(store, tenant, read.read_id)] == [
+        record_fingerprint(an_order(1001), None)
+    ]
 
 
 # -- a read whose worker died ----------------------------------------------------------------------

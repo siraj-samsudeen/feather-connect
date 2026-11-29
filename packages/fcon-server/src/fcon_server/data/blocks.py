@@ -4,8 +4,9 @@ Stored-versions design decision 4 and ADR 0023. Reading and sealing write a bloc
 `fcon.record_block.data`; the snapshot reads them back. Only pyarrow reads or writes them.
 
 - A records block has the records' fields as typed columns, plus the hub's own columns, prefixed
-  `_fcon_`: `_fcon_deleted` (the record was deleted at the source) and `_fcon_moved_from` (the
-  partition id the record left, or null). A field whose values are not all of one simple type
+  `_fcon_`: `_fcon_deleted` (the record was deleted at the source), `_fcon_moved_from` (the
+  partition id the record left, or null) and `_fcon_fingerprint` (the 32-byte fingerprint the
+  record was read with, so sealing need not compute it again; null for a delete record). A field whose values are not all of one simple type
   (bool, whole number, float, text, decimal of one number of places, time, date), such as
   nested values, is kept as JSON text, its field metadata saying `fcon.json = 1`, and read back
   as it went in. So `12.00` stays `12.00`.
@@ -41,6 +42,8 @@ FORMAT = b"1"
 HUB_PREFIX = "_fcon_"
 DELETED = "_fcon_deleted"
 MOVED_FROM = "_fcon_moved_from"
+FINGERPRINT = "_fcon_fingerprint"
+_HUB_COLUMNS = (DELETED, MOVED_FROM, FINGERPRINT)
 JSON_TEXT = {b"fcon.json": b"1"}  # field metadata: the column holds each value as JSON text
 ENCRYPTED = b"fcon.encrypted"  # field metadata, reserved for erasure (ADR 0023)
 PERSON_KEY = b"person-key"  # ENCRYPTED's value: encrypted with the person's own key
@@ -55,11 +58,12 @@ class BlockFormatError(Exception):
 
 @dataclass(frozen=True)
 class BlockRecord:
-    """One record in a block: its fields, whether it was deleted, and the partition it moved from."""
+    """One record in a block: its fields, whether it was deleted, the partition it moved from, its fingerprint."""
 
     fields: dict[str, Any]
     is_deleted: bool = False
     moved_from: UUID | None = None
+    fingerprint: bytes | None = None
 
 
 def _type_of(value: object) -> object:
@@ -98,18 +102,23 @@ def encode_records(records: Sequence[BlockRecord]) -> bytes:
     if reserved := [name for name in names if name.startswith(HUB_PREFIX)]:
         raise ValueError(f"a record's field may not start with {HUB_PREFIX}: {', '.join(reserved)}")
     columns = [_column(name, [record.fields.get(name) for record in records]) for name in names]
-    fields = [field for field, _ in columns] + [pa.field(DELETED, pa.bool_()), pa.field(MOVED_FROM, pa.string())]
+    hub = [pa.field(DELETED, pa.bool_()), pa.field(MOVED_FROM, pa.string()), pa.field(FINGERPRINT, pa.binary(32))]
     arrays = [array for _, array in columns] + [
         pa.array([record.is_deleted for record in records], pa.bool_()),
         pa.array([None if record.moved_from is None else str(record.moved_from) for record in records], pa.string()),
+        pa.array([record.fingerprint for record in records], pa.binary(32)),
     ]
+    fields = [field for field, _ in columns] + hub
     return _write(fields, arrays)
 
 
-def _read(data: bytes) -> Any:
-    """The block's table, once its format is checked; raises `BlockFormatError` for one it cannot read."""
+def _read(data: bytes, columns: list[str] | None = None) -> Any:
+    """The block's table, or only `columns` of it, once its format is checked.
+
+    Raises `BlockFormatError` for a block it cannot read.
+    """
     try:
-        table = pq.read_table(io.BytesIO(data))
+        table = pq.read_table(io.BytesIO(data), columns=columns)
     except pa.ArrowInvalid as err:
         raise BlockFormatError("the block is not a Parquet file") from err
     found = (table.schema.metadata or {}).get(FORMAT_KEY)
@@ -146,7 +155,7 @@ def decode_records(data: bytes) -> list[BlockRecord]:
     which this version cannot decrypt.
     """
     table = _read(data)
-    fields = {field.name: field for field in table.schema if field.name not in (DELETED, MOVED_FROM)}
+    fields = {field.name: field for field in table.schema if field.name not in _HUB_COLUMNS}
     for field in fields.values():
         if field.metadata and ENCRYPTED in field.metadata:
             raise BlockFormatError(f"the field {field.name} is encrypted per person; this version cannot read it")
@@ -155,8 +164,24 @@ def decode_records(data: bytes) -> list[BlockRecord]:
             fields={name: _value(field, row[name]) for name, field in fields.items()},
             is_deleted=row[DELETED],
             moved_from=None if row[MOVED_FROM] is None else UUID(row[MOVED_FROM]),
+            fingerprint=row[FINGERPRINT],
         )
         for row in table.to_pylist()
+    ]
+
+
+def decode_fingerprints(data: bytes, key_field: str) -> list[tuple[Any, bytes | None]]:
+    """Each record's key field value and fingerprint, reading only those two columns of the block.
+
+    Raises `BlockFormatError` for a block it cannot read.
+    """
+    table = _read(data, [key_field, FINGERPRINT])
+    key = table.schema.field(key_field)
+    return [
+        (_value(key, value), fingerprint)
+        for value, fingerprint in zip(
+            table.column(key_field).to_pylist(), table.column(FINGERPRINT).to_pylist(), strict=True
+        )
     ]
 
 

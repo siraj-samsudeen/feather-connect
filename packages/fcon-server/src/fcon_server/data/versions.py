@@ -136,7 +136,7 @@ def record_fingerprint(record: Mapping[str, object], shape: Sequence[str] | None
 
     A block has a column for every field of any of its records, so a record read back from one
     has a null for each field it lacked; leaving nulls out gives it the fingerprint it was read
-    with, and sealing can compute it again from the block.
+    with.
     """
     if shape is not None:
         return fingerprint(record, shape)

@@ -22,7 +22,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from fcon_server.data.blocks import BlockRecord, decode_keys, decode_records, encode_records
+from fcon_server.data.blocks import BlockRecord, decode_fingerprints, decode_keys, encode_records
 from fcon_server.data.partitions import Partition, business_name
 from fcon_server.data.versions import (
     VERSION_COLUMNS,
@@ -35,8 +35,6 @@ from fcon_server.data.versions import (
     VersionRow,
     move_state,
     partitions,
-    record_fingerprint,
-    record_key,
     remove_blocks,
     stored_blocks,
     write_blocks,
@@ -271,18 +269,17 @@ _TALLY = """
 def _candidate_rows(sealing: _Sealing, blocks: Sequence[StoredBlock]) -> list[tuple[object, ...]]:
     """A row for each record of the read's records blocks; every copy of a key but the last is `superseded`.
 
-    The fingerprint is computed again from the block, as reading computed it from the record.
+    Each record's key and the fingerprint reading computed are read from the block's two columns
+    alone, the other fields left undecoded.
     """
     partition_of = {version.id: version.partition_id for version in sealing.versions}
-    dataset = sealing.dataset
     rows: list[list[object]] = []
     last: dict[str, int] = {}
     for block in blocks:
         if block.kind != "records":
             continue
-        for index, record in enumerate(decode_records(block.data)):
-            key = record_key(record.fields, dataset.key_field)
-            fingerprint = record_fingerprint(record.fields, dataset.shape)
+        for index, (value, fingerprint) in enumerate(decode_fingerprints(block.data, sealing.dataset.key_field)):
+            key = str(value)
             last[key] = len(rows)
             rows.append(
                 [block.version_id, partition_of[block.version_id], block.id, block.created_at, index, key, fingerprint]
