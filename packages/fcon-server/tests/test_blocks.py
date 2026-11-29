@@ -85,6 +85,13 @@ def test_a_field_with_mixed_types_is_kept_as_json_text_marked_so():
     assert (field.type, field.metadata) == (pa.string(), {b"fcon.json": b"1"})
 
 
+def test_times_and_dates_kept_as_json_text_come_back_as_times_and_dates():
+    at = datetime(2026, 10, 18, 9, 30, tzinfo=UTC)
+    records = [BlockRecord({"when": [at, date(2026, 10, 18), Decimal("1.50")]}), BlockRecord({"when": "later"})]
+
+    assert decode_records(encode_records(records)) == records
+
+
 def test_nested_values_come_back_as_they_went_in():
     records = [BlockRecord({"lines": [{"sku": "a", "qty": 1}]}), BlockRecord({"lines": [{"note": "x"}]})]
 

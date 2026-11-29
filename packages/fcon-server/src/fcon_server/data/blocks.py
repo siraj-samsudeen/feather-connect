@@ -120,10 +120,22 @@ def _read(data: bytes) -> Any:
     return table
 
 
+_UNTAG: dict[str, Any] = {"$decimal": Decimal, "$time": datetime.fromisoformat, "$date": date.fromisoformat}
+
+
+def _untagged(members: dict[str, Any]) -> Any:
+    """A JSON object read back: a decimal, time or date its tag names (`canonical_json`), else the object."""
+    if len(members) == 1:
+        ((tag, text),) = members.items()
+        if tag in _UNTAG:
+            return _UNTAG[tag](text)
+    return members
+
+
 def _value(field: Any, value: Any) -> Any:
     """A column's value as it went in: JSON text read back, decimals as decimals."""
     if value is not None and field.metadata == JSON_TEXT:
-        return json.loads(value, parse_float=Decimal)
+        return json.loads(value, parse_float=Decimal, object_hook=_untagged)
     return value
 
 

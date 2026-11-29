@@ -3,6 +3,7 @@
 import hashlib
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import MappingProxyType
 
 import pytest
 
@@ -31,8 +32,8 @@ def test_a_whole_number_and_its_float_differ():
     assert fingerprint({"amount": 1}) != fingerprint({"amount": 1.0})
 
 
-def test_a_decimal_is_written_as_its_text():
-    assert canonical_json({"amount": Decimal("12.00")}) == '{"amount":12.00}'
+def test_a_decimal_is_written_as_its_text_tagged():
+    assert canonical_json({"amount": Decimal("12.00")}) == '{"amount":{"$decimal":"12.00"}}'
 
 
 def test_a_decimal_differs_from_the_same_text_as_a_string():
@@ -42,7 +43,7 @@ def test_a_decimal_differs_from_the_same_text_as_a_string():
 def test_a_time_is_written_in_utc_iso_8601():
     two_hours_east = datetime(2026, 10, 18, 11, 30, tzinfo=timezone(timedelta(hours=2)))
 
-    assert canonical_json({"at": two_hours_east}) == '{"at":"2026-10-18T09:30:00+00:00"}'
+    assert canonical_json({"at": two_hours_east}) == '{"at":{"$time":"2026-10-18T09:30:00+00:00"}}'
 
 
 def test_the_same_instant_in_two_zones_has_one_fingerprint():
@@ -52,11 +53,21 @@ def test_the_same_instant_in_two_zones_has_one_fingerprint():
 
 
 def test_a_time_without_an_offset_is_taken_as_utc():
-    assert canonical_json({"at": datetime(2026, 10, 18, 9, 30)}) == '{"at":"2026-10-18T09:30:00+00:00"}'
+    assert canonical_json({"at": datetime(2026, 10, 18, 9, 30)}) == '{"at":{"$time":"2026-10-18T09:30:00+00:00"}}'
 
 
 def test_a_date_is_written_in_iso_8601():
-    assert canonical_json({"on": date(2026, 10, 18)}) == '{"on":"2026-10-18"}'
+    assert canonical_json({"on": date(2026, 10, 18)}) == '{"on":{"$date":"2026-10-18"}}'
+
+
+def test_a_time_differs_from_the_same_text_as_a_string():
+    at = datetime(2026, 10, 18, 9, 30, tzinfo=UTC)
+
+    assert fingerprint({"at": at}) != fingerprint({"at": at.isoformat()})
+
+
+def test_a_date_differs_from_the_same_text_as_a_string():
+    assert fingerprint({"on": date(2026, 10, 18)}) != fingerprint({"on": "2026-10-18"})
 
 
 def test_text_is_kept_as_it_is():
@@ -77,6 +88,10 @@ def test_a_change_to_a_declared_field_changes_the_fingerprint():
 
 def test_a_declared_field_missing_counts_as_null():
     assert fingerprint({"note": "a"}, ["amount"]) == fingerprint({"amount": None}, ["amount"])
+
+
+def test_a_mapping_that_is_not_a_dict_is_written_as_one():
+    assert canonical_json({"lines": MappingProxyType({"b": 1, "a": 2})}) == '{"lines":{"a":2,"b":1}}'
 
 
 def test_a_value_with_no_json_form_is_refused():
