@@ -327,3 +327,26 @@ database unchanged. Nothing to roll back but the tables, which nothing else read
 ## Open Questions
 
 None. The decisions taken during the build for the owner to confirm are listed in the PR.
+
+## Q-02 measured on the built code (29-Nov-2026)
+
+The built code (`fcon_server.data`, through `start_read`, `add` and `seal`) was measured with the
+prototype's records, a million rows, after two speed fixes found by profiling it (one
+`json.dumps` per fingerprint; sealing reuses the read's fingerprints, kept in each block). The
+laptop was on battery, so the figures are scaled by the prototype's own battery-to-mains ratio
+(2.8):
+
+| Read, 1,000,000 rows | On battery | About, on mains |
+|---|---|---|
+| First complete read, every record new | 6,176 | 17,000 |
+| Complete read again, 1% changed | 13,037 | 36,000 |
+| Change-stamp read, every record changed | 7,369 | 20,600 |
+| Look-back re-read, nothing changed | 19,587 | 55,000 |
+
+**The first load of a large slice likely misses Q-02's 20,000** (about 17,000), and the
+change-stamp read is at the line. A profile shows the hub's Python work is no longer the main
+cost; the rest is the database's writes and round trips. What would change, none of it touching
+the agreed design: a first load skips the read-time look-up and the key-list block when the
+dataset has no record state yet (nothing to compare or delete); record state's new rows are
+copied in directly rather than inserted from the temporary table; and fewer round trips per
+block. To be measured on mains power before the next build relies on it.
