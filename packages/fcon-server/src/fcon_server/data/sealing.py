@@ -1,0 +1,443 @@
+"""Sealing a read: all its open versions in one transaction, the commit number given last.
+
+Stored-versions design decisions 1, 3, 6, 7 and 8, ADRs 0022 and 0024. `seal` takes the sealing
+lock of each slice in partition id order (`lock_partitions`), copies the read's candidates into a
+temporary table, keeps each key's last copy, compares it again with record state under the lock,
+and writes the new and changed records to record state set-based. A complete read's deletes are
+the present records of its slices whose keys are in none of its key lists, written as delete
+records in a block of their version. Rows that are not changes are listed on their blocks as left
+out, and new records as added. Each version with changes gets its number from its slice's counter; one with none is not
+stored. Last, the dataset's progress row gives the commit number and takes the position; then
+each version is sealed through `tx.update`, its one audit record, with its counts. Nothing is
+written per row in the audit log, and the log line names counts, never a record's content or key.
+"""
+
+import logging
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import cast
+from uuid import UUID
+
+from psycopg.types.json import Jsonb
+
+from fcon_server.data.blocks import BlockRecord, decode_fingerprints, decode_keys, encode_records
+from fcon_server.data.partitions import Partition, business_name
+from fcon_server.data.versions import (
+    VERSION_COLUMNS,
+    Counts,
+    Dataset,
+    EmptySliceError,
+    NewBlock,
+    StoredBlock,
+    VersionKind,
+    VersionRow,
+    move_state,
+    partitions,
+    remove_blocks,
+    stored_blocks,
+    write_blocks,
+)
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.tables import DATASET_PROGRESS, PARTITION
+from fcon_server.store.transaction import Store, Transaction
+
+logger = logging.getLogger("fcon.data")
+
+SEALING_LOCK_CLASS = 35  # the advisory lock class of sealing locks (issue 35); another class never clashes
+SLOW_SEAL_S = 10.0  # a seal longer than this is logged as a warning (design § Risks)
+_timer = time.perf_counter
+
+
+@dataclass(frozen=True)
+class SliceResult:
+    """What a seal did to one slice: its name, the version's kind, its counts, and its number and commit.
+
+    `number`, `commit_number` and `version_id` are None when nothing changed: no version is stored.
+    """
+
+    name: str
+    partition_id: UUID
+    kind: VersionKind
+    counts: Counts
+    number: int | None
+    commit_number: int | None
+    version_id: UUID | None
+
+
+@dataclass(frozen=True)
+class _Tally:
+    """One version's candidates as the comparison left them, and the slices its moved records came from."""
+
+    version_id: UUID
+    added: int
+    changed: int
+    unchanged: int
+    moved_from: list[UUID] | None
+
+
+@dataclass(frozen=True)
+class _Deleted:
+    """A record a complete read deleted: its key and the version whose slice it was in."""
+
+    key: str
+    version_id: UUID
+
+
+@dataclass(frozen=True)
+class _Progress:
+    """The dataset's progress row: its last commit number and its version."""
+
+    last_commit_number: int
+    row_version: int
+
+
+@dataclass
+class _Sealing:
+    """One seal's work in progress: the read's versions, their slices, and what each came to."""
+
+    dataset: Dataset
+    versions: list[VersionRow]
+    partitions: dict[UUID, Partition]
+    position: object
+    tallies: dict[UUID, _Tally] = field(default_factory=dict[UUID, _Tally])
+    deleted: dict[UUID, list[str]] = field(default_factory=dict[UUID, list[str]])
+    blocks_added: dict[UUID, int] = field(default_factory=dict[UUID, int])
+    numbers: dict[UUID, int] = field(default_factory=dict[UUID, int])
+
+    def name(self, version: VersionRow) -> str:
+        """The business name of the version's slice."""
+        partition = self.partitions[version.partition_id]
+        return business_name(self.dataset.scheme, partition.values, partition.labels)
+
+    def counts(self, version: VersionRow) -> Counts:
+        """The version's counts: records read and unchanged at read time, the rest from the seal."""
+        tally = self.tallies.get(version.id, _Tally(version.id, 0, 0, 0, None))
+        deleted = len(self.deleted.get(version.id, []))
+        return Counts(version.records_read, tally.added, tally.changed, deleted, version.unchanged + tally.unchanged)
+
+
+_OPEN_FOR_SEALING = (
+    "SELECT"
+    + VERSION_COLUMNS
+    + """FROM fcon.version WHERE tenant_id = %(tenant_id)s AND read_id = %(read_id)s AND state = 'open'
+    ORDER BY partition_id FOR UPDATE"""
+)
+_LOCK = "SELECT pg_advisory_xact_lock(%(lock_class)s, hashtext(%(tenant_id)s || ':' || %(partition_id)s::text))"
+
+
+def lock_partitions(tx: Transaction, partition_ids: Sequence[UUID]) -> None:
+    """Takes the sealing lock of each partition, in partition id order, until the transaction ends.
+
+    The order is what keeps two seals of the same slices from deadlocking whatever order they were
+    given in (ADR 0024). Two partitions whose keys share a 32-bit hash wait for each other, harmlessly.
+    """
+    for partition_id in sorted(set(partition_ids)):
+        tx.execute(_LOCK, {"lock_class": SEALING_LOCK_CLASS, "partition_id": partition_id})
+
+
+def seal(store: Store, context: Context, dataset: Dataset, read_id: UUID, position: object = None) -> list[SliceResult]:
+    """Seals every open version of the read in one transaction, and gives each slice's result.
+
+    `position` is the dataset position the read brings, or None for the one its last block
+    recorded. Raises `EmptySliceError`, before anything is written, when a complete read returned
+    nothing for a slice of a dataset that does not allow an empty one. On any error nothing is
+    written: the versions stay open and record state as it was.
+    """
+    started = _timer()
+    with store.transaction(context) as tx:
+        results = _seal(tx, dataset, read_id, position)
+    seconds = _timer() - started
+    for result in results:
+        _log(dataset, result, seconds)
+    return results
+
+
+def _log(dataset: Dataset, result: SliceResult, seconds: float) -> None:
+    """Logs one slice's seal: dataset, partition, version, commit and counts; a warning when slow."""
+    level = logging.WARNING if seconds > SLOW_SEAL_S else logging.INFO
+    counts = result.counts
+    logger.log(
+        level,
+        "sealed dataset %s partition %s: version %s (number %s, commit %s), %d read, %d added, %d changed,"
+        " %d deleted, %d unchanged, %.1f s",
+        dataset.id,
+        result.partition_id,
+        result.version_id,
+        result.number,
+        result.commit_number,
+        counts.records_read,
+        counts.added,
+        counts.changed,
+        counts.deleted,
+        counts.unchanged,
+        seconds,
+    )
+
+
+def _seal(tx: Transaction, dataset: Dataset, read_id: UUID, position: object) -> list[SliceResult]:
+    """The seal's statements, in the design's order, inside the caller's transaction."""
+    tx.insert_if_absent(DATASET_PROGRESS, {"dataset_id": dataset.id})
+    versions = tx.fetch_all(VersionRow, _OPEN_FOR_SEALING, {"read_id": read_id})
+    if not versions:
+        return []
+    if position is None:
+        position = next((version.position for version in versions if version.position is not None), None)
+    found = {partition.id: partition for partition in partitions(tx, [v.partition_id for v in versions])}
+    sealing = _Sealing(dataset, versions, found, position)
+    _refuse_empty(sealing)
+    lock_partitions(tx, [version.partition_id for version in versions])
+    blocks = stored_blocks(tx, [version.id for version in versions])
+    _compare(tx, sealing, blocks)
+    _delete(tx, sealing, blocks)
+    _number(tx, sealing)
+    commit_number = _commit(tx, sealing)
+    return _finish(tx, sealing, commit_number)
+
+
+def _refuse_empty(sealing: _Sealing) -> None:
+    """Refuses a complete read that returned nothing for a slice, unless the dataset allows it (R3.9)."""
+    if sealing.dataset.allows_empty:
+        return
+    for version in sealing.versions:
+        if version.kind == "complete" and version.records_read == 0:
+            raise EmptySliceError(sealing.name(version))
+
+
+_CANDIDATES = """
+    CREATE TEMPORARY TABLE seal_candidate (
+        tenant_id text NOT NULL, version_id uuid NOT NULL, partition_id uuid NOT NULL, block_id uuid NOT NULL,
+        block_created_at timestamptz NOT NULL, row_index integer NOT NULL, key text COLLATE pg_c_utf8 NOT NULL,
+        fingerprint bytea NOT NULL, new_id uuid NOT NULL, outcome text, old_partition_id uuid
+    ) ON COMMIT DROP
+"""
+_CANDIDATE_COLUMNS = (
+    "version_id",
+    "partition_id",
+    "block_id",
+    "block_created_at",
+    "row_index",
+    "key",
+    "fingerprint",
+    "new_id",
+    "outcome",
+)
+# Under the sealing lock: record state as it is now decides, not as the read saw it (decision 1).
+_COMPARE = """
+    UPDATE pg_temp.seal_candidate c SET old_partition_id = s.partition_id, outcome = CASE
+        WHEN NOT s.is_present THEN 'added'
+        WHEN s.fingerprint = c.fingerprint AND s.partition_id = c.partition_id THEN 'unchanged'
+        ELSE 'changed' END
+    FROM fcon.record_state s
+    WHERE c.tenant_id = %(tenant_id)s AND c.outcome IS NULL
+        AND s.tenant_id = %(tenant_id)s AND s.dataset_id = %(dataset_id)s AND s.key = c.key
+"""
+_NEW = "UPDATE pg_temp.seal_candidate SET outcome = 'added' WHERE outcome IS NULL"
+_WRITE_STATE = """
+    INSERT INTO fcon.record_state AS s (tenant_id, id, dataset_id, key, partition_id, fingerprint, changed_version_id,
+        is_present, created_at, created_by, updated_at, updated_by, row_version)
+    SELECT c.tenant_id, c.new_id, %(dataset_id)s, c.key, c.partition_id, c.fingerprint, c.version_id, true,
+        %(stamped_at)s, %(stamped_by)s, %(stamped_at)s, %(stamped_by)s, 1
+    FROM pg_temp.seal_candidate c WHERE c.tenant_id = %(tenant_id)s AND c.outcome IN ('added', 'changed')
+    ON CONFLICT (tenant_id, dataset_id, key) DO UPDATE SET partition_id = EXCLUDED.partition_id,
+        fingerprint = EXCLUDED.fingerprint, changed_version_id = EXCLUDED.changed_version_id, is_present = true,
+        updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by, row_version = s.row_version + 1
+"""
+# Rows that are not changes are left out; added rows are listed so a version's records can be shown
+# as added or changed (`listing`).
+_LEFT_OUT = """
+    UPDATE fcon.record_block b SET
+        left_out_rows = coalesce(l.left_out, '{}'), added_rows = coalesce(l.added, '{}')
+    FROM (SELECT block_id, block_created_at,
+            array_agg(row_index ORDER BY row_index) FILTER (WHERE outcome IN ('unchanged', 'superseded')) AS left_out,
+            array_agg(row_index ORDER BY row_index) FILTER (WHERE outcome = 'added') AS added
+        FROM pg_temp.seal_candidate WHERE tenant_id = %(tenant_id)s GROUP BY block_id, block_created_at) l
+    WHERE b.tenant_id = %(tenant_id)s AND b.id = l.block_id AND b.created_at = l.block_created_at
+"""
+_TALLY = """
+    SELECT version_id, count(*) FILTER (WHERE outcome = 'added') AS added,
+        count(*) FILTER (WHERE outcome = 'changed') AS changed,
+        count(*) FILTER (WHERE outcome = 'unchanged') AS unchanged,
+        array_agg(DISTINCT old_partition_id) FILTER (WHERE outcome = 'changed' AND old_partition_id <> partition_id)
+            AS moved_from
+    FROM pg_temp.seal_candidate WHERE tenant_id = %(tenant_id)s GROUP BY version_id
+"""
+
+
+def _candidate_rows(sealing: _Sealing, blocks: Sequence[StoredBlock]) -> list[tuple[object, ...]]:
+    """A row for each record of the read's records blocks; every copy of a key but the last is `superseded`.
+
+    Each record's key and the fingerprint reading computed are read from the block's two columns
+    alone, the other fields left undecoded.
+    """
+    partition_of = {version.id: version.partition_id for version in sealing.versions}
+    rows: list[list[object]] = []
+    last: dict[str, int] = {}
+    for block in blocks:
+        if block.kind != "records":
+            continue
+        for index, (value, fingerprint) in enumerate(decode_fingerprints(block.data, sealing.dataset.key_field)):
+            key = str(value)
+            last[key] = len(rows)
+            rows.append(
+                [block.version_id, partition_of[block.version_id], block.id, block.created_at, index, key, fingerprint]
+            )
+    return [
+        (*row, new_id(), None if last[cast(str, row[5])] == index else "superseded") for index, row in enumerate(rows)
+    ]
+
+
+def _compare(tx: Transaction, sealing: _Sealing, blocks: Sequence[StoredBlock]) -> None:
+    """Compares the candidates with record state, writes the changes to it, and marks the rest left out."""
+    tx.execute(_CANDIDATES)
+    tx.copy_rows("seal_candidate", _CANDIDATE_COLUMNS, _candidate_rows(sealing, blocks))
+    tx.execute("ANALYZE pg_temp.seal_candidate")
+    params = {"dataset_id": sealing.dataset.id}
+    tx.execute(_COMPARE, params)
+    tx.execute(_NEW)
+    tx.execute(_WRITE_STATE, {**params, **tx.stamp()})
+    tx.execute(_LEFT_OUT)
+    sealing.tallies = {tally.version_id: tally for tally in tx.fetch_all(_Tally, _TALLY)}
+
+
+_KEYS = "CREATE TEMPORARY TABLE seal_key (tenant_id text NOT NULL, key text COLLATE pg_c_utf8 NOT NULL) ON COMMIT DROP"
+# After record state is written: a record that moved to another slice of the read is no longer in
+# the slice it left, so it is never deleted (decision 7).
+_DELETE = """
+    UPDATE fcon.record_state s SET is_present = false, changed_version_id = m.version_id,
+        updated_at = %(stamped_at)s, updated_by = %(stamped_by)s, row_version = s.row_version + 1
+    FROM unnest(%(partition_ids)s::uuid[], %(version_ids)s::uuid[]) AS m (partition_id, version_id)
+    WHERE s.tenant_id = %(tenant_id)s AND s.dataset_id = %(dataset_id)s AND s.partition_id = m.partition_id
+        AND s.is_present AND NOT EXISTS (SELECT FROM pg_temp.seal_key k WHERE k.key = s.key)
+    RETURNING s.key, m.version_id
+"""
+
+
+def _delete(tx: Transaction, sealing: _Sealing, blocks: Sequence[StoredBlock]) -> None:
+    """Deletes the present records of a complete read's slices that none of its key lists holds.
+
+    Each version's deletes go in a block of their own, as delete records holding the key alone.
+    """
+    complete = [version for version in sealing.versions if version.kind == "complete"]
+    if not complete:
+        return
+    tx.execute(_KEYS)
+    keys = ((key,) for block in blocks if block.kind == "keys" for key, _ in decode_keys(block.data))
+    tx.copy_rows("seal_key", ["key"], keys)
+    params: dict[str, object] = {"dataset_id": sealing.dataset.id, **tx.stamp()}
+    params |= {"partition_ids": [v.partition_id for v in complete], "version_ids": [v.id for v in complete]}
+    for deleted in tx.fetch_all(_Deleted, _DELETE, params):
+        sealing.deleted.setdefault(deleted.version_id, []).append(deleted.key)
+    number = max((block.number for block in blocks), default=0) + 1
+    new_blocks: list[NewBlock] = []
+    for version_id, keys_deleted in sealing.deleted.items():
+        records = [BlockRecord({sealing.dataset.key_field: key}, is_deleted=True) for key in sorted(keys_deleted)]
+        new_blocks.append(NewBlock(version_id, number, "records", len(records), encode_records(records)))
+        sealing.blocks_added[version_id] = 1
+    write_blocks(tx, new_blocks)
+
+
+def _has_changes(counts: Counts) -> bool:
+    """Whether a version holds any change, so it is stored."""
+    return counts.added + counts.changed + counts.deleted > 0
+
+
+@dataclass(frozen=True)
+class _Counter:
+    """A partition's version counter, read under its row lock."""
+
+    id: UUID
+    last_version_number: int
+    row_version: int
+
+
+# Locked in id order, like the sealing locks: a slice's labels may change while it seals.
+_COUNTERS = """
+    SELECT id, last_version_number, row_version FROM fcon.partition
+    WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s) ORDER BY id FOR UPDATE
+"""
+
+
+def _number(tx: Transaction, sealing: _Sealing) -> None:
+    """Numbers each version with changes from its slice's counter; removes each with none, and its blocks."""
+    unchanged = [version.id for version in sealing.versions if not _has_changes(sealing.counts(version))]
+    if unchanged:
+        remove_blocks(tx, unchanged)
+        tx.execute("DELETE FROM fcon.version WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s)", {"ids": unchanged})
+    stored = [version for version in sealing.versions if version.id not in unchanged]
+    counters = {row.id: row for row in tx.fetch_all(_Counter, _COUNTERS, {"ids": [v.partition_id for v in stored]})}
+    for version in stored:
+        partition = counters[version.partition_id]
+        number = partition.last_version_number + 1
+        tx.update(PARTITION, {"id": partition.id}, {"last_version_number": number}, partition.row_version)
+        sealing.numbers[version.id] = number
+
+
+_PROGRESS = """
+    SELECT last_commit_number, row_version FROM fcon.dataset_progress
+    WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s FOR UPDATE
+"""
+
+
+def _commit(tx: Transaction, sealing: _Sealing) -> int | None:
+    """The seal's commit number, from the dataset's progress row, which also takes the position.
+
+    The row's lock is the last one the seal takes and is held only until the commit, so commits
+    become visible in number order (decision 6). None when no version is stored.
+    """
+    progress = tx.fetch_one(_Progress, _PROGRESS, {"dataset_id": sealing.dataset.id})
+    if progress is None:  # pragma: no cover - inserted at the start of the seal when absent
+        raise LookupError(sealing.dataset.id)
+    values: dict[str, object] = {}
+    if sealing.numbers:
+        values["last_commit_number"] = progress.last_commit_number + 1
+    if sealing.position is not None:
+        values["position"] = Jsonb(sealing.position)
+    if values:
+        tx.update(DATASET_PROGRESS, {"dataset_id": sealing.dataset.id}, values, progress.row_version)
+    return progress.last_commit_number + 1 if sealing.numbers else None
+
+
+def _finish(tx: Transaction, sealing: _Sealing, commit_number: int | None) -> list[SliceResult]:
+    """Seals each stored version with its number, commit and counts, and gives every slice's result."""
+    results: list[SliceResult] = []
+    for version in sealing.versions:
+        counts = sealing.counts(version)
+        number = sealing.numbers.get(version.id)
+        stored = number is not None
+        if stored:
+            _sealed(tx, sealing, version, (number, commit_number))
+        results.append(
+            SliceResult(
+                sealing.name(version),
+                version.partition_id,
+                version.kind,
+                counts,
+                number,
+                commit_number if stored else None,
+                version.id if stored else None,
+            )
+        )
+    return results
+
+
+def _sealed(tx: Transaction, sealing: _Sealing, version: VersionRow, numbers: tuple[int, int | None]) -> None:
+    """Moves one version to sealed, with its number, commit number, counts and the slices it moved records from."""
+    counts = sealing.counts(version)
+    tally = sealing.tallies.get(version.id)
+    values: Mapping[str, object] = {
+        "number": numbers[0],
+        "commit_number": numbers[1],
+        "added": counts.added,
+        "changed": counts.changed,
+        "deleted": counts.deleted,
+        "unchanged": counts.unchanged,
+        "block_count": version.block_count + sealing.blocks_added.get(version.id, 0),
+        "moved_from_partition_ids": sorted(tally.moved_from or []) if tally else [],
+        "sealed_at": cast(datetime, tx.stamp()["stamped_at"]),
+        "lease_expires_at": None,
+        "position": None if sealing.position is None else Jsonb(sealing.position),
+    }
+    move_state(tx, version, "sealed", values)

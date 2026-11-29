@@ -24,7 +24,7 @@ Sources and destinations arrive with the first connectors; each has a fake and a
 flowchart LR
   browser["Browser"] --> proxy["Caddy: https and certificates (production)"]
   proxy --> server["fcon server: FastAPI and Jinja2 under Uvicorn"]
-  cli["fcon command line: users, db upgrade and status, the catalog and settings"] --> db
+  cli["fcon command line: users, db upgrade and status, the catalog and settings, data"] --> db
   server --> db[("Postgres 18: schema fcon")]
   migrate["fcon db upgrade: one-shot, before the server starts"] --> db
   worker["fcon worker (planned): runs the flows"] -.-> db
@@ -33,13 +33,40 @@ flowchart LR
 | Container | What it does | Talks to |
 |---|---|---|
 | `fcon server` | The dashboard: signed-in pages rendered on the server, `/healthz` and `/readyz` | Postgres |
-| `fcon` command line | Adding and managing users, upgrading the database, recording the catalog, operator settings, starting the server | Postgres |
+| `fcon` command line | Adding and managing users, upgrading the database, recording the catalog, operator settings, starting the server; for a developer, reading a file into a dataset and following its records (`fcon data`) | Postgres |
 | `fcon db upgrade` | Applies the database's waiting upgrades, under a lock, before the server starts | Postgres |
 | Postgres 18 | Every table in the schema `fcon`, each keyed by tenant | — |
 | Caddy | In production only: https with automatic certificates, in front of the server | `fcon server` |
 | `fcon worker` (planned) | Runs flows: reads from sources, delivers to destinations | Postgres, sources, destinations |
 
 One container image, `fcon`, runs every role; the command decides which (`docs/deploy.md`).
+
+## Stored data
+
+A read of a dataset's slice (a *partition*) is kept as a *version* of it, open until it is
+sealed in one transaction (ADRs 0020 to 0024). Everything lives in Postgres:
+
+```mermaid
+flowchart LR
+  read["A read: records in blocks"] -->|each block, with its read cursor| block[("record_block: zstd Parquet, split by day")]
+  read -->|open version = the read lock| version[("version")]
+  seal["Sealing: one transaction"] -->|only what changed| state[("record_state: one row per dataset and key")]
+  seal -->|number, counts| version
+  seal -->|commit number, last| progress[("dataset_progress")]
+  snapshot["The snapshot, as of commit N"] --> base[("snapshot_base and snapshot_block")]
+  snapshot --> block
+```
+
+- **Partitions** hold a slice's typed values, its start and end in UTC, and its business name's
+  labels. **Versions** hold kind, state, counts, read cursor and position; their records are in
+  **record blocks**, one zstd Parquet file per block, in a table with one partition per day so old
+  days are dropped whole (made 90 days ahead by `fcon db upgrade`).
+- **Record state** is one row per dataset and key: fingerprint, current slice, last-changed
+  version, present or removed. Sealing compares each read with it and writes only what changed.
+- **Commit numbers** rise per dataset, given last in sealing, so "as of N" is exact. The
+  **snapshot** of a partition is a base as of N plus the later versions; compaction swaps a new
+  base in whole.
+- The code is `fcon_server.data`, above the store; the connector SDK (area 1) will call it.
 
 ## Code: the three packages
 
