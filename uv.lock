@@ -343,6 +343,7 @@ dependencies = [
     { name = "pyarrow" },
     { name = "python-multipart" },
     { name = "starlette" },
+    { name = "tzdata" },
 ]
 
 [package.metadata]
@@ -356,6 +357,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "python-multipart", specifier = ">=0.0.34" },
     { name = "starlette" },
+    { name = "tzdata", specifier = ">=2026.6" },
 ]
 
 [[package]]

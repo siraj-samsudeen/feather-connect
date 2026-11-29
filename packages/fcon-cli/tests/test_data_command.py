@@ -1,7 +1,7 @@
 """Tests of `fcon data read`, `fcon data versions` and `fcon data record` (stored-versions, design decision 12).
 
 Each test has an upgraded database of its own, named by FCON_DATABASE_URL, with one dataset of orders in the catalog
-(on a stand-in catalog table while issue 34's is not there). Every refusal goes through the error helper, exit code 2.
+(recorded through the catalog's own code). Every refusal goes through the error helper, exit code 2.
 """
 
 import io
@@ -15,6 +15,8 @@ import pytest
 
 from fcon_cli.data import printable
 from fcon_cli.main import main
+from fcon_server.catalog.definitions import read_definitions
+from fcon_server.catalog.recording import record
 from fcon_server.data.partitions import parse_scheme
 from fcon_server.data.reading import BLOCK_SIZE, start_read
 from fcon_server.data.versions import Dataset
@@ -24,15 +26,11 @@ from fcon_server.store.ids import new_id
 from fcon_server.store.migrate import upgrade
 from fcon_server.store.pool import OneConnectionEach
 from fcon_server.store.transaction import Store
+from fcon_server.users.rights import Caller, Role
 
 pytestmark = pytest.mark.database
 
 DATASET = "shop-flows.orders"
-STAND_IN = (
-    "CREATE TABLE fcon.catalog_entry ("
-    " tenant_id text NOT NULL, id uuid NOT NULL, kind text NOT NULL, name text NOT NULL,"
-    " PRIMARY KEY (tenant_id, id))"
-)
 BY_SHOP_AND_DAY = ("--key", "order_id", "--by", "shop,day:ordered_at")
 SHOP_12_ON_18_OCT = "Shop 12 · 18 Oct 2026"
 SHOP_12_SLICE = "shop=12,day=2026-10-18"
@@ -42,11 +40,14 @@ SHOP_12_SLICE = "shop=12,day=2026-10-18"
 def database(empty_database_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[str]:
     """An upgraded database of the test's own holding the dataset `DATASET`, named by FCON_DATABASE_URL; no .env."""
     upgrade(empty_database_url, SystemClock())
-    with psycopg.connect(empty_database_url, autocommit=True) as connection:
-        connection.execute(STAND_IN)
-        connection.execute(
-            "INSERT INTO fcon.catalog_entry VALUES ('default', gen_random_uuid(), 'dataset', %s)", (DATASET,)
-        )
+    package = DATASET.rpartition(".")[0]
+    definitions = read_definitions(
+        {"package": package, "version": "1.0", "datasets": [{"name": DATASET, "key": ["order_id"]}]}
+    )
+    store = Store(OneConnectionEach(empty_database_url, "test"), SystemClock(), new_id)
+    record(
+        store, Caller(Context(tenant_id="default", actor="system:test", request_id="test"), Role.DEVELOPER), definitions
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FCON_DATABASE_URL", empty_database_url)
     yield empty_database_url

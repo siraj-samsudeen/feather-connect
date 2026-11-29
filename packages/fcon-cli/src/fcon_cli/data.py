@@ -21,8 +21,8 @@ from uuid import UUID
 
 from fcon_cli import problems
 from fcon_cli.problems import ProblemError
+from fcon_cli.services import open_store
 from fcon_cli.settings import DatabaseSettings
-from fcon_cli.users import command_store
 from fcon_server.data.listing import record_now, slices_with_versions, version_records
 from fcon_server.data.partitions import Scheme, Values, ensure_partition, parse_scheme, parse_slice, slice_values
 from fcon_server.data.reading import Read, start_read
@@ -200,7 +200,7 @@ def read(settings: DatabaseSettings, options: ReadOptions, out: TextIO) -> None:
     scheme = _scheme(options)
     complete = _read_slices(scheme, options)
     records = read_records(options.file)
-    store, context = command_store(settings), _context()
+    store, context = open_store(settings), _context()
     dataset_id = _dataset_id(store, context, options.dataset)
     _check_kept(store, context, options, Dataset(dataset_id, options.key, scheme))
     dataset = Dataset(dataset_id, options.key, scheme, options.fields, options.allow_empty)
@@ -302,7 +302,7 @@ def versions(settings: DatabaseSettings, name: str, out: TextIO, *, with_records
 
     Raises ProblemError when the catalog has no dataset of that name.
     """
-    store, context = command_store(settings), _context()
+    store, context = open_store(settings), _context()
     dataset = _kept_dataset(store, context, name)
     if dataset is None:
         print(f"no slices yet: nothing has been read into {name}.", file=out)
@@ -373,7 +373,7 @@ def record(settings: DatabaseSettings, name: str, key: str, out: TextIO, as_of: 
     Raises ProblemError when the catalog has no such dataset, the dataset never had the key, or it cannot be
     read exactly as of that commit.
     """
-    store, context = command_store(settings), _context()
+    store, context = open_store(settings), _context()
     dataset = _kept_dataset(store, context, name)
     lines = None
     if dataset is not None:
