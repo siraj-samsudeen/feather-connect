@@ -508,13 +508,13 @@ def test_a_base_missing_blocks_fails_the_read_naming_it(store: Store, tenant: Co
         snapshot.slice_as_of(store, tenant, dataset, slice_id, 2)
 
 
-def test_a_commit_below_every_kept_base_once_an_older_base_was_removed_fails(store: Store, tenant: Context):
+def test_a_commit_whose_base_expired_fails_naming_it(store: Store, tenant: Context):
     dataset = orders()
     slice_id, _ = two_commits(store, tenant, dataset)
     snapshot.compact(store, tenant, dataset, slice_id, commit_number=1)
     snapshot.compact(store, tenant, dataset, slice_id)
 
-    with pytest.raises(snapshot.SnapshotError, match='the base of "Shop 12 · 18 Oct 2026" as of commit 1 was removed'):
+    with pytest.raises(snapshot.SnapshotError, match='the base of "Shop 12 · 18 Oct 2026" as of commit 1 is expired'):
         snapshot.slice_as_of(store, tenant, dataset, slice_id, 1)
 
 
@@ -535,7 +535,7 @@ def test_a_replaced_base_no_pin_needs_is_removed(store: Store, tenant: Context):
 
     snapshot.compact(store, tenant, dataset, slice_id)
 
-    assert bases_of(store, tenant, slice_id) == [BaseRow(2, "current", 1)]
+    assert bases_of(store, tenant, slice_id) == [BaseRow(1, "expired", 1), BaseRow(2, "current", 1)]
 
 
 def test_a_replaced_base_is_kept_while_a_pin_needs_it(store: Store, tenant: Context):
@@ -569,7 +569,7 @@ def test_a_pin_above_the_newer_base_does_not_keep_the_older(store: Store, tenant
 
     snapshot.compact(store, tenant, dataset, slice_id)
 
-    assert bases_of(store, tenant, slice_id) == [BaseRow(2, "current", 1)]
+    assert bases_of(store, tenant, slice_id) == [BaseRow(1, "expired", 1), BaseRow(2, "current", 1)]
 
 
 def test_removing_the_last_pin_on_a_base_removes_it(store: Store, tenant: Context):
@@ -581,7 +581,7 @@ def test_removing_the_last_pin_on_a_base_removes_it(store: Store, tenant: Contex
 
     snapshot.remove_pin(store, tenant, dataset, pin)
 
-    assert bases_of(store, tenant, slice_id) == [BaseRow(2, "current", 1)]
+    assert bases_of(store, tenant, slice_id) == [BaseRow(1, "expired", 1), BaseRow(2, "current", 1)]
 
 
 def test_a_pin_says_who_made_it_and_why(store: Store, tenant: Context):
@@ -606,3 +606,59 @@ def test_a_pin_above_the_datasets_last_commit_is_refused(store: Store, tenant: C
 
     with pytest.raises(snapshot.SnapshotError, match="above the dataset's last commit"):
         snapshot.add_pin(store, tenant, dataset, 3, "too far")
+
+
+def test_an_expired_base_has_no_blocks_left(store: Store, tenant: Context):
+    dataset = orders()
+    slice_id, _ = two_commits(store, tenant, dataset)
+    snapshot.compact(store, tenant, dataset, slice_id, commit_number=1)
+
+    snapshot.compact(store, tenant, dataset, slice_id)
+
+    with store.transaction(tenant) as tx:
+        blocks = tx.fetch_all(
+            BaseRow,
+            "SELECT b.commit_number, b.state, count(k.id)::int AS block_count FROM fcon.snapshot_base b"
+            " LEFT JOIN fcon.snapshot_block k ON k.tenant_id = %(tenant_id)s AND k.base_id = b.id"
+            " WHERE b.tenant_id = %(tenant_id)s AND b.partition_id = %(partition_id)s"
+            " GROUP BY b.commit_number, b.state ORDER BY b.commit_number",
+            {"partition_id": slice_id},
+        )
+    assert blocks == [BaseRow(1, "expired", 0), BaseRow(2, "current", 1)]
+
+
+@dataclass(frozen=True)
+class Replacement:
+    replaced_by_base_id: UUID | None
+    replaced_at_commit: int | None
+
+
+def test_a_replaced_base_names_the_base_and_commit_that_replaced_it(store: Store, tenant: Context):
+    dataset = orders()
+    slice_id, _ = two_commits(store, tenant, dataset)
+    old = snapshot.compact(store, tenant, dataset, slice_id, commit_number=1)
+    snapshot.add_pin(store, tenant, dataset, 1, "a delivery replays commit 1")
+
+    new = snapshot.compact(store, tenant, dataset, slice_id)
+
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            Replacement,
+            "SELECT replaced_by_base_id, replaced_at_commit FROM fcon.snapshot_base"
+            " WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": old},
+        )
+    assert row is not None
+    assert (row.replaced_by_base_id, row.replaced_at_commit) == (new, 2)
+
+
+def test_a_commit_read_from_a_base_reads_the_same_once_a_newer_base_replaced_it(store: Store, tenant: Context):
+    dataset = orders()
+    slice_id, _ = two_commits(store, tenant, dataset)
+    snapshot.compact(store, tenant, dataset, slice_id, commit_number=1)
+    snapshot.add_pin(store, tenant, dataset, 1, "a delivery replays commit 1")
+    before = snapshot.slice_as_of(store, tenant, dataset, slice_id, 1)
+
+    snapshot.compact(store, tenant, dataset, slice_id)
+
+    assert snapshot.slice_as_of(store, tenant, dataset, slice_id, 1) == before

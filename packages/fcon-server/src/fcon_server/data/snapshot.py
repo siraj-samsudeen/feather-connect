@@ -1,13 +1,15 @@
 """The current-state snapshot: a slice, or one record, as it was at a dataset's commit number N.
 
 Stored-versions design decisions 8 and 9, § Tables (`snapshot_base`, `snapshot_block`,
-`snapshot_pin`). Reading as of N takes the slice's newest kept base at or below N (none: empty at
-commit 0), then applies in commit order the sealed versions of the slice above the base, and the
-moves out of it: a record that moved to another slice leaves this one at that commit (decision 8).
-What it cannot read exactly, it refuses, naming why (`SnapshotError`), never giving newer state.
-Compaction (`compact`) builds a new base aside, without the sealing lock, and swaps it in whole;
-a replaced base is removed once no pin (`add_pin`) needs it. Sealing writes the versions this
-reads; the `fcon data record --as-of` command calls `record_as_of`.
+`snapshot_pin`). Reading as of N takes the slice's newest base at or below N (none: empty at
+commit 0; one that expired fails the read), then applies in commit order the sealed versions of
+the slice above the base, and the moves out of it: a record that moved to another slice leaves
+this one at that commit (decision 8). What it cannot read exactly, it refuses, naming why
+(`SnapshotError`), never giving newer state. Compaction (`compact`) builds a new base aside,
+without the sealing lock, and swaps it in whole; a replaced base expires once no pin (`add_pin`)
+needs it: its blocks are removed and its row kept, so the bases' own rows say what can still be
+read, never the audit log. Sealing writes the versions this reads; the `fcon data record
+--as-of` command calls `record_as_of`.
 """
 
 from dataclasses import dataclass
@@ -74,18 +76,12 @@ def _fields(record: BlockRecord) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class _Base:
-    """A slice's base: its id, the commit it is as of, and how many blocks hold its content."""
+    """A slice's base: its id, the commit it is as of, its state, and how many blocks hold its content."""
 
     id: UUID
     commit_number: int
+    state: str
     block_count: int
-
-
-@dataclass(frozen=True)
-class _RemovedBase:
-    """The commit of the newest base at or below a commit that has been removed, or None."""
-
-    commit_number: int | None
 
 
 @dataclass(frozen=True)
@@ -95,18 +91,12 @@ class _BaseBlock:
     data: bytes
 
 
+# A base being built is not one yet; an expired one is kept so a read it served fails naming it.
 _BASE = """
-    SELECT id, commit_number, block_count FROM fcon.snapshot_base
-    WHERE tenant_id = %(tenant_id)s AND partition_id = %(partition_id)s AND state IN ('current', 'replaced')
+    SELECT id, commit_number, state, block_count FROM fcon.snapshot_base
+    WHERE tenant_id = %(tenant_id)s AND partition_id = %(partition_id)s AND state <> 'building'
         AND commit_number <= %(up_to)s
     ORDER BY commit_number DESC LIMIT 1
-"""
-# Only a replaced base is removed, so one the audit log saw replaced at or below the commit, when no
-# kept base is, was removed.
-_REMOVED_BASE = """
-    SELECT max((after ->> 'commit_number')::bigint) AS commit_number FROM fcon.audit
-    WHERE tenant_id = %(tenant_id)s AND table_name = 'fcon.snapshot_base' AND after ->> 'state' = 'replaced'
-        AND after ->> 'partition_id' = %(partition_id)s AND (after ->> 'commit_number')::bigint <= %(up_to)s
 """
 _BASE_BLOCKS = """
     SELECT data FROM fcon.snapshot_block WHERE tenant_id = %(tenant_id)s AND base_id = %(base_id)s ORDER BY number
@@ -114,19 +104,18 @@ _BASE_BLOCKS = """
 
 
 def _base_content(tx: Transaction, dataset: Dataset, name: str, partition_id: UUID, up_to: int) -> tuple[int, Content]:
-    """The commit and content of the slice's newest kept base at or below `up_to`; (0, empty) when none.
+    """The commit and content of the slice's newest base at or below `up_to`; (0, empty) when none.
 
-    Raises `SnapshotError` when the base the read needs was removed, or is missing blocks.
+    Raises `SnapshotError` when that base has expired, or is missing blocks.
     """
     base = tx.fetch_one(_Base, _BASE, {"partition_id": partition_id, "up_to": up_to})
     if base is None:
-        removed = tx.fetch_one(_RemovedBase, _REMOVED_BASE, {"partition_id": str(partition_id), "up_to": up_to})
-        if removed is not None and removed.commit_number is not None:
-            raise SnapshotError(
-                f'the base of "{name}" as of commit {removed.commit_number} was removed;'
-                f" the slice cannot be read as of commit {up_to}"
-            )
         return 0, {}
+    if base.state == "expired":
+        raise SnapshotError(
+            f'the base of "{name}" as of commit {base.commit_number} is expired;'
+            f" the slice cannot be read as of commit {up_to}"
+        )
     blocks = tx.fetch_all(_BaseBlock, _BASE_BLOCKS, {"base_id": base.id})
     if len(blocks) != base.block_count:
         raise SnapshotError(f'the base of "{name}" as of commit {base.commit_number} is missing blocks')
@@ -274,6 +263,7 @@ class BuiltBase:
     """A base built and not yet swapped in: its id, its number of blocks, and the base it replaces."""
 
     id: UUID
+    commit_number: int
     block_count: int
     replaces: _CurrentBase | None
 
@@ -302,7 +292,7 @@ def _start_base(
     content = _as_of(tx, dataset, partition, up_to)
     values = {"dataset_id": dataset.id, "partition_id": partition_id, "commit_number": up_to, "state": "building"}
     row = tx.insert(SNAPSHOT_BASE, values)
-    return content, BuiltBase(cast(UUID, row["id"]), 0, current)
+    return content, BuiltBase(cast(UUID, row["id"]), up_to, 0, current)
 
 
 _NEW_SNAPSHOT_BLOCK = """
@@ -348,11 +338,13 @@ def build_base(  # noqa: PLR0913  # the block size is a setting beside what to b
     starts = range(0, len(records), rows_per_block)
     for number, start in enumerate(starts, start=1):
         _write_base_block(store, context, built.id, number, records[start : start + rows_per_block])
-    return BuiltBase(built.id, len(starts), built.replaces)
+    return BuiltBase(built.id, built.commit_number, len(starts), built.replaces)
 
 
 def swap_base(store: Store, context: Context, built: BuiltBase) -> None:
     """Makes the built base its slice's current one, and the one it replaces `replaced`, in one transaction.
+
+    The replaced base names the base and the commit that replaced it.
 
     Raises `ChangedBySomeoneElseError` when another compaction swapped a base in since this one
     started (the replaced base's row version guards it, and the one current base per slice when
@@ -361,7 +353,12 @@ def swap_base(store: Store, context: Context, built: BuiltBase) -> None:
     try:
         with store.transaction(context) as tx:
             if built.replaces is not None:
-                tx.update(SNAPSHOT_BASE, {"id": built.replaces.id}, {"state": "replaced"}, built.replaces.row_version)
+                replaced = {
+                    "state": "replaced",
+                    "replaced_by_base_id": built.id,
+                    "replaced_at_commit": built.commit_number,
+                }
+                tx.update(SNAPSHOT_BASE, {"id": built.replaces.id}, replaced, built.replaces.row_version)
             tx.update(SNAPSHOT_BASE, {"id": built.id}, {"state": "current", "block_count": built.block_count}, 1)
     except (ChangedBySomeoneElseError, AlreadyExistsError) as err:
         with store.transaction(context) as tx:
@@ -374,13 +371,13 @@ def compact(
 ) -> UUID:
     """Builds a new base of the slice as of the commit (the dataset's last when None) and swaps it in.
 
-    Then removes the dataset's replaced bases no pin needs. Gives the new base's id. Raises as
+    Then expires the dataset's replaced bases no pin needs. Gives the new base's id. Raises as
     `build_base` and `swap_base` do.
     """
     built = build_base(store, context, dataset, partition_id, commit_number)
     swap_base(store, context, built)
     with store.transaction(context) as tx:
-        _remove_unneeded_bases(tx, dataset)
+        _expire_unneeded_bases(tx, dataset)
     return built.id
 
 
@@ -400,23 +397,24 @@ def add_pin(store: Store, context: Context, dataset: Dataset, commit_number: int
 
 
 def remove_pin(store: Store, context: Context, dataset: Dataset, pin_id: UUID) -> None:
-    """Removes the pin, then the replaced bases of the dataset that no pin needs any more."""
+    """Removes the pin, then expires the replaced bases of the dataset that no pin needs any more."""
     with store.transaction(context) as tx:
         tx.execute("DELETE FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": pin_id})
-        _remove_unneeded_bases(tx, dataset)
+        _expire_unneeded_bases(tx, dataset)
 
 
 @dataclass(frozen=True)
-class _BaseId:
-    """A base's id."""
+class _ReplacedBase:
+    """A replaced base no pin needs: its id and row version, to expire it."""
 
     id: UUID
+    row_version: int
 
 
 # A pin at N needs its slice's newest kept base at or below N, so a replaced base is unneeded when
 # every pin at or above it has a newer kept base of the slice at or below the pin.
 _UNNEEDED = """
-    SELECT b.id FROM fcon.snapshot_base b
+    SELECT b.id, b.row_version FROM fcon.snapshot_base b
     WHERE b.tenant_id = %(tenant_id)s AND b.dataset_id = %(dataset_id)s AND b.state = 'replaced'
         AND NOT EXISTS (
             SELECT FROM fcon.snapshot_pin p
@@ -429,14 +427,19 @@ _UNNEEDED = """
 """
 
 
+_REMOVE_BLOCKS = "DELETE FROM fcon.snapshot_block WHERE tenant_id = %(tenant_id)s AND base_id = ANY(%(ids)s)"
+
+
 def _remove_bases(tx: Transaction, base_ids: list[UUID]) -> None:
-    """Removes these bases and their blocks."""
+    """Removes these bases, rows and blocks: only for a base still building, which nothing has read."""
     params = {"ids": base_ids}
-    tx.execute("DELETE FROM fcon.snapshot_block WHERE tenant_id = %(tenant_id)s AND base_id = ANY(%(ids)s)", params)
+    tx.execute(_REMOVE_BLOCKS, params)
     tx.execute("DELETE FROM fcon.snapshot_base WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s)", params)
 
 
-def _remove_unneeded_bases(tx: Transaction, dataset: Dataset) -> None:
-    """Removes the dataset's replaced bases that no pin needs, with their blocks."""
-    unneeded = tx.fetch_all(_BaseId, _UNNEEDED, {"dataset_id": dataset.id})
-    _remove_bases(tx, [base.id for base in unneeded])
+def _expire_unneeded_bases(tx: Transaction, dataset: Dataset) -> None:
+    """Expires the dataset's replaced bases that no pin needs: their blocks removed, their rows kept as `expired`."""
+    unneeded = tx.fetch_all(_ReplacedBase, _UNNEEDED, {"dataset_id": dataset.id})
+    tx.execute(_REMOVE_BLOCKS, {"ids": [base.id for base in unneeded]})
+    for base in unneeded:
+        tx.update(SNAPSHOT_BASE, {"id": base.id}, {"state": "expired"}, base.row_version)
