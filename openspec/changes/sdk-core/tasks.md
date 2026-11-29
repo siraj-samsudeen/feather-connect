@@ -48,4 +48,4 @@
 - [x] 3.6 Reading declarations: a module's flows, datasets and routes, a package's submodules, a dataset declared outside any flow, a name declared twice, an import that fails naming the missing module
 - [x] 3.7 Core: the shape check's reasons; fingerprints with `fingerprint_exclude`; routing a record to its partition with its UTC range; record key, `change_id`, block key and idempotency key; the last copy of a key counts; a version waits behind any earlier one not done on its route
 - [x] 3.8 Core: a key's split pieces compared with the stored ones (a disappeared piece's delete, a deleted key's one delete per piece); the `maybe_sent` rule; `find()` called in block order for maybe-sent changes of a `search_first` destination only, its results kept as outcomes and the rest left to write; a change missing from `Outcomes` is a `Retry` for the block
-- [ ] 3.9 Docs: the SDK's README, `docs/architecture.md` (the shared core), ADR 0025
+- [x] 3.9 Docs: the SDK's README, `docs/architecture.md` (the shared core), ADR 0025
