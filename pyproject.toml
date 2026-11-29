@@ -125,4 +125,13 @@ ignore_names = [
     "hint_id",
     "pytestmark",  # pytest reads a test module's marks from it
     "total_tokens",  # anyio's thread limit, set by a test that fills every worker thread
+    # The SDK contract's names (#49 round 3), read by the in-memory engine (#51) and the host (build 4),
+    # or overridden in a connector: a change's destination ids, a read's position, a context's flag,
+    # a source's optional reads.
+    "dest_ids",
+    "dest_id",
+    "pos",
+    "cancelled",
+    "fetch",
+    "list_all",
 ]
