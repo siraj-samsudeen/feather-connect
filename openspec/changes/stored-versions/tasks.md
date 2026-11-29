@@ -7,44 +7,44 @@
 
 ### Versions and counts
 
-- [ ] 2.1 stored-data: Given a dataset of orders, split by shop and by day — red → green → commit
-- [ ] 2.2 stored-data: When the user reads orders 1001, 1002 and 1003 of shop 12, ordered on 18 Oct 2026 (and its Given form) — red → green → commit
-- [ ] 2.3 stored-data: Then the slice "…" has N version(s) — red → green → commit
-- [ ] 2.4 stored-data: Then version N counts R records read: A added, C changed, D deleted and U unchanged (and "its version N") — red → green → commit
+- [x] 2.1 stored-data: Given a dataset of orders, split by shop and by day — red → green → commit
+- [x] 2.2 stored-data: When the user reads orders 1001, 1002 and 1003 of shop 12, ordered on 18 Oct 2026 (and its Given form) — red → green → commit
+- [x] 2.3 stored-data: Then the slice "…" has N version(s) — red → green → commit
+- [x] 2.4 stored-data: Then version N counts R records read: A added, C changed, D deleted and U unchanged (and "its version N") — red → green → commit
 
 ### Unchanged records
 
-- [ ] 2.5 stored-data: When the user reads the same three orders again, with order 1002's amount changed — red → green → commit
-- [ ] 2.6 stored-data: And version 2 holds order 1002 only — red → green → commit
-- [ ] 2.7 stored-data: When the user reads the same three orders again, unchanged — red → green → commit
-- [ ] 2.8 stored-data: Then the user is told nothing changed — red → green → commit
+- [x] 2.5 stored-data: When the user reads the same three orders again, with order 1002's amount changed — red → green → commit
+- [x] 2.6 stored-data: And version 2 holds order 1002 only — red → green → commit
+- [x] 2.7 stored-data: When the user reads the same three orders again, unchanged — red → green → commit
+- [x] 2.8 stored-data: Then the user is told nothing changed — red → green → commit
 
 ### Last copy, deletes and empty reads
 
-- [ ] 2.9 stored-data: When the user reads order 1001 … twice in one read, first with an amount of 10.00, then of 12.00 — red → green → commit
-- [ ] 2.10 stored-data: Then following order 1001 shows an amount of 12.00 — red → green → commit
-- [ ] 2.11 stored-data: When the user reads that slice in full, and it returns orders 1001 and 1002 only — red → green → commit
-- [ ] 2.12 stored-data: Then version 2 is a complete read — red → green → commit
-- [ ] 2.13 stored-data: And following order 1003 shows it was removed at the source — red → green → commit
-- [ ] 2.14 stored-data: When the user reads that slice in full, and it returns no orders — red → green → commit
-- [ ] 2.15 stored-data: Then the read is refused, and the user is told the slice would be emptied — red → green → commit
-- [ ] 2.16 stored-data: Given a dataset of orders, split by shop and by day, that allows an empty slice — red → green → commit
+- [x] 2.9 stored-data: When the user reads order 1001 … twice in one read, first with an amount of 10.00, then of 12.00 — red → green → commit
+- [x] 2.10 stored-data: Then following order 1001 shows an amount of 12.00 — red → green → commit
+- [x] 2.11 stored-data: When the user reads that slice in full, and it returns orders 1001 and 1002 only — red → green → commit
+- [x] 2.12 stored-data: Then version 2 is a complete read — red → green → commit
+- [x] 2.13 stored-data: And following order 1003 shows it was removed at the source — red → green → commit
+- [x] 2.14 stored-data: When the user reads that slice in full, and it returns no orders — red → green → commit
+- [x] 2.15 stored-data: Then the read is refused, and the user is told the slice would be emptied — red → green → commit
+- [x] 2.16 stored-data: Given a dataset of orders, split by shop and by day, that allows an empty slice — red → green → commit
 
 ### Moves and following a record
 
-- [ ] 2.17 stored-data: When the user reads order 1002 again, now ordered on 19 Oct 2026 — red → green → commit
-- [ ] 2.18 stored-data: And following order 1002 shows it in the slice "Shop 12 · 19 Oct 2026" — red → green → commit
-- [ ] 2.19 stored-data: And the user has read order 1002 again, with its amount changed to 12.00 — red → green → commit
-- [ ] 2.20 stored-data: When the user follows order 1002 — red → green → commit
-- [ ] 2.21 stored-data: Then it shows an amount of 12.00, in the slice "Shop 12 · 18 Oct 2026" — red → green → commit
-- [ ] 2.22 stored-data: And it was last changed by version 2 — red → green → commit
+- [x] 2.17 stored-data: When the user reads order 1002 again, now ordered on 19 Oct 2026 — red → green → commit
+- [x] 2.18 stored-data: And following order 1002 shows it in the slice "Shop 12 · 19 Oct 2026" — red → green → commit
+- [x] 2.19 stored-data: And the user has read order 1002 again, with its amount changed to 12.00 — red → green → commit
+- [x] 2.20 stored-data: When the user follows order 1002 — red → green → commit
+- [x] 2.21 stored-data: Then it shows an amount of 12.00, in the slice "Shop 12 · 18 Oct 2026" — red → green → commit
+- [x] 2.22 stored-data: And it was last changed by version 2 — red → green → commit
 
 ### As of a commit
 
-- [ ] 2.23 stored-data: And the user has read orders 1001, 1002 and 1003 …, each for 10.00 — red → green → commit
-- [ ] 2.24 stored-data: When the user follows order 1002 as of commit 1 — red → green → commit
-- [ ] 2.25 stored-data: Then it shows an amount of 10.00 — red → green → commit
-- [ ] 2.26 stored-data: And version 1 is commit 1, and version 2 is commit 2 — red → green → commit
+- [x] 2.23 stored-data: And the user has read orders 1001, 1002 and 1003 …, each for 10.00 — red → green → commit
+- [x] 2.24 stored-data: When the user follows order 1002 as of commit 1 — red → green → commit
+- [x] 2.25 stored-data: Then it shows an amount of 10.00 — red → green → commit
+- [x] 2.26 stored-data: And version 1 is commit 1, and version 2 is commit 2 — red → green → commit
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
@@ -78,7 +78,7 @@
 - [x] 3.11.5 (added) inner: a pin records who and why, is refused above the last commit, and removing it removes the replaced base only it needed
 - [x] 3.12 Lost versions: a sealed version whose blocks are gone is marked lost (`sealed → lost`); only the transitions of the state machine are allowed
 - [x] 3.13 Tenants: another tenant's dataset, versions and records are never read or written
-- [ ] 3.14 The `fcon data` commands' parsing, output and the error helper's messages (an unknown dataset, a line that is not a JSON object, a refused read, an as-of that is no longer kept)
+- [x] 3.14 The `fcon data` commands' parsing, output and the error helper's messages (an unknown dataset, a line that is not a JSON object, a refused read, an as-of that is no longer kept)
 - [x] 3.15 `pyarrow` added to `fcon-server` with ADR 0021; deptry, the lock file, the container image builds
 - [ ] 3.16 Docs: `docs/architecture.md` (the stored data), `docs/runbook.md` (the record-block days warning), `AGENTS.md` § Project's convention 14 names ADR 0022's exception
 
