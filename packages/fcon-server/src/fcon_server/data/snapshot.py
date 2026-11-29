@@ -171,8 +171,9 @@ def _apply(dataset: Dataset, partition_id: UUID, version: _TailVersion, block: S
     not part of the version.
     """
     is_own = version.partition_id == partition_id
+    left_out = set(block.left_out_rows)
     for index, record in enumerate(decode_records(block.data)):
-        if index in block.left_out_rows:
+        if index in left_out:
             continue
         key = record_key(record.fields, dataset.key_field)
         if is_own and not record.is_deleted:

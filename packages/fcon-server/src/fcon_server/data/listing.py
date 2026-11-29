@@ -126,10 +126,11 @@ def _changes(tx: Transaction, version_id: UUID) -> list[tuple[BlockRecord, Chang
     """The version's records that are changes, in the order it holds them, each with its change."""
     changes: list[tuple[BlockRecord, Change]] = []
     for block in tx.fetch_all(_Block, _BLOCKS, {"version_id": version_id}):
+        left_out, added = set(block.left_out_rows), set(block.added_rows)
         for index, record in enumerate(decode_records(block.data)):
-            if index in block.left_out_rows:
+            if index in left_out:
                 continue
-            change: Change = "deleted" if record.is_deleted else "added" if index in block.added_rows else "changed"
+            change: Change = "deleted" if record.is_deleted else "added" if index in added else "changed"
             changes.append((record, change))
     return changes
 
