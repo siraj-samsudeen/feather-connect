@@ -1,0 +1,318 @@
+"""The declarations a flow is written with: `Dataset`, `Route`, `ParentRoute` and `Flow` (#49 point 1, rounds 3 to 6).
+
+Declarations are plain data, checked when they are made, so a mistake stops the import with
+what is wrong and how to fix it (R1.10); making one connects nowhere and reads no secret.
+Behaviour beyond the defaults is a function the developer attaches: `@dataset.transform`
+(change -> change or `Skip`) and `@route.transform` (change -> change, a list of changes, or
+`Skip`). They are kept in order here; the in-memory engine (#51) and the host run them.
+Names are the local half of a catalog name (`shop-flows.orders`): a letter, then up to 63 of
+a-z, 0-9, `-` and `_`.
+"""
+
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Literal, cast
+
+from fcon_sdk.change_detection import ChangeDetection, Cursor, Events, Full
+from fcon_sdk.connectors import REPEAT_SAFE, Destination, Source, implements
+from fcon_sdk.core.partitions import Scheme
+from fcon_sdk.core.shape import Shape, read_shape
+from fcon_sdk.errors import FlowCodeError
+from fcon_sdk.partitioning import ByKeyHash, Split, scheme_of, splits_of
+from fcon_sdk.values import is_count
+
+type OnInvalid = Literal["set_aside", "fail_version"]
+type WriteMode = Literal["upsert", "replace_slice", "append"]
+type Transform = Callable[..., object]
+
+_NAME = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_ON_INVALID = ("set_aside", "fail_version")
+_WRITE_MODES = ("upsert", "replace_slice", "append")
+
+
+def check_name(kind: str, name: object) -> str:
+    """`name` when it can be a local catalog name; `kind` says what it names, for the error."""
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise FlowCodeError(
+            "bad-name",
+            f"{kind} {name!r}",
+            f"{name!r} cannot name a {kind}",
+            "A name is a letter, then up to 63 of a-z, 0-9, - and _, such as orders or orders-sync.",
+        )
+    return name
+
+
+def _refuse(where: str, code: str, message: str, fix: str) -> FlowCodeError:
+    """A declaration's error, for `raise`."""
+    return FlowCodeError(code, where, message, fix)
+
+
+@dataclass(eq=False)
+class Dataset:
+    """The data one source gives: its source, key, partitions, how change is found, and optionally its shape.
+
+    `shape` maps fields to Python types; `on_invalid` sets an invalid record aside or fails the
+    read; `personal` and `person_key` name personal fields and the field that identifies a
+    person (#31 point 13); `transform_version` is bumped when a transform's output changes;
+    `fingerprint_exclude` names fields that change on every read; `allow_empty` lets a
+    complete read empty a slice; `partition_labels` gives a slice's labels from its values.
+    """
+
+    name: str
+    source: Source
+    key: str | None = None
+    partition: Split | Sequence[Split] | None = None
+    change: ChangeDetection | None = None
+    shape: Shape | Mapping[str, object] | None = None
+    on_invalid: OnInvalid = "set_aside"
+    personal: tuple[str, ...] = ()
+    person_key: str | None = None
+    renamed_from: str | None = None
+    budget: str | None = None
+    transform_version: int = 1
+    fingerprint_exclude: tuple[str, ...] = ()
+    allow_empty: bool = False
+    partition_labels: Callable[[Mapping[str, object]], Mapping[str, str]] | None = None
+    transforms: list[Transform] = field(default_factory=list[Transform], init=False)
+    scheme: Scheme = field(default_factory=Scheme, init=False)
+
+    def __post_init__(self) -> None:
+        check_name("dataset", self.name)
+        where = f"dataset {self.name}"
+        source = cast(object, self.source)  # the code that made it is not type-checked
+        if not isinstance(source, Source):
+            raise _refuse(
+                where, "not-a-source", f"the source is {self.source!r}", "Give an instance of a Source class."
+            )
+        if not isinstance(self.key, str) or not self.key:
+            raise _refuse(
+                where,
+                "dataset-without-key",
+                f"the dataset {self.name} has no key",
+                'Name the field that identifies a record, such as key="order_id".',
+            )
+        self._check_change(where)
+        self.scheme = scheme_of(where, self._splits(where))
+        self._check_shape(where)
+        self._check_rest(where)
+
+    def _check_change(self, where: str) -> None:
+        """Refuses a dataset that does not say how change is found."""
+        if not isinstance(self.change, Cursor | Full | Events):
+            raise _refuse(
+                where,
+                "dataset-without-change",
+                f"the dataset {self.name} does not say how change is found",
+                'Give change=Cursor("updated_at"), Full() or Events().',
+            )
+
+    def _splits(self, where: str) -> tuple[Split, ...]:
+        """The dataset's splits; a pushed dataset is split by its key's hash only, four buckets by default."""
+        splits = splits_of(where, self.partition)
+        if not isinstance(self.change, Events):
+            return splits
+        if not splits:
+            return (ByKeyHash(),)
+        if any(not isinstance(each, ByKeyHash) for each in splits):
+            raise _refuse(
+                where,
+                "pushed-dataset-split",
+                "a pushed dataset is split by something other than its key's hash",
+                "Leave partition out, or give ByKeyHash(buckets), so each key keeps its order.",
+            )
+        return splits
+
+    def _check_shape(self, where: str) -> None:
+        """Reads the declared shape into plain data, and refuses an `on_invalid` it does not know."""
+        if self.shape is not None and not isinstance(self.shape, tuple):
+            try:
+                self.shape = read_shape(self.shape)
+            except ValueError as err:
+                raise _refuse(
+                    where,
+                    "bad-shape",
+                    str(err),
+                    "Give each field one of str, int, float, Decimal, bool, date, datetime, dict or list, or one | None.",
+                ) from None
+        if self.on_invalid not in _ON_INVALID:
+            raise _refuse(
+                where, "bad-on-invalid", f"on_invalid is {self.on_invalid!r}", 'Give "set_aside" or "fail_version".'
+            )
+
+    def _check_rest(self, where: str) -> None:
+        """Refuses a rename to itself, a key left out of the fingerprint, and a `transform_version` below 1."""
+        if self.renamed_from is not None and check_name("dataset", self.renamed_from) == self.name:
+            raise _refuse(where, "renamed-from-itself", "it is renamed from its own name", "Leave out renamed_from.")
+        if self.key in self.fingerprint_exclude:
+            raise _refuse(
+                where,
+                "key-not-fingerprinted",
+                f"the key {self.key} is left out of the fingerprint",
+                "Leave only fields that change on every read out of fingerprint_exclude.",
+            )
+        if not is_count(self.transform_version, least=1):
+            raise _refuse(
+                where,
+                "bad-transform-version",
+                f"transform_version is {self.transform_version!r}",
+                "Give a whole number from 1 up, and raise it when a transform's output changes.",
+            )
+
+    @property
+    def key_field(self) -> str:
+        """The field that identifies a record, always set once the dataset is made."""
+        return self.key or ""
+
+    @property
+    def declared_shape(self) -> Shape | None:
+        """The shape as plain data, once the dataset is made; None when none is declared."""
+        return self.shape if isinstance(self.shape, tuple) else None
+
+    def transform(self, function: Transform) -> Transform:
+        """Attaches a dataset transform, run before sealing: `fn(change, ctx)` returns a change or `Skip`."""
+        self.transforms.append(function)
+        return function
+
+
+@dataclass(frozen=True)
+class ParentRoute:
+    """The route a child route waits for, record by record: the parent dataset, its route's name, the linking field."""
+
+    dataset: Dataset
+    route: str
+    link_field: str
+
+
+def _destination_name(destination: Destination) -> str:
+    """The destination's name, for a route's default name."""
+    name = getattr(destination, "name", None)
+    if not isinstance(name, str):
+        raise _refuse(
+            f"destination {type(destination).__name__}",
+            "destination-without-name",
+            "the destination has no name",
+            "Call super().__init__(name) in its __init__, or give the route a name=.",
+        )
+    return name
+
+
+def _check_destination(where: str, destination: object) -> None:
+    """Refuses a destination that is not one, says no way to be repeat-safe, or cannot write."""
+    if not isinstance(destination, Destination):
+        raise _refuse(
+            where,
+            "not-a-destination",
+            f"the destination is {destination!r}",
+            "Give an instance of a Destination class.",
+        )
+    kind = type(destination).__name__
+    if destination.repeat_safe not in REPEAT_SAFE:
+        raise _refuse(
+            where,
+            "not-repeat-safe",
+            f"{kind} does not say how sending a change twice does no harm",
+            f"Set repeat_safe to one of {', '.join(REPEAT_SAFE)}.",
+        )
+    if destination.repeat_safe == "search_first" and not implements(destination, "find"):
+        raise _refuse(
+            where,
+            "search-first-without-find",
+            f"{kind} searches first but has no find()",
+            "Implement find(ctx, change).",
+        )
+    if not (implements(destination, "write") or implements(destination, "write_each")):
+        raise _refuse(where, "cannot-write", f"{kind} has neither write() nor write_each()", "Implement one of them.")
+
+
+@dataclass(eq=False)
+class Route:
+    """One destination of a flow: its name in the catalog (the destination's by default), how it writes, its parent.
+
+    `write_mode` "append" needs a `dedupe_key`; `priority` orders its work beside other routes'.
+    """
+
+    destination: Destination
+    name: str | None = None
+    parent: ParentRoute | None = None
+    priority: int | None = None
+    write_mode: WriteMode = "upsert"
+    dedupe_key: str | None = None
+    renamed_from: str | None = None
+    transforms: list[Transform] = field(default_factory=list[Transform], init=False)
+
+    def __post_init__(self) -> None:
+        _check_destination("route", self.destination)
+        self.name = check_name("route", self.name if self.name is not None else _destination_name(self.destination))
+        where = f"route {self.name}"
+        if self.write_mode not in _WRITE_MODES:
+            raise _refuse(
+                where, "bad-write-mode", f"write_mode is {self.write_mode!r}", f"Give one of {', '.join(_WRITE_MODES)}."
+            )
+        if (self.write_mode == "append") != (self.dedupe_key is not None):
+            raise _refuse(
+                where,
+                "dedupe-key",
+                "an appending route needs a dedupe key, and only an appending route takes one",
+                'Give write_mode="append" with dedupe_key="<field>", or neither.',
+            )
+        if self.renamed_from is not None and check_name("route", self.renamed_from) == self.name:
+            raise _refuse(where, "renamed-from-itself", "it is renamed from its own name", "Leave out renamed_from.")
+
+    @property
+    def local_name(self) -> str:
+        """The route's name, always set once it is made."""
+        return self.name or ""
+
+    def transform(self, function: Transform) -> Transform:
+        """Attaches a route transform: `fn(change, ctx)` returns a change, a list of changes (not for a delete), or `Skip`."""
+        self.transforms.append(function)
+        return function
+
+
+@dataclass(eq=False)
+class Flow:
+    """A piece of work that runs: one dataset, sent to its routes, on an optional schedule (five cron fields).
+
+    `to` takes routes and destinations; a destination gets a default route. Two routes need
+    different names.
+    """
+
+    name: str
+    dataset: Dataset
+    to: Sequence[Route | Destination]
+    schedule: str | None = None
+    routes: tuple[Route, ...] = field(default=(), init=False)
+
+    def __post_init__(self) -> None:
+        check_name("flow", self.name)
+        where = f"flow {self.name}"
+        dataset = cast(object, self.dataset)  # the code that made it is not type-checked
+        if not isinstance(dataset, Dataset):
+            raise _refuse(where, "not-a-dataset", f"the dataset is {self.dataset!r}", "Give a Dataset.")
+        self.routes = tuple(each if isinstance(each, Route) else Route(each) for each in self.to)
+        if not self.routes:
+            raise _refuse(
+                where, "flow-without-routes", "the flow sends its dataset nowhere", "Give to=[a destination]."
+            )
+        names = [route.local_name for route in self.routes]
+        if twice := next((name for name in names if names.count(name) > 1), None):
+            raise _refuse(
+                where,
+                "route-named-twice",
+                f"two routes are named {twice}",
+                'Give one of them its own name, such as Route(destination, name="crm-eu").',
+            )
+
+    def route(self, name: str) -> Route:
+        """The flow's route of that name, to attach its transforms.
+
+        Raises `FlowCodeError` when the flow has none.
+        """
+        found = next((route for route in self.routes if route.name == name), None)
+        if found is None:
+            known = ", ".join(route.local_name for route in self.routes)
+            raise _refuse(
+                f"flow {self.name}", "no-such-route", f"the flow has no route {name}", f"Use one of: {known}."
+            )
+        return found

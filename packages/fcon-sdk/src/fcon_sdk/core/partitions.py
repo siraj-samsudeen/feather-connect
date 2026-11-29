@@ -16,6 +16,8 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
+from fcon_sdk.values import Partition
+
 type Kind = Literal["value", "day", "month", "bucket"]
 
 
@@ -139,3 +141,12 @@ def business_name(scheme: Scheme, values: Mapping[str, object], labels: Mapping[
     parts = [labels.get(field.name) or _part_name(field, values[field.name]) for field in scheme.fields]
     return _JOIN.join(parts) or ALL
 
+
+def partition_of(scheme: Scheme, record: Mapping[str, object], key: str) -> Partition:
+    """The partition a record belongs to: its slice values and the slice's UTC range.
+
+    Raises `ValueError` when the record lacks a field the scheme takes its values from.
+    """
+    values = slice_values(scheme, record, key)
+    starts_at, ends_at = slice_bounds(scheme, values)
+    return Partition(values, starts_at, ends_at)

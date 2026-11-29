@@ -12,7 +12,7 @@ fields count.
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import cast
@@ -58,13 +58,15 @@ def fingerprint(record: Mapping[str, object], shape: Sequence[str] | None = None
     return hashlib.sha256(canonical_json(counted).encode()).digest()
 
 
-def record_fingerprint(record: Mapping[str, object], shape: Sequence[str] | None) -> bytes:
-    """The record's fingerprint, a field that is null counted as absent.
+def record_fingerprint(
+    record: Mapping[str, object], shape: Sequence[str] | None, exclude: Collection[str] = ()
+) -> bytes:
+    """The record's fingerprint, a field that is null counted as absent, the `exclude` fields left out.
 
     A block has a column for every field of any of its records, so a record read back from one
     has a null for each field it lacked; leaving nulls out gives it the fingerprint it was read
-    with.
+    with. `exclude` names fields that change on every read (#31 point 5, `fingerprint_exclude`).
     """
     if shape is not None:
-        return fingerprint(record, shape)
-    return fingerprint({name: value for name, value in record.items() if value is not None})
+        return fingerprint(record, [field for field in shape if field not in exclude])
+    return fingerprint({name: value for name, value in record.items() if value is not None and name not in exclude})
