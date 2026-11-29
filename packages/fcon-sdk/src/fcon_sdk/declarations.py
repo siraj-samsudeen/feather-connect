@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Literal, cast
 
 from fcon_sdk.change_detection import ChangeDetection, Cursor, Events, Full
-from fcon_sdk.connectors import REPEAT_SAFE, Destination, Source, implements
+from fcon_sdk.connectors import DELETES, REPEAT_SAFE, Destination, Source, implements
 from fcon_sdk.core.partitions import Scheme
 from fcon_sdk.core.shape import Shape, read_shape
 from fcon_sdk.errors import FlowCodeError
@@ -213,6 +213,13 @@ def _check_destination(where: str, destination: object) -> None:
             "not-repeat-safe",
             f"{kind} does not say how sending a change twice does no harm",
             f"Set repeat_safe to one of {', '.join(REPEAT_SAFE)}.",
+        )
+    if destination.deletes not in DELETES:
+        raise _refuse(
+            where,
+            "bad-deletes",
+            f"{kind} does deletes {destination.deletes!r}",
+            f"Set deletes to one of {', '.join(DELETES)}.",
         )
     if destination.repeat_safe == "search_first" and not implements(destination, "find"):
         raise _refuse(
