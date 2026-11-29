@@ -1,12 +1,13 @@
-"""Fingerprints: whether a record changed, as SHA-256 of one canonical JSON form (stored-versions, decision 11).
+"""Fingerprints: whether a record changed, as SHA-256 of one canonical JSON form (#49, `fcon_core`).
 
-Record state keeps each record's fingerprint; reading and sealing compare a record's new one with
-it. The form is JSON with keys sorted and no spaces, written by one `json.dumps` per record. A
-value JSON has no type for is written as a one-member object that names its type, so it never
-spells the same as a string: a decimal as its own text, `{"$decimal":"12.00"}`, so `12.00` stays
-`12.00`; a time as `{"$time":...}` in UTC ISO 8601 (a time without an offset is taken as UTC); a
-date as `{"$date":...}` in ISO 8601. `1` and `1.0` differ. When the dataset declares a shape,
-only its fields count.
+Record state keeps each record's fingerprint; the server's reading and sealing, and the in-memory
+engine, compare a record's new one with it (stored-versions, decision 11). The form is JSON with
+keys sorted and no spaces, written by one `json.dumps` per record. A value JSON has no type for is
+written as a one-member object that names its type, so it never spells the same as a string: a
+decimal as its own text, `{"$decimal":"12.00"}`, so `12.00` stays `12.00`; a time as
+`{"$time":...}` in UTC ISO 8601 (a time without an offset is taken as UTC); a date as
+`{"$date":...}` in ISO 8601. `1` and `1.0` differ. When the dataset declares a shape, only its
+fields count.
 """
 
 import hashlib
@@ -55,3 +56,15 @@ def fingerprint(record: Mapping[str, object], shape: Sequence[str] | None = None
     """
     counted = record if shape is None else {field: record.get(field) for field in shape}
     return hashlib.sha256(canonical_json(counted).encode()).digest()
+
+
+def record_fingerprint(record: Mapping[str, object], shape: Sequence[str] | None) -> bytes:
+    """The record's fingerprint, a field that is null counted as absent.
+
+    A block has a column for every field of any of its records, so a record read back from one
+    has a null for each field it lacked; leaving nulls out gives it the fingerprint it was read
+    with.
+    """
+    if shape is not None:
+        return fingerprint(record, shape)
+    return fingerprint({name: value for name, value in record.items() if value is not None})

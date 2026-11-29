@@ -6,6 +6,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
+    "fcon-sdk",
     "fastapi",
     "starlette",
     "psycopg[binary]",
@@ -17,6 +18,9 @@ dependencies = [
     "pyarrow>=26.0.1",
     "tzdata>=2026.6",
 ]
+
+[tool.uv.sources]
+fcon-sdk = { workspace = true }
 
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]

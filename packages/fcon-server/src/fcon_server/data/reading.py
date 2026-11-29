@@ -22,9 +22,12 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from fcon_sdk.core.fingerprints import record_fingerprint
+from fcon_sdk.core.keys import record_key
+from fcon_sdk.core.partitions import Values, business_name, slice_values, values_key
 from fcon_server.data import sealing
 from fcon_server.data.blocks import BlockRecord, decode_fingerprints, encode_keys, encode_records
-from fcon_server.data.partitions import Partition, Values, business_name, ensure_partition, slice_values, values_key
+from fcon_server.data.partitions import Partition, ensure_partition
 from fcon_server.data.versions import (
     VERSION_COLUMNS,
     Dataset,
@@ -35,8 +38,6 @@ from fcon_server.data.versions import (
     move_state,
     open_versions,
     partitions,
-    record_fingerprint,
-    record_key,
     remove_blocks,
     stored_blocks,
     write_blocks,

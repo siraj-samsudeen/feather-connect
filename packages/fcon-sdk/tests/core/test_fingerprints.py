@@ -1,4 +1,4 @@
-"""Fingerprints: SHA-256 of one canonical JSON form of a record (stored-versions, design decision 11)."""
+"""Fingerprints: SHA-256 of one canonical JSON form of a record (`fcon_sdk.core.fingerprints`; stored-versions, decision 11)."""
 
 import hashlib
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -7,7 +7,7 @@ from types import MappingProxyType
 
 import pytest
 
-from fcon_server.data.fingerprints import canonical_json, fingerprint
+from fcon_sdk.core.fingerprints import canonical_json, fingerprint
 
 
 def test_a_fingerprint_is_the_sha256_of_the_canonical_form():

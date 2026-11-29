@@ -1,58 +1,32 @@
-"""Partitions: how a dataset is split into slices, and each slice's row (stored-versions, design decision 10).
+"""A dataset's slices in the store, and the `fcon data` command's texts (stored-versions, decision 10).
 
-A scheme is plain data: its fields in order, each a plain value of a record's field, the `day`
-or `month` of a time field in the scheme's time zone, or a `bucket` of the key's SHA-256, never
-Python's `hash()`, which changes between runs. From it come a record's slice values, their one
-canonical spelling, the slice's start and end in UTC (through `zoneinfo`, so a daylight-saving
-day is 23 or 25 hours) and its business name, made each time it is shown. `parse_scheme` and
-`parse_slice` read the `fcon data` command's `--by` and `--slice` texts. `ensure_partition`
-gets or makes the slice's row in `fcon.partition` through the store.
+What a scheme gives (a record's slice values, their spelling, UTC bounds and business name) is
+the shared core's (`fcon_sdk.core.partitions`). Here: `parse_scheme` and `parse_slice` read the
+`fcon data` command's `--by` and `--slice` texts, and `ensure_partition` gets or makes the
+slice's row in `fcon.partition` through the store.
 """
 
-import hashlib
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, timedelta
-from typing import Any, Literal, cast
+from datetime import date, datetime
+from typing import cast
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from psycopg.types.json import Jsonb
 
+from fcon_sdk.core.partitions import Field, Kind, Scheme, Values, slice_bounds, values_key
 from fcon_server.store.tables import PARTITION
 from fcon_server.store.transaction import Transaction
 
-type Kind = Literal["value", "day", "month", "bucket"]
-type Values = dict[str, Any]
-
-ALL = "All"  # the one slice of a dataset with no scheme
-_JOIN = " · "
 _KINDS: tuple[Kind, ...] = ("value", "day", "month", "bucket")
+
+
 _WHOLE_NUMBER = re.compile(r"-?\d+")
+
+
 _MONTH = re.compile(r"\d{4}-\d{2}")
-
-
-@dataclass(frozen=True)
-class Field:
-    """One field of a scheme: the slice value's `name`, its `kind`, the record's field it is taken from.
-
-    A `bucket` takes no record field: it is the key's SHA-256 modulo `buckets`.
-    """
-
-    name: str
-    kind: Kind
-    source: str = ""
-    buckets: int = 0
-
-
-@dataclass(frozen=True)
-class Scheme:
-    """How a dataset is split: its fields in order, and the time zone its days and months are in."""
-
-    fields: tuple[Field, ...] = ()
-    time_zone: str = "UTC"
 
 
 @dataclass(frozen=True)
@@ -68,97 +42,6 @@ class Partition:
     labels: dict[str, str]
     last_version_number: int
     row_version: int
-
-
-def _local_time(value: object, zone: ZoneInfo) -> datetime:
-    """A record's time as a time in `zone`; a time without an offset is taken to be in `zone`."""
-    moment = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=zone)
-    return moment.astimezone(zone)
-
-
-def _bucket(key: str, buckets: int) -> int:
-    """The key's bucket: the first 8 bytes of its SHA-256, modulo the count, the same on every run."""
-    return int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], "big") % buckets
-
-
-def slice_values(scheme: Scheme, record: Mapping[str, object], key: str) -> Values:
-    """The values of the slice `record` belongs to, by field name; `{}` for a dataset with no scheme.
-
-    Raises `ValueError` when the record lacks a field the scheme takes its values from.
-    """
-    zone = ZoneInfo(scheme.time_zone)
-    values: Values = {}
-    for field in scheme.fields:
-        if field.kind == "bucket":
-            values[field.name] = _bucket(key, field.buckets)
-            continue
-        if field.source not in record:
-            raise ValueError(f"the record has no {field.source}, which the slice's {field.name} comes from")
-        value = record[field.source]
-        if field.kind == "day":
-            value = _local_time(value, zone).date().isoformat()
-        elif field.kind == "month":
-            value = f"{_local_time(value, zone):%Y-%m}"
-        values[field.name] = value
-    return values
-
-
-# Kept, not made per call as `json.dumps` with options does: reading spells every record's values.
-_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-
-
-def values_key(values: Mapping[str, object]) -> str:
-    """The values' one canonical spelling: JSON, keys sorted, no spaces."""
-    return _ENCODER.encode(values)
-
-
-def _next_month(month: date) -> date:
-    """The first day of the month after `month`'s."""
-    return date(month.year + month.month // 12, month.month % 12 + 1, 1)
-
-
-def _utc_midnight(day: date, zone: ZoneInfo) -> datetime:
-    """The instant `day` starts in `zone`, in UTC."""
-    return datetime(day.year, day.month, day.day, tzinfo=zone).astimezone(UTC)
-
-
-def slice_bounds(scheme: Scheme, values: Mapping[str, object]) -> tuple[datetime | None, datetime | None]:
-    """The slice's start and end in UTC, from its first day or month field; None and None without one."""
-    zone = ZoneInfo(scheme.time_zone)
-    for field in scheme.fields:
-        if field.kind == "day":
-            day = date.fromisoformat(str(values[field.name]))
-            return _utc_midnight(day, zone), _utc_midnight(day + timedelta(days=1), zone)
-        if field.kind == "month":
-            month = date.fromisoformat(f"{values[field.name]}-01")
-            return _utc_midnight(month, zone), _utc_midnight(_next_month(month), zone)
-    return None, None
-
-
-def _part_name(field: Field, value: object) -> str:
-    """One field's part of a business name: "Shop 12", "18 Oct 2026", "Oct 2026", "Bucket 7 of 32"."""
-    match field.kind:
-        case "day":
-            day = date.fromisoformat(str(value))
-            return f"{day.day} {day:%b %Y}"
-        case "month":
-            return f"{date.fromisoformat(f'{value}-01'):%b %Y}"
-        case "bucket":
-            return f"Bucket {value} of {field.buckets}"
-        case _:  # a plain value
-            return f"{field.name.replace('_', ' ').capitalize()} {value}"
-
-
-def business_name(scheme: Scheme, values: Mapping[str, object], labels: Mapping[str, str] | None = None) -> str:
-    """The slice's name as a person reads it, its fields' parts in order: "Shop 12 · 18 Oct 2026".
-
-    A label from code for a field replaces that field's part; a dataset with no scheme has "All".
-    """
-    labels = labels or {}
-    parts = [labels.get(field.name) or _part_name(field, values[field.name]) for field in scheme.fields]
-    return _JOIN.join(parts) or ALL
 
 
 def _parse_field(text: str) -> Field:

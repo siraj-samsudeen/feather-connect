@@ -14,8 +14,9 @@ from uuid import UUID
 
 import pytest
 
+from fcon_sdk.core.partitions import Field, Scheme
 from fcon_server.data import sealing
-from fcon_server.data.partitions import Field, Scheme, ensure_partition
+from fcon_server.data.partitions import ensure_partition
 from fcon_server.data.reading import Read, start_read
 from fcon_server.data.sealing import SEALING_LOCK_CLASS, SliceResult, lock_partitions
 from fcon_server.data.versions import Dataset

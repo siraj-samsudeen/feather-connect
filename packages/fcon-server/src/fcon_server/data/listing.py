@@ -9,9 +9,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import UUID
 
+from fcon_sdk.core.keys import record_key
+from fcon_sdk.core.partitions import business_name
 from fcon_server.data.blocks import BlockRecord, decode_records
-from fcon_server.data.partitions import Partition, business_name
-from fcon_server.data.versions import Counts, Dataset, VersionKind, VersionState, record_key
+from fcon_server.data.partitions import Partition
+from fcon_server.data.versions import Counts, Dataset, VersionKind, VersionState
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store, Transaction
 

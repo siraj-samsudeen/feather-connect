@@ -22,8 +22,9 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from fcon_sdk.core.partitions import business_name
 from fcon_server.data.blocks import BlockRecord, decode_fingerprints, decode_keys, encode_records
-from fcon_server.data.partitions import Partition, business_name
+from fcon_server.data.partitions import Partition
 from fcon_server.data.versions import (
     VERSION_COLUMNS,
     Counts,

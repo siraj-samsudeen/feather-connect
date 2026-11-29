@@ -6,6 +6,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
+    "fcon-sdk",
     "fcon-server",
     "psycopg>=3.3.9",
     "uvicorn",
@@ -15,6 +16,7 @@ dependencies = [
 fcon = "fcon_cli.main:entry"
 
 [tool.uv.sources]
+fcon-sdk = { workspace = true }
 fcon-server = { workspace = true }
 
 [build-system]

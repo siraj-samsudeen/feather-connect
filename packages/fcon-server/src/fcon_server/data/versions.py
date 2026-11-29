@@ -3,9 +3,8 @@
 Stored-versions design decisions 2 to 5 and § Tables. `reading` opens versions and writes their
 blocks; `sealing` seals them; `listing` shows them. Here: what a read knows of its dataset
 (`Dataset`), a version's row (`VersionRow`) and its counts, the state machine (open → sealed or
-cleaned up; sealed → lost or expired, and nothing else), writing blocks set-based (ADR 0022), a
-record's key and fingerprint as both reading and sealing compute them, the errors a command can
-show, and the check that marks a sealed version lost when one of its blocks is gone.
+cleaned up; sealed → lost or expired, and nothing else), writing blocks set-based (ADR 0022), the
+errors a command can show, and the check that marks a sealed version lost when one of its blocks is gone.
 """
 
 from collections.abc import Mapping, Sequence
@@ -14,8 +13,8 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from fcon_server.data.fingerprints import fingerprint
-from fcon_server.data.partitions import Partition, Scheme
+from fcon_sdk.core.partitions import Scheme
+from fcon_server.data.partitions import Partition
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.tables import VERSION
@@ -118,29 +117,6 @@ class EmptySliceError(Exception):
     def __init__(self, slice_name: str) -> None:
         super().__init__(f'the read returned no records for the slice "{slice_name}" and would empty it')
         self.slice_name = slice_name
-
-
-def record_key(record: Mapping[str, object], key_field: str) -> str:
-    """The record's key as record state keeps it: the key field's value as text.
-
-    Raises `ValueError` when the record has no value for the key field.
-    """
-    value = record.get(key_field)
-    if value is None:
-        raise ValueError(f"a record has no {key_field}, the dataset's key")
-    return str(value)
-
-
-def record_fingerprint(record: Mapping[str, object], shape: Sequence[str] | None) -> bytes:
-    """The record's fingerprint, a field that is null counted as absent.
-
-    A block has a column for every field of any of its records, so a record read back from one
-    has a null for each field it lacked; leaving nulls out gives it the fingerprint it was read
-    with.
-    """
-    if shape is not None:
-        return fingerprint(record, shape)
-    return fingerprint({name: value for name, value in record.items() if value is not None})
 
 
 def move_state(tx: Transaction, version: VersionRow, to: VersionState, values: Mapping[str, object]) -> int:
