@@ -40,7 +40,7 @@
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
-- [ ] 3.1 Move issue 35's fingerprint and slice rules into `fcon_sdk.core` (`refactor:`, same pass count); `fcon-server` depends on `fcon-sdk`; the server keeps `ensure_partition` and the `--by`/`--slice` parsing
+- [x] 3.1 Move issue 35's fingerprint and slice rules into `fcon_sdk.core` (`refactor:`, same pass count); `fcon-server` depends on `fcon-sdk`; the server keeps `ensure_partition` and the `--by`/`--slice` parsing
 - [x] 3.2 Declarations: every refusal of `Dataset`, `Flow`, `Route`, `Cursor`, `Full`, `Events`, the partition schemes and `ParentRoute`, each naming what is wrong and the fix (names, key, change, `on_invalid`, write mode and dedupe key, a pushed dataset split other than by key hash, two routes with one name, a destination not repeat-safe or `search_first` without `find`)
 - [x] 3.3 Connectors: `Source` and `Destination` defaults (`write` through `write_each`, the optional methods), and which optional ones a connector implements
 - [x] 3.4 Contract types: `Block` (cursor size cap, `last`), `Deleted`, `Skip`, `Position`, `Partition`, `SourceChange`, `Change`, `ChangeBlock`, `Outcome`, `Outcomes.all_applied`, `Retry`, `Fail`

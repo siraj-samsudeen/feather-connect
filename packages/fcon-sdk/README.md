@@ -13,20 +13,25 @@ import fcon_sdk as fc
 class CrmSettings(fc.Settings):
     batch_size: int = 500
     region: Literal["eu", "in"] = "in"
-    token: fc.Secret = fc.Secret("crm_token")      # a name; its value comes from the environment
+    token: fc.Secret = fc.Secret("crm_token")  # a name; its value comes from the environment
 
 
 class Crm(fc.Destination):
-    repeat_safe = "idempotency_key"                 # how sending a change twice does no harm
+    repeat_safe = "idempotency_key"  # how sending a change twice does no harm
     settings = CrmSettings
 
-    def write_each(self, ctx, change):              # or write(ctx, block) for bulk writes
+    def write_each(self, ctx, change):  # or write(ctx, block) for bulk writes
         return fc.Outcome("applied")
 
 
-orders = fc.Dataset("orders", source=ShopDatabase("shop.orders"), key="order_id",
-                    partition=fc.ByDay("created_at"), change=fc.Cursor("updated_at"),
-                    shape={"order_id": int, "total": Decimal})
+orders = fc.Dataset(
+    "orders",
+    source=ShopDatabase("shop.orders"),
+    key="order_id",
+    partition=fc.ByDay("created_at"),
+    change=fc.Cursor("updated_at"),
+    shape={"order_id": int, "total": Decimal},
+)
 flow = fc.Flow("orders-sync", orders, to=[Warehouse("dw"), Crm("crm")], schedule="*/15 * * * *")
 ```
 
