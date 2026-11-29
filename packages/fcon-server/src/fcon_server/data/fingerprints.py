@@ -36,12 +36,16 @@ def _tagged(value: object) -> object:
             raise TypeError(f"a {type(value).__name__} has no JSON form for a fingerprint")
 
 
+# Kept, not made per call as `json.dumps` with options does: it is made once per record read.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=_tagged)
+
+
 def canonical_json(value: object) -> str:
     """The one JSON spelling of `value`: keys sorted, no spaces, decimals, times and dates tagged.
 
     Raises `TypeError` for a value with no JSON form, such as a set.
     """
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=_tagged)
+    return _ENCODER.encode(value)
 
 
 def fingerprint(record: Mapping[str, object], shape: Sequence[str] | None = None) -> bytes:

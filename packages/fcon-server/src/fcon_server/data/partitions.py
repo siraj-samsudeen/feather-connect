@@ -105,9 +105,13 @@ def slice_values(scheme: Scheme, record: Mapping[str, object], key: str) -> Valu
     return values
 
 
+# Kept, not made per call as `json.dumps` with options does: reading spells every record's values.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 def values_key(values: Mapping[str, object]) -> str:
     """The values' one canonical spelling: JSON, keys sorted, no spaces."""
-    return json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _ENCODER.encode(values)
 
 
 def _next_month(month: date) -> date:

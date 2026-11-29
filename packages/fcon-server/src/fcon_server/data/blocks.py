@@ -49,6 +49,7 @@ ENCRYPTED = b"fcon.encrypted"  # field metadata, reserved for erasure (ADR 0023)
 PERSON_KEY = b"person-key"  # ENCRYPTED's value: encrypted with the person's own key
 PERSON = "_fcon_person"  # reserved: the person whose key encrypts the row's personal fields
 _SIMPLE = (bool, int, float, str, datetime, date)
+_PLAIN = frozenset({bool, int, float, str, date})  # simple types with nothing more to compare
 _COMPRESSION = "zstd"
 
 
@@ -75,10 +76,22 @@ def _type_of(value: object) -> object:
     return type(value) if isinstance(value, _SIMPLE) else None
 
 
+def _is_typed(values: list[Any]) -> bool:
+    """Whether the values share one simple type, so they make a typed column.
+
+    Most columns hold one plain type, seen from the values' types alone; decimals' places and
+    times' offsets are compared only when there is more to see.
+    """
+    kinds = {type(value) for value in values if value is not None}
+    if len(kinds) == 1 and kinds <= _PLAIN:
+        return True
+    types = {_type_of(value) for value in values if value is not None}
+    return len(types) <= 1 and None not in types
+
+
 def _column(name: str, values: list[Any]) -> tuple[Any, Any]:
     """One field's column: typed when its values share one simple type, else JSON text marked so."""
-    types = {_type_of(value) for value in values if value is not None}
-    if len(types) <= 1 and None not in types:
+    if _is_typed(values):
         array = pa.array(values)
         return pa.field(name, array.type), array
     texts = [None if value is None else canonical_json(value) for value in values]
