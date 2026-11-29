@@ -80,7 +80,7 @@
 - [x] 3.13 Tenants: another tenant's dataset, versions and records are never read or written
 - [x] 3.14 The `fcon data` commands' parsing, output and the error helper's messages (an unknown dataset, a line that is not a JSON object, a refused read, an as-of that is no longer kept)
 - [x] 3.15 `pyarrow` added to `fcon-server` with ADR 0021; deptry, the lock file, the container image builds
-- [ ] 3.16 Docs: `docs/architecture.md` (the stored data), `docs/runbook.md` (the record-block days warning), `AGENTS.md` § Project's convention 14 names ADR 0022's exception
+- [x] 3.16 Docs: `docs/architecture.md` (the stored data), `docs/runbook.md` (the record-block days warning), `AGENTS.md` § Project's convention 14 names ADR 0022's exception
 
 ## 4. Completion
 
