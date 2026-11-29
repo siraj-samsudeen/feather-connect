@@ -57,7 +57,7 @@
 ## 4. Completion
 
 - [x] 4.1 Run the full suite: every scenario passes, zero pending/undefined steps, HTML report generated
-- [ ] 4.2 The end-of-change checks (ruff, format, pyright strict, vulture, deptry from each package, pytest at 100%), and CI green on the PR
+- [x] 4.2 The end-of-change checks (ruff, format, pyright strict, vulture, deptry from each package, pytest at 100%), and CI green on the PR
 - [x] 4.3 The code review by a different model (data, audit, permissions), findings triaged, at most 3 rounds
-- [ ] 4.4 Review videos of the catalog and settings journey, watched by the owner
-- [ ] 4.5 Run `openspec validate catalog-and-settings --type change` before archive
+- [x] 4.4 Review videos of the catalog and settings journey, watched by the owner
+- [x] 4.5 Run `openspec validate catalog-and-settings --type change` before archive
