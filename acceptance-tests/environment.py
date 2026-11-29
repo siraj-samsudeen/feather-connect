@@ -13,6 +13,7 @@ from pages.container_host import ContainerHost
 from pages.data_commands import DataCommands
 from pages.database_commands import DatabaseCommands
 from pages.first_admin import FirstAdministrator
+from pages.flow_code import FlowCode
 from pages.form_expired_page import FormExpiredPage
 from pages.monitor import Monitor
 from pages.not_found_page import NotFoundPage
@@ -28,7 +29,7 @@ from support import auth, captions, docker, run_database, stack, world
 
 # Capabilities whose scenarios open no web page: with VIDEO=1 they are shown on
 # a terminal-like page of the test's own (support/screen.py).
-SCREEN_FEATURES = ("Catalog and Settings", "Database upgrades", "Logs and health", "Stored data")
+SCREEN_FEATURES = ("Catalog and Settings", "Database upgrades", "Flow Library", "Logs and health", "Stored data")
 
 
 def before_all(context):
@@ -77,6 +78,7 @@ def before_scenario(context, scenario):
     context.database_commands = DatabaseCommands(context.world)
     context.catalog = CatalogCommands(context.world)
     context.data_commands = DataCommands(context.world)
+    context.flow_code = FlowCode(context.world, context.catalog)
     context.server_log = ServerLog(context.world)
     context.container_host = ContainerHost(context.world)
     context.standard_setup = StandardSetup(context.world, context.container_host)
@@ -91,6 +93,9 @@ def after_scenario(context, scenario):
     catalog = getattr(context, "catalog", None)
     if catalog is not None:
         catalog.close()  # the scenario's definitions files
+    flow_code = getattr(context, "flow_code", None)
+    if flow_code is not None:
+        flow_code.close()  # the scenario's package
     standard_setup = getattr(context, "standard_setup", None)
     container_host = getattr(context, "container_host", None)
     try:
