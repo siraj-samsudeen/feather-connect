@@ -202,6 +202,7 @@ def read(settings: DatabaseSettings, options: ReadOptions, out: TextIO) -> None:
     records = read_records(options.file)
     store, context = command_store(settings), _context()
     dataset_id = _dataset_id(store, context, options.dataset)
+    _check_kept(store, context, options, Dataset(dataset_id, options.key, scheme))
     dataset = Dataset(dataset_id, options.key, scheme, options.fields, options.allow_empty)
     values = _values_of(dataset, options.file, records)
     with store.transaction(context) as tx:
@@ -212,10 +213,16 @@ def read(settings: DatabaseSettings, options: ReadOptions, out: TextIO) -> None:
         raise ProblemError(problems.slice_read_already(err.slice_name, err.version_id)) from None
     try:
         started.add(record for _, record in records)
+        results = _seal(started)
     except ReadInProgressError as err:
         started.clean_up()
         raise ProblemError(problems.slice_read_already(err.slice_name, err.version_id)) from None
-    for result in _seal(started):
+    except ProblemError:
+        raise
+    except Exception:
+        started.clean_up()  # a failed read leaves no open version for the lease to end
+        raise
+    for result in results:
         print(sealed_line(result), file=out)
 
 
@@ -229,21 +236,62 @@ class _Labels:
     labels: dict[str, str]
 
 
+_ANY_SLICE = """
+    SELECT id FROM fcon.partition WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s LIMIT 1
+"""
+
 _KEPT = """
     SELECT labels FROM fcon.partition WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s
+      AND labels ? 'fcon:key'
     ORDER BY updated_at DESC LIMIT 1
 """
 
 
-def _kept_dataset(store: Store, context: Context, name: str) -> Dataset | None:
-    """The dataset with the key and scheme its last read kept; None when nothing has been read into it."""
-    dataset_id = _dataset_id(store, context, name)
+def _kept_labels(store: Store, context: Context, dataset_id: UUID) -> dict[str, str] | None:
+    """The labels of the dataset's last-updated slice that keeps a key and scheme; None when no slice exists."""
     with store.transaction(context) as tx:
+        if tx.fetch_one(_Id, _ANY_SLICE, {"dataset_id": dataset_id}) is None:
+            return None
         found = tx.fetch_one(_Labels, _KEPT, {"dataset_id": dataset_id})
-    if found is None:
-        return None
-    labels = found.labels
-    return Dataset(dataset_id, labels[KEY_LABEL], parse_scheme(labels[BY_LABEL], labels[TIME_ZONE_LABEL]))
+    return {} if found is None else found.labels
+
+
+def _dataset_from(name: str, dataset_id: UUID, labels: dict[str, str]) -> Dataset:
+    """The dataset under the key and scheme its slices keep; raises ProblemError when they are missing or unreadable."""
+    if KEY_LABEL not in labels:
+        raise ProblemError(problems.no_kept_scheme(name))
+    try:
+        scheme = parse_scheme(labels.get(BY_LABEL, ""), labels.get(TIME_ZONE_LABEL, "UTC"))
+    except ValueError as err:
+        raise ProblemError(problems.kept_scheme_unreadable(name, str(err))) from None
+    return Dataset(dataset_id, labels[KEY_LABEL], scheme)
+
+
+def _kept_dataset(store: Store, context: Context, name: str) -> Dataset | None:
+    """The dataset with the key and scheme its last read kept; None when nothing has been read into it.
+
+    Raises ProblemError when its slices keep no key and scheme, or one that cannot be read.
+    """
+    dataset_id = _dataset_id(store, context, name)
+    labels = _kept_labels(store, context, dataset_id)
+    return None if labels is None else _dataset_from(name, dataset_id, labels)
+
+
+def _options_text(key: str, by: str, time_zone: str) -> str:
+    """The options a read is run with, as typed: `--key order_id --by "shop,day:ordered_at" --time-zone UTC`."""
+    return f'--key {key} --by "{by}" --time-zone {time_zone}'
+
+
+def _check_kept(store: Store, context: Context, options: ReadOptions, given: Dataset) -> None:
+    """Refuse a read whose key or scheme differs from the one the dataset's slices keep, naming both."""
+    labels = _kept_labels(store, context, given.id)
+    if not labels:
+        return
+    kept = _dataset_from(options.dataset, given.id, labels)
+    if (kept.key_field, kept.scheme) != (given.key_field, given.scheme):
+        kept_text = _options_text(labels[KEY_LABEL], labels.get(BY_LABEL, ""), labels.get(TIME_ZONE_LABEL, "UTC"))
+        given_text = _options_text(options.key, options.by, options.time_zone)
+        raise ProblemError(problems.scheme_differs(options.dataset, kept_text, given_text))
 
 
 # -- fcon data versions -------------------------------------------------------

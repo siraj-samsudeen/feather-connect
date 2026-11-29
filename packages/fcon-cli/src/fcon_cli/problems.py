@@ -438,6 +438,33 @@ def no_such_dataset(name: str) -> Problem:
     return Problem(Level.ERROR, f"the catalog has no dataset {name}.", ("Check the dataset's full name.",))
 
 
+def no_kept_scheme(name: str) -> Problem:
+    """The problem when no slice of the dataset keeps the key and scheme `fcon data read` keeps."""
+    return Problem(
+        Level.ERROR,
+        f"the dataset {name} keeps no key or scheme from fcon data read.",
+        ("Read it with fcon data read first: that keeps its --key, --by and --time-zone.",),
+    )
+
+
+def kept_scheme_unreadable(name: str, reason: str) -> Problem:
+    """The problem when the scheme kept in the dataset's slices cannot be read; `reason` names the part."""
+    return Problem(
+        Level.ERROR,
+        f"the scheme the dataset {name} keeps cannot be read: {reason}.",
+        ("Check the fcon:by and fcon:time_zone labels of its slices.",),
+    )
+
+
+def scheme_differs(name: str, kept: str, given: str) -> Problem:
+    """The problem when a read names another key or scheme than the one the dataset's slices keep."""
+    return Problem(
+        Level.ERROR,
+        f"the dataset {name} is read with {kept}, not {given}.",
+        ("Read it again with the options it keeps.",),
+    )
+
+
 def file_unreadable(path: str, reason: str) -> Problem:
     """The problem when the records' file cannot be opened or is not UTF-8 text."""
     return Problem(Level.ERROR, f"cannot read {path}: {reason}.", (_JSON_LINES,))

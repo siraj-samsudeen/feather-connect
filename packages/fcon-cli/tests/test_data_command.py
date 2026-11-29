@@ -398,6 +398,73 @@ def test_a_read_refused_after_its_first_block_leaves_none_of_its_own_open(
     assert out.startswith('sealed version 1 of "Shop 12 · 19 Oct 2026"')
 
 
+@pytest.mark.usefixtures("open_read")
+def test_versions_of_a_dataset_not_read_with_fcon_data_is_refused(capsys: pytest.CaptureFixture[str]):
+    code, message = first_error(capsys, "data", "versions", DATASET)
+
+    assert (code, message) == (2, f"error: the dataset {DATASET} keeps no key or scheme from fcon data read.")
+
+
+def test_a_kept_scheme_that_cannot_be_read_is_refused(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+    with psycopg.connect(database) as connection:
+        connection.execute("""UPDATE fcon.partition SET labels = labels || '{"fcon:by": "week:ordered_at"}'""")
+
+    code, message = first_error(capsys, "data", "versions", DATASET)
+
+    assert (code, message.startswith(f"error: the scheme the dataset {DATASET} keeps cannot be read: ")) == (2, True)
+
+
+def test_a_read_under_another_scheme_than_the_kept_one_is_refused_naming_both(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+
+    refused = first_error(capsys, "data", "read", DATASET, a_file(tmp_path, an_order(1002)), "--key", "order_id")
+
+    assert refused == (
+        2,
+        (
+            f'error: the dataset {DATASET} is read with --key order_id --by "shop,day:ordered_at" --time-zone UTC,'
+            ' not --key order_id --by "" --time-zone UTC.'
+        ),
+    )
+
+
+def test_a_read_under_the_kept_scheme_spelt_otherwise_is_read(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+
+    code, out, _ = fcon(
+        capsys,
+        "data",
+        "read",
+        DATASET,
+        a_file(tmp_path, an_order(1002)),
+        "--key",
+        "order_id",
+        "--by",
+        "shop, day:ordered_at",
+    )
+
+    assert (code, out.startswith("sealed version 2")) == (0, True)
+
+
+def test_a_read_that_fails_unexpectedly_leaves_its_slices_free_for_the_next(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    complete = ("--complete", "--slice", SHOP_12_SLICE)
+    reserved = '{"order_id": 1001, "shop": 12, "ordered_at": "2026-10-18T09:30:00Z", "_fcon_note": "x"}'
+    failed, _, _ = fcon(capsys, "data", "read", DATASET, a_file(tmp_path, reserved), *BY_SHOP_AND_DAY, *complete)
+
+    code, out, _ = fcon(capsys, "data", "read", DATASET, a_file(tmp_path, an_order(1001)), *BY_SHOP_AND_DAY, *complete)
+
+    assert (failed, code, out.startswith(f'sealed version 1 of "{SHOP_12_ON_18_OCT}"')) == (1, 0, True)
+
+
 # -- fcon data record --as-of -----------------------------------------------
 
 
