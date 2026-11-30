@@ -428,7 +428,7 @@ Each must pass before the milestone it belongs to is released.
 | ID | Target | Checked by | M |
 |---|---|---|---|
 | Q-01 | Webhook received to destination updated: 30 s or less for 95 in 100 events (aim: 5 s), at 50 events a second | Performance tests | M1 |
-| Q-02 | At least 20,000 rows a second per worker from source to spool | Performance tests | M1 |
+| Q-02 | At least 15,000 rows a second per worker from source to spool in M1, and 20,000 in M2 (owner, 30-Nov-2026; #48) | Performance tests | M1 |
 | Q-03 | At least 5 million records a day per environment on the smallest supported deployment | Performance tests | M1 |
 | Q-04 | No delivery lost or doubled when any process is killed, the database restarts, or the network is slow | Fault tests | M1 |
 | Q-05 | A server restart costs a running task at most one retry. At most 5 minutes of data lost and 1 hour to restore after a failure | Fault tests, restore rehearsal | M1 |
