@@ -180,3 +180,24 @@ def test_each_route_has_its_own_result() -> None:
     result = MemoryEngine(ControlledClock()).run(flow)
     assert (len(_sent(result, "dw")), _sent(result, "crm"), _sent(result, "nowhere")) == (2, [], [])
     assert (result.holds("dw"), result.ledger("nowhere"), result.deliveries("nowhere")) == ([], [], [])
+
+
+class NeedsToken(fc.Settings):
+    """Settings with a secret that has no value."""
+
+    token: fc.Secret = fc.Secret("crm_token")
+
+
+class LockedCrm(MemoryDestination):
+    """A destination whose settings need a secret."""
+
+    settings: ClassVar[type[fc.Settings] | None] = NeedsToken
+
+
+def test_a_destinations_settings_error_stops_the_run_before_anything_is_read() -> None:
+    source, dw, engine = _source(), MemoryDestination("dw"), MemoryEngine(ControlledClock())
+    flow = _flow(source, LockedCrm("crm"), MemoryDestination("dw"))
+    with pytest.raises(fc.FlowCodeError):
+        engine.run(flow, destinations={"dw": dw})
+    fixed = _flow(source, MemoryDestination("crm"), MemoryDestination("dw"))
+    assert _sent(engine.run(fixed, destinations={"dw": dw})) == [("upsert", "1001"), ("upsert", "1002")]

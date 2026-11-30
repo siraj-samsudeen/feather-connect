@@ -187,3 +187,25 @@ def test_a_delete_of_a_key_never_stored_sends_nothing() -> None:
     source.delete("1002")
     result = MemoryEngine(ControlledClock()).run(_flow(source))
     assert (_sent(result), result.counts.deleted) == ([("upsert", "1001")], 0)
+
+
+class LastBlockWithoutCursor(fc.Source):
+    """A source whose last block carries no cursor; notes the positions it is given."""
+
+    def __init__(self) -> None:
+        self.asked: list[fc.Position | None] = []
+
+    def read(
+        self, ctx: fc.Context, pos: fc.Position | None, partition: fc.Partition | None = None
+    ) -> Iterator[fc.Block]:
+        self.asked.append(pos)
+        yield fc.Block([_order(1001)], cursor=5)
+        yield fc.Block(last=True)
+
+
+def test_a_block_without_a_cursor_keeps_the_position_the_read_reached() -> None:
+    source, engine = LastBlockWithoutCursor(), MemoryEngine(ControlledClock())
+    flow = _flow(source)
+    engine.run(flow)
+    engine.run(flow)
+    assert source.asked == [None, 5]

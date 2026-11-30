@@ -18,7 +18,7 @@ from typing import Protocol
 from fcon_sdk.change_detection import ChangeDetection, Cursor, Full
 from fcon_sdk.changes import Block, ChangeBlock, Outcomes, Record
 from fcon_sdk.connectors import Context, Destination, Source
-from fcon_sdk.declarations import Dataset, Flow
+from fcon_sdk.declarations import Dataset, Flow, Route
 from fcon_sdk.engine.clock import ControlledClock
 from fcon_sdk.engine.context import Killed
 from fcon_sdk.engine.results import RunResult, SetAside
@@ -160,6 +160,31 @@ def a_record_moving_slices_is_one_change(make: EngineFactory) -> None:
     result = engine.run(flow, destinations={"dw": dw})
     _expect("what dw took", _sent(result), [("upsert", "1001")])
     _expect("the new delivery's slice", result.deliveries("dw")[-1].partition_key, '{"shop":2}')
+
+
+class _SliceReplacer(MemoryDestination):
+    """A destination that replaces a slice whole with each complete block, keeping the keys by slice."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.slices: dict[str, list[str]] = {}
+
+    def write(self, ctx: Context, block: ChangeBlock) -> Outcomes:
+        """Replaces the block's slice with its records."""
+        self.slices[str(block.partition.values)] = [change.key for change in block.changes]
+        return super().write(ctx, block)
+
+
+def a_record_moving_slices_leaves_its_old_slice(make: EngineFactory) -> None:
+    """On a route that replaces slices whole, an order that moved is gone from its old slice."""
+    source, dw = _source(), _SliceReplacer("dw")
+    orders = Dataset("orders", source=source, key="order_id", change=Cursor("updated_at"), partition=ByValue("shop"))
+    flow = Flow("orders-sync", orders, to=[Route(_SliceReplacer("dw"), write_mode="replace_slice")])
+    engine = make(ControlledClock())
+    engine.run(flow, destinations={"dw": dw})
+    source.put(_order(1001, shop=2, updated_at=2))
+    engine.run(flow, destinations={"dw": dw})
+    _expect("the slices at dw", dw.slices, {"{'shop': 1}": ["1002"], "{'shop': 2}": ["1001"]})
 
 
 def versions_wait_behind_a_failed_one(make: EngineFactory) -> None:
@@ -330,6 +355,7 @@ CONTRACT_SCENARIOS: tuple[Callable[[EngineFactory], None], ...] = (
     a_full_read_deletes_what_it_no_longer_finds,
     too_many_deletes_are_held,
     a_record_moving_slices_is_one_change,
+    a_record_moving_slices_leaves_its_old_slice,
     versions_wait_behind_a_failed_one,
     a_retry_sends_the_same_keys,
     a_destination_wait_is_honoured,
