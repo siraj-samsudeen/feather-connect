@@ -15,6 +15,7 @@ from pages.database_commands import DatabaseCommands
 from pages.first_admin import FirstAdministrator
 from pages.flow_code import FlowCode
 from pages.flow_tests import FlowTests
+from pages.project_commands import ProjectCommands
 from pages.form_expired_page import FormExpiredPage
 from pages.monitor import Monitor
 from pages.not_found_page import NotFoundPage
@@ -31,6 +32,7 @@ from support import auth, captions, docker, run_database, stack, world
 # Capabilities whose scenarios open no web page: with VIDEO=1 they are shown on
 # a terminal-like page of the test's own (support/screen.py).
 SCREEN_FEATURES = (
+    "Project Commands",
     "Catalog and Settings",
     "Database upgrades",
     "Flow Library",
@@ -88,6 +90,7 @@ def before_scenario(context, scenario):
     context.data_commands = DataCommands(context.world)
     context.flow_code = FlowCode(context.world, context.catalog)
     context.flow_tests = FlowTests(context.world)
+    context.project_commands = ProjectCommands(context.world)
     context.server_log = ServerLog(context.world)
     context.container_host = ContainerHost(context.world)
     context.standard_setup = StandardSetup(context.world, context.container_host)
@@ -108,6 +111,9 @@ def after_scenario(context, scenario):
     flow_tests = getattr(context, "flow_tests", None)
     if flow_tests is not None:
         flow_tests.close()  # the scenario's project
+    project_commands = getattr(context, "project_commands", None)
+    if project_commands is not None:
+        project_commands.close()  # the scenario's project folder
     standard_setup = getattr(context, "standard_setup", None)
     container_host = getattr(context, "container_host", None)
     try:
