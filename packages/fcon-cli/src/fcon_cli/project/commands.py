@@ -1,0 +1,72 @@
+"""The project commands' parser and dispatch: `fcon new`, `check`, `run`, `test` and `build`, each with `--json`.
+
+`fcon_cli.main` adds these parsers and hands a parsed project command here; each command gives
+a report, printed as text or JSON, whose exit code the command ends with. A command used wrongly
+becomes a report with its one finding and exit code 2, in JSON too.
+"""
+
+import argparse
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, TextIO
+
+from fcon_cli.project.build import build
+from fcon_cli.project.check import check
+from fcon_cli.project.findings import Report, UsedWronglyError
+from fcon_cli.project.new import new
+from fcon_cli.project.run import run
+from fcon_cli.project.tests_command import run_tests
+
+COMMANDS = ("new", "check", "run", "test", "build")
+JSON_HELP = "answer with one JSON object (docs/project-commands.md)"
+
+
+def add_parsers(commands: Any) -> None:
+    """Adds `new`, `check`, `run`, `test` and `build` to the command line's subcommands."""
+    new_parser = commands.add_parser("new", help="start a new flow or connector, and the project when there is none")
+    new_parser.add_argument("kind", choices=["flow", "connector"], help="what to start")
+    new_parser.add_argument("name", help="its name: a letter, then up to 63 of a-z, 0-9, - and _")
+    new_parser.add_argument("--package", help="the new project's package name (default: the folder's name)")
+    commands.add_parser("check", help="check the project without running it: every finding, with how to fix it")
+    run_parser = commands.add_parser("run", help="run a flow once on this machine, in memory, with fcon.local.toml")
+    run_parser.add_argument("flow", help="the flow's name, such as orders-sync")
+    commands.add_parser("test", help="run the project's tests with pytest; other arguments go to pytest")
+    commands.add_parser("build", help="check the project, then build its wheel and catalog file into dist/")
+    for name in COMMANDS:
+        commands.choices[name].add_argument("--json", action="store_true", help=JSON_HELP)
+
+
+def _report(args: argparse.Namespace, pytest_args: Sequence[str], cwd: Path, environ: Mapping[str, str]) -> Report:
+    """The report of the project command in `args`, run from `cwd`."""
+    match args.command:
+        case "new":
+            return new(cwd, args.kind, args.name, args.package)
+        case "check":
+            return check(cwd)
+        case "run":
+            return run(cwd, args.flow, environ)
+        case "test":
+            return run_tests(cwd, pytest_args, as_json=args.json)
+        case _:
+            return build(cwd)
+
+
+def run_command(
+    args: argparse.Namespace, pytest_args: Sequence[str], *, cwd: Path, environ: Mapping[str, str], out: TextIO
+) -> int:
+    """Runs the project command in `args`, prints its report on `out`, and gives its exit code."""
+    try:
+        report = _report(args, pytest_args, cwd, environ)
+    except UsedWronglyError as err:
+        report = Report(args.command)
+        report.stop(err)
+    report.print(out, as_json=args.json)
+    return report.exit_code
+
+
+def usage_report(command: str, message: str, out: TextIO) -> int:
+    """Prints, as JSON, the report of a command line argparse refused; gives exit code 2."""
+    report = Report(command)
+    report.stop(UsedWronglyError("usage", f"fcon {command}".strip(), message, "For every option: fcon --help"))
+    report.print(out, as_json=True)
+    return report.exit_code

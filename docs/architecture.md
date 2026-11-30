@@ -33,7 +33,7 @@ flowchart LR
 | Container | What it does | Talks to |
 |---|---|---|
 | `fcon server` | The dashboard: signed-in pages rendered on the server, `/healthz` and `/readyz` | Postgres |
-| `fcon` command line | Adding and managing users, upgrading the database, recording the catalog, operator settings, starting the server; for a developer, reading a file into a dataset and following its records (`fcon data`) | Postgres |
+| `fcon` command line | Adding and managing users, upgrading the database, recording the catalog, operator settings, starting the server; for a developer, reading a file into a dataset and following its records (`fcon data`); and the project commands, offline (`fcon new`, `check`, `run`, `test`, `build`; `docs/project-commands.md`) | Postgres; the project commands reach no database, they run the flow library, pytest and `uv build` |
 | `fcon db upgrade` | Applies the database's waiting upgrades, under a lock, before the server starts | Postgres |
 | Postgres 18 | Every table in the schema `fcon`, each keyed by tenant | — |
 | Caddy | In production only: https with automatic certificates, in front of the server | `fcon server` |

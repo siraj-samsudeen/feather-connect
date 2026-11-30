@@ -1,0 +1,240 @@
+"""Tests of `fcon check`: every finding about the project's files and declarations, offline (design decision 5)."""
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+type Fcon = Callable[..., tuple[int, str]]  # the `fcon` fixture (conftest.py)
+
+FLOW_MODULE = "src/shop_flows/orders_sync.py"
+
+# A flows module with a destination that has settings, and two flows whose routes a test may give a parent.
+_FLOWS = '''"""Flows of the test."""
+from typing import Literal
+
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+
+class CrmSettings(fc.Settings):
+    batch_size: int = 500
+    region: Literal["eu", "in"] = "in"
+    token: fc.Secret = fc.Secret("crm_token")
+
+
+class Crm(MemoryDestination):
+    settings = CrmSettings
+
+
+class NeedsValue(fc.Settings):
+    endpoint: str
+
+
+class Api(MemoryDestination):
+    settings = NeedsValue
+
+
+class Skipping(MemoryDestination):
+    deletes = "%(deletes)s"
+
+
+customers = fc.Dataset("customers", source=MemorySource(key="id"), key="id", change=fc.Full()%(customers)s)
+orders = fc.Dataset("orders", source=MemorySource(key="id"), key="id", change=fc.Full())
+customers_flow = fc.Flow("customers-sync", customers, to=[Crm("crm-customers"), Api("api"), Skipping("archive")])
+orders_flow = fc.Flow("orders-sync", orders, to=[fc.Route(Crm("crm-orders")%(parent)s)])
+%(more)s'''
+
+
+def _flows(project: Path, deletes: str = "apply", customers: str = "", parent: str = "", more: str = "") -> None:
+    """Writes the test's flows module over the generated one."""
+    text = _FLOWS % {"deletes": deletes, "customers": customers, "parent": parent, "more": more}
+    (project / FLOW_MODULE).write_text(text, encoding="utf-8")
+
+
+def _codes(fcon: Fcon) -> list[tuple[str, str]]:
+    """The check's findings, as (level, code), with its exit code checked against them."""
+    code, output = fcon("check", "--json")
+    answer = json.loads(output)
+    assert code == answer["exit_code"]
+    return [(each["level"], each["code"]) for each in answer["findings"]]
+
+
+def _settings(project: Path, text: str) -> None:
+    """Adds `text` to the project's fcon.toml."""
+    with (project / "fcon.toml").open("a", encoding="utf-8") as file:
+        file.write("\n" + text + "\n")
+
+
+def test_a_new_project_passes_with_no_finding(project: Path, fcon: Fcon) -> None:
+    code, output = fcon("check")
+    assert code == 0
+    assert output.splitlines() == ["checked shop-flows 0.1.0: the flow orders-sync.", "the check passes."]
+
+
+def test_the_check_names_its_flows_in_words(project: Path, fcon: Fcon) -> None:
+    _flows(project)
+    code, output = fcon("check")
+    assert "the flows customers-sync and orders-sync." in output
+    (project / FLOW_MODULE).write_text('"""No flow yet."""\n', encoding="utf-8")
+    code, output = fcon("check")
+    assert code == 0 and "checked shop-flows 0.1.0: no flow." in output
+
+
+def test_outside_a_project_the_command_is_used_wrongly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fcon: Fcon
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    code, output = fcon("check")
+    assert code == 2 and "there is no Feather Connect project here" in output and "fcon new flow" in output
+
+
+def test_the_project_is_found_from_a_folder_below_it(
+    project: Path, monkeypatch: pytest.MonkeyPatch, fcon: Fcon
+) -> None:
+    monkeypatch.chdir(project / "tests")
+    assert fcon("check")[0] == 0
+
+
+def test_a_settings_file_that_is_not_toml_is_an_error(project: Path, fcon: Fcon) -> None:
+    (project / "fcon.local.toml").write_text("batch_size = \n", encoding="utf-8")
+    (project / ".gitignore").write_text("fcon.local.toml\n", encoding="utf-8")
+    assert _codes(fcon) == [("error", "bad-toml")]
+
+
+def test_a_pyproject_without_name_or_version_is_an_error(project: Path, fcon: Fcon) -> None:
+    (project / "pyproject.toml").write_text('[project]\nname = "shop-flows"\n', encoding="utf-8")
+    assert _codes(fcon) == [("error", "bad-pyproject")]
+
+
+def test_a_package_name_the_catalog_cannot_take_is_an_error(project: Path, fcon: Fcon) -> None:
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace('"shop-flows"', '"shop_flows"'), encoding="utf-8"
+    )
+    assert ("error", "bad-package-name") in _codes(fcon)
+
+
+@pytest.mark.parametrize(("contract", "finding"), [("", "contract-missing"), ('"one"', "contract-missing"),
+                                                    ("true", "contract-missing"), ("2", "contract-not-supported")])  # fmt: skip
+def test_the_contract_must_be_one_this_library_supports(project: Path, fcon: Fcon, contract: str, finding: str) -> None:
+    text = (project / "fcon.toml").read_text(encoding="utf-8")
+    (project / "fcon.toml").write_text(
+        text.replace("contract = 1", f"contract = {contract}" if contract else ""), encoding="utf-8"
+    )
+    assert _codes(fcon) == [("error", finding)]
+
+
+def test_a_secrets_table_in_the_project_file_is_an_error_without_its_value(project: Path, fcon: Fcon) -> None:
+    _settings(project, '[secrets]\ncrm_token = "s3cret-value"')
+    code, output = fcon("check")
+    assert code == 1 and "holds the value of the secret crm_token" in output and "fcon.local.toml" in output
+    assert "s3cret-value" not in output
+    assert _codes(fcon) == [("error", "literal-secret")]
+
+
+def test_an_address_with_a_password_in_the_project_file_is_an_error(project: Path, fcon: Fcon) -> None:
+    _settings(project, '[connections.shop]\naddress = "postgresql://shop:hunter2@db/shop"\nother = "https://db/shop"')
+    _, output = fcon("check")
+    assert "connections.shop.address in fcon.toml" in output and "hunter2" not in output
+    assert _codes(fcon) == [("error", "literal-secret")]
+
+
+def test_a_local_file_git_does_not_ignore_is_a_warning(project: Path, fcon: Fcon) -> None:
+    (project / "fcon.local.toml").write_text("", encoding="utf-8")
+    assert _codes(fcon) == []
+    (project / ".gitignore").write_text("dist/\n", encoding="utf-8")
+    assert _codes(fcon) == [("warning", "local-file-not-ignored")]
+    (project / ".gitignore").unlink()
+    assert _codes(fcon) == [("warning", "local-file-not-ignored")]
+
+
+def test_a_module_that_cannot_be_imported_is_named_and_the_file_checks_still_run(project: Path, fcon: Fcon) -> None:
+    flow = project / FLOW_MODULE
+    flow.write_text("import shop_api_client\n" + flow.read_text(encoding="utf-8"), encoding="utf-8")
+    _settings(project, '[secrets]\ncrm_token = "x"')
+    assert _codes(fcon) == [("error", "literal-secret"), ("error", "import-failed")]
+
+
+def test_settings_are_checked_against_each_connectors_declared_settings(project: Path, fcon: Fcon) -> None:
+    _flows(project)
+    _settings(project, '[settings.api]\nendpoint = "https://api"\n[settings.crm-orders]\nbatch_size = "many"')
+    assert _codes(fcon) == [("error", "setting-wrong-type")]
+
+
+def test_a_setting_with_no_value_anywhere_is_a_warning(project: Path, fcon: Fcon) -> None:
+    _flows(project)
+    code, output = fcon("check")
+    assert code == 0 and "endpoint has no value" in output
+    assert _codes(fcon) == [("warning", "setting-without-value")]
+
+
+def test_a_value_for_a_secret_field_is_an_error(project: Path, fcon: Fcon) -> None:
+    _flows(project)
+    _settings(project, '[settings.api]\nendpoint = "e"\n[settings.crm-customers]\ntoken = "s3cret"')
+    assert _codes(fcon) == [("error", "secret-set-as-setting")]
+
+
+def test_settings_for_a_name_the_package_lacks_or_a_connector_without_settings(project: Path, fcon: Fcon) -> None:
+    _settings(project, "[settings.returns]\nbatch_size = 1\n[settings.orders-sync-destination]\nbatch_size = 1")
+    assert _codes(fcon) == [("error", "settings-for-unknown-name"), ("error", "connector-without-settings")]
+
+
+def test_one_name_for_two_kinds_is_an_error(project: Path, fcon: Fcon) -> None:
+    text = (project / FLOW_MODULE).read_text(encoding="utf-8").replace('"orders-sync-records"', '"orders-sync"')
+    (project / FLOW_MODULE).write_text(text, encoding="utf-8")
+    assert _codes(fcon) == [("error", "name-used-twice")]
+
+
+def test_a_parent_route_the_parent_dataset_is_not_sent_to_is_an_error(project: Path, fcon: Fcon) -> None:
+    _flows(project, parent=', parent=fc.ParentRoute(customers, "crm", "customer_id")')
+    _, output = fcon("check")
+    assert "Name one of its routes: crm-customers, api, archive." in output
+    assert ("error", "no-such-parent-route") in _codes(fcon)
+
+
+def test_a_parent_dataset_no_flow_sends_is_an_error(project: Path, fcon: Fcon) -> None:
+    _flows(
+        project,
+        parent=', parent=fc.ParentRoute(fc.Dataset("people", source=MemorySource(key="id"), key="id", change=fc.Full()), "crm", "id")',
+    )
+    _, output = fcon("check")
+    assert "Send people to the parent's destination in a flow of the package." in output
+
+
+def test_parents_in_a_cycle_are_an_error(project: Path, fcon: Fcon) -> None:
+    more = (
+        'loop = fc.Dataset("loop", source=MemorySource(key="id"), key="id", change=fc.Full())\n'
+        'route = fc.Route(MemoryDestination("loop-out"))\n'
+        'route.parent = fc.ParentRoute(loop, "loop-out", "id")\n'
+        'loop_flow = fc.Flow("loop-sync", loop, to=[route])\n'
+    )
+    _flows(project, parent=', parent=fc.ParentRoute(customers, "crm-customers", "customer_id")', more=more)
+    assert ("error", "parent-cycle") in _codes(fcon)
+
+
+def test_personal_fields_must_be_in_the_shape_and_name_a_person(project: Path, fcon: Fcon) -> None:
+    _flows(project, customers=', shape={"id": int, "email": str}, personal=("email", "phone"), person_key="person"')
+    findings = _codes(fcon)
+    assert findings.count(("error", "personal-not-in-shape")) == 2
+    _flows(project, customers=', personal=("email",)')
+    assert ("warning", "personal-without-person-key") in _codes(fcon)
+
+
+def test_two_flows_sending_one_dataset_and_change_stamps_are_warnings(project: Path, fcon: Fcon) -> None:
+    text = (project / FLOW_MODULE).read_text(encoding="utf-8").replace("fc.Full()", 'fc.Cursor("updated_at")')
+    text += 'again = fc.Flow("orders-again", records, to=[MemoryDestination("again")])\n'
+    (project / FLOW_MODULE).write_text(text, encoding="utf-8")
+    assert _codes(fcon) == [("warning", "dataset-shared"), ("warning", "cursor-misses-deletes")]
+
+
+@pytest.mark.parametrize(("deletes", "words"), [("skip", "skips deletes"), ("soft", "marked as deleted")])
+def test_a_destination_that_does_not_apply_deletes_is_a_note(
+    project: Path, fcon: Fcon, deletes: str, words: str
+) -> None:
+    _flows(project, deletes=deletes)
+    _settings(project, '[settings.api]\nendpoint = "e"')
+    code, output = fcon("check")
+    assert code == 0 and words in output
+    assert _codes(fcon) == [("info", "deletes-not-applied")]

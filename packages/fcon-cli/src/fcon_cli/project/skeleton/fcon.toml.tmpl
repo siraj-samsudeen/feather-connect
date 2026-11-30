@@ -1,0 +1,12 @@
+# Feather Connect's settings of this project, kept in git: the project's layer of each
+# connector's settings, over the code's defaults. An operator's value for an environment wins
+# over both. Never a secret's value: those go in fcon.local.toml, which git ignores, or in the
+# environment variable FCON_SECRET_<NAME>.
+
+# The contract of the flow library this package is written for.
+contract = 1
+
+# A connector's settings, by the name of its dataset or route, for example:
+#
+# [settings.orders-sync-destination]
+# batch_size = 200
