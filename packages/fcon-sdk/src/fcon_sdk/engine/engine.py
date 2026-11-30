@@ -1,0 +1,137 @@
+"""The in-memory engine: runs a flow once, in one process, with what it read kept for its next run (R1.4; #49 point 6).
+
+`MemoryEngine.run(flow)` reads the dataset (`reading.py`), seals what changed (`sealing.py`) and
+delivers every waiting version to each route (`delivering.py`), then gives the run's result. A
+test replaces the flow's connectors by name for the run (design decision 2). There are no
+budgets, leases, workers or cancel flags (#49 round 3). The engine is called by a flow's tests
+(`fcon_sdk.testing`) and by `fcon run` (issue 52); it never touches a database or the network
+beyond what the connectors do.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from fcon_sdk.connectors import Destination, Source
+from fcon_sdk.declarations import Flow, Route
+from fcon_sdk.engine.clock import ControlledClock
+from fcon_sdk.engine.context import RunContext, context_for
+from fcon_sdk.engine.delivering import RetryPolicy, RouteReport, Sending, add_deliveries, deliver_route
+from fcon_sdk.engine.reading import read_dataset
+from fcon_sdk.engine.results import Counts, DeliveryView, RunResult
+from fcon_sdk.engine.sealing import SealOutcome, seal
+from fcon_sdk.engine.store import RouteId, Store
+from fcon_sdk.errors import FlowCodeError
+
+LOCAL_TENANT = "local"  # the one tenant of a developer's own runs
+BLOCK_SIZE = 500  # changes per sealed block, the engine's default (#49 round 2: a setting)
+
+
+@dataclass(frozen=True)
+class EngineSettings:
+    """How the engine runs: its tenant, block size and retries, and connectors' setting values and secrets.
+
+    `values` are the project layer of each connector's settings, by dataset or route name.
+    """
+
+    tenant: str = LOCAL_TENANT
+    block_size: int = BLOCK_SIZE
+    retry: RetryPolicy = field(default_factory=RetryPolicy)
+    values: Mapping[str, Mapping[str, object]] = field(default_factory=dict[str, Mapping[str, object]])
+    secrets: Mapping[str, str] = field(default_factory=dict[str, str])
+
+
+def _checked_names(flow: Flow, sources: Mapping[str, Source], destinations: Mapping[str, Destination]) -> None:
+    """Refuses a replacement for a dataset or a route the flow does not have."""
+    routes = [route.local_name for route in flow.routes]
+    if unknown := sorted(set(sources) - {flow.dataset.name}):
+        raise FlowCodeError(
+            "no-such-dataset",
+            f"flow {flow.name}",
+            f"the flow has no dataset {unknown[0]} to give a source",
+            f"Give sources={{{flow.dataset.name!r}: ...}}.",
+        )
+    if unknown := sorted(set(destinations) - set(routes)):
+        raise FlowCodeError(
+            "no-such-route",
+            f"flow {flow.name}",
+            f"the flow has no route {unknown[0]} to give a destination",
+            f"Use one of: {', '.join(routes)}.",
+        )
+
+
+class MemoryEngine:
+    """Runs flows in memory, one run at a time, keeping their state between runs; a new engine starts empty."""
+
+    def __init__(self, clock: ControlledClock | None = None, settings: EngineSettings | None = None) -> None:
+        self.clock = clock if clock is not None else ControlledClock()
+        self.settings = settings if settings is not None else EngineSettings()
+        self.store = Store(self.settings.tenant)
+
+    def run(
+        self,
+        flow: Flow,
+        *,
+        sources: Mapping[str, Source] | None = None,
+        destinations: Mapping[str, Destination] | None = None,
+    ) -> RunResult:
+        """Runs the flow once: reads, seals what changed, and delivers to each route.
+
+        `sources` replaces the dataset's source and `destinations` routes' destinations, by
+        name, for this run. Raises `FlowCodeError` for a name the flow does not have, or a
+        connector's setting that has no value or the wrong type.
+        """
+        sources = sources or {}
+        destinations = destinations or {}
+        _checked_names(flow, sources, destinations)
+        dataset = flow.dataset
+        source = sources.get(dataset.name, dataset.source)
+        read = read_dataset(self.store, dataset, source, self._context(source, dataset.name))
+        sealed = (
+            SealOutcome(failure=read.failure)
+            if read.failure
+            else seal(self.store, dataset, read, self.settings.block_size)
+        )
+        reports = {
+            route.local_name: self._deliver(flow, route, destinations.get(route.local_name, route.destination), sealed)
+            for route in flow.routes
+        }
+        counts = Counts(
+            read=read.read_count,
+            added=sealed.added,
+            changed=sealed.changed,
+            unchanged=sealed.unchanged,
+            deleted=sealed.deleted,
+            set_aside=len(read.set_aside),
+            held=len(sealed.held),
+        )
+        return RunResult(
+            counts=counts,
+            read_failure=sealed.failure,
+            by_route_received={name: report.received for name, report in reports.items()},
+            by_route_set_aside={name: [*read.set_aside, *report.set_aside] for name, report in reports.items()},
+            by_route_holds={name: self.store.holds.get((flow.name, name), []) for name in reports},
+            by_route_ledger={name: report.ledger for name, report in reports.items()},
+            by_route_deliveries={name: self._views((flow.name, name)) for name in reports},
+        )
+
+    def _context(self, connector: Source | Destination, name: str) -> RunContext:
+        """The context of one connector for this run."""
+        return context_for(connector, name, self.clock, self.settings.values, self.settings.secrets)
+
+    def _deliver(self, flow: Flow, route: Route, destination: Destination, sealed: SealOutcome) -> RouteReport:
+        """Adds the new versions' deliveries and the held deletes to the route, and works its waiting deliveries."""
+        route_id: RouteId = (flow.name, route.local_name)
+        holds = self.store.holds.setdefault(route_id, [])
+        holds += [hold for hold in sealed.held if hold not in holds]
+        add_deliveries(self.store, route_id, route, sealed.versions, self.settings.block_size)
+        report = RouteReport()
+        ctx = self._context(destination, route.local_name)
+        deliver_route(Sending(self.store, route_id, destination, ctx, self.clock, self.settings.retry, report))
+        return report
+
+    def _views(self, route_id: RouteId) -> list[DeliveryView]:
+        """The route's deliveries as the result shows them."""
+        return [
+            DeliveryView(each.id, each.version.partition_key, each.version.number, each.state, each.reason)
+            for each in self.store.deliveries.get(route_id, [])
+        ]
