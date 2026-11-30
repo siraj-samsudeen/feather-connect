@@ -1,0 +1,21 @@
+"""The connector kit's checks of $connector: safe to send to again after a crash or a retry, and a read that resumes."""
+
+from fcon_sdk.testing import check_resend_after_crash, check_resend_after_retry, check_source_resumes
+
+from $module.$connector_module import ${klass}Destination, ${klass}Source
+
+RECORDS = [{"id": number, "name": f"record {number}"} for number in range(1, 251)]
+
+
+def test_the_destination_is_safe_after_a_crash():
+    destination = ${klass}Destination("$connector")
+    check_resend_after_crash(destination, RECORDS, lambda: list(destination.rows), key="id")
+
+
+def test_the_destination_is_safe_after_asking_to_try_again():
+    destination = ${klass}Destination("$connector")
+    check_resend_after_retry(destination, RECORDS, lambda: list(destination.rows), key="id")
+
+
+def test_the_source_resumes_from_any_position():
+    check_source_resumes(${klass}Source(RECORDS), key="id")

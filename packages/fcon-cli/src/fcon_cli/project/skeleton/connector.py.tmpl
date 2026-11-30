@@ -1,0 +1,55 @@
+"""The connector $connector, made by `fcon new connector`: it is yours to change.
+
+`${klass}Source` reads records and `${klass}Destination` writes them; here both keep the records
+in memory, so the connector kit's checks in tests/test_${connector_module}.py pass at once.
+Replace their bodies with calls to the real system. A connector takes names (a connection's, a
+table's), never a password: a secret is a `fc.Secret` setting, its value in fcon.local.toml or
+set for the environment.
+"""
+
+from collections.abc import Iterator
+
+import fcon_sdk as fc
+
+
+class ${klass}Settings(fc.Settings):
+    """What an operator can set for $connector in each environment: here, how many records a block holds."""
+
+    block_size: int = 100
+
+
+class ${klass}Source(fc.Source):
+    """Reads $connector's records in blocks; the position is how many records were read."""
+
+    settings = ${klass}Settings
+
+    def __init__(self, records=()):
+        self.records = list(records)
+
+    def read(self, ctx, pos, partition=None) -> Iterator[fc.Block]:
+        """The records after the position, a block at a time; the last block says so."""
+        size = ctx.settings.block_size
+        start = pos if isinstance(pos, int) else 0
+        starts = list(range(start, len(self.records), size)) or [start]
+        for at in starts:
+            chunk = self.records[at : at + size]
+            yield fc.Block(chunk, cursor=at + len(chunk), last=at == starts[-1])
+
+
+class ${klass}Destination(fc.Destination):
+    """Writes records to $connector by their key, so a record sent twice is there once."""
+
+    repeat_safe = "update_by_key"
+    settings = ${klass}Settings
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.rows = {}
+
+    def write_each(self, ctx, change):
+        """Puts the record under its key, or takes the key away for a delete."""
+        if change.op == "delete":
+            self.rows.pop(change.key, None)
+        else:
+            self.rows[change.key] = dict(change.record or {})
+        return fc.Outcome("applied", dest_id=change.key)

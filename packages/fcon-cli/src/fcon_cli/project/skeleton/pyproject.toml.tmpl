@@ -1,0 +1,19 @@
+[project]
+name = "$package"
+version = "0.1.0"
+description = "Flows and connectors for Feather Connect."
+requires-python = ">=3.14"
+dependencies = ["fcon-sdk"]
+
+[dependency-groups]
+# The test kit (pytest and its fixtures) and the fcon command, for development only.
+dev = ["fcon-sdk[testing]", "fcon-cli"]
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+# The tests import the package from src/ without installing it.
+pythonpath = ["src"]
+testpaths = ["tests"]

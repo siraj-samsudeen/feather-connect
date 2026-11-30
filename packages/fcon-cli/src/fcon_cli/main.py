@@ -1,6 +1,8 @@
 """The `fcon` command.
 
-Every problem it stops for is said through the error helper (fcon_cli.problems) on stderr, with exit code 2.
+The operator commands (`server`, `db`, `users`, `catalog`, `settings`, `data`) say every problem they stop for
+through the error helper (fcon_cli.problems) on stderr, with exit code 2. The project commands (`new`, `check`, `run`,
+`test`, `build`, fcon_cli.project) print a report of findings, as text or `--json`, and end with 0, 1 or 2.
 """
 
 import argparse
@@ -19,6 +21,7 @@ from fcon_cli import users as user_commands
 from fcon_cli.db import show_status, upgrade_database
 from fcon_cli.logs import configure_logging
 from fcon_cli.problems import ProblemError
+from fcon_cli.project import commands as project_commands
 from fcon_cli.server import run_server
 from fcon_cli.settings import Settings, load_database_settings, load_settings
 from fcon_server.store.clock import Clock, SystemClock
@@ -56,7 +59,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def _parser() -> argparse.ArgumentParser:
-    """The command line's parser: `server`, `db`, `users`, `catalog` and `settings`, each with its own commands."""
+    """The command line's parser: the operator commands, each with its own commands, and the project commands."""
     parser = Parser(prog="fcon", description="Feather Connect's command line.")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     server = commands.add_parser("server", help="start the server")
@@ -95,6 +98,7 @@ def _parser() -> argparse.ArgumentParser:
     catalog_commands_parser.add_parser("list", help="list every flow, dataset and route the code declares now")
     _add_settings_parser(commands)
     _add_data_commands(commands)
+    project_commands.add_parsers(commands)
     return parser
 
 
@@ -216,6 +220,24 @@ def _database_command(command: str, clock: Clock) -> None:
         show_status(settings, sys.stdout)
 
 
+def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
+    """Runs `fcon db`, `users`, `data`, `catalog` or `settings`; False for `fcon server`, which `main` starts."""
+    match args.command:
+        case "db":
+            _database_command(args.db_command, clock or SystemClock())
+        case "users":
+            _users_command(args)
+        case "data":
+            _data_command(args)
+        case "catalog":
+            _catalog_command(args)
+        case "settings":
+            _settings_command(args)
+        case _:
+            return False
+    return True
+
+
 def main(
     argv: Sequence[str] | None = None, serve: Callable[[Settings], None] = run_server, clock: Clock | None = None
 ) -> int:
@@ -224,27 +246,23 @@ def main(
     0 when it succeeds, 2 for a problem a person can fix, 1 for a bug, said on stderr with its traceback. `serve`
     starts the server once the settings are read, and `clock` says when upgrades ran (a test gives its own of each).
     """
+    arguments = list(sys.argv[1:] if argv is None else argv)
     try:
-        args = _parser().parse_args(argv)
-        if args.command == "db":
-            _database_command(args.db_command, clock or SystemClock())
-            return 0
-        if args.command == "users":
-            _users_command(args)
-            return 0
-        if args.command == "data":
-            _data_command(args)
-            return 0
-        if args.command == "catalog":
-            _catalog_command(args)
-            return 0
-        if args.command == "settings":
-            _settings_command(args)
+        parser = _parser()
+        args, rest = parser.parse_known_args(arguments)
+        if rest and args.command != "test":  # only `fcon test` passes what it does not know on, to pytest
+            parser.error(f"unrecognized arguments: {' '.join(rest)}")
+        if args.command in project_commands.COMMANDS:
+            return project_commands.run_command(args, rest, cwd=Path.cwd(), environ=os.environ, out=sys.stdout)
+        if _operator_command(args, clock):
             return 0
         settings = load_settings(os.environ, Path.cwd(), host=args.host, port=args.port)
         configure_logging(settings.log_format, sys.stderr)
         serve(settings)
     except ProblemError as err:
+        if "--json" in arguments:  # a project command used wrongly still answers in JSON
+            command = next((each for each in arguments if not each.startswith("-")), "")
+            return project_commands.usage_report(command, err.problem.what.rstrip("."), sys.stdout)
         print(err.problem.text(), file=sys.stderr)
         return PROBLEM_EXIT
     except Exception:  # noqa: BLE001 - any other failure is a bug, said as one
