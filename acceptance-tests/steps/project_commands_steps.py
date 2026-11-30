@@ -158,7 +158,7 @@ def step_tests_pass(context):
 def step_tests_pass_with_kit(context, connector):
     project = _project(context)
     _ok(project.exited(pc.FINE))
-    project.fcon("test", "-v")
+    project.fcon("test", "-v", "--color=no")  # CI sets FORCE_COLOR; colour codes would split the lines
     _ok(project.exited(pc.FINE))
     _ok(project.says("test_%s.py::test_the_destination_is_safe_after_a_crash PASSED" % connector,
                      "test_%s.py::test_the_source_resumes_from_any_position PASSED" % connector))  # fmt: skip
