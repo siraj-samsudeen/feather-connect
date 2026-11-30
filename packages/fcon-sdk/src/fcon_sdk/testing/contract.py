@@ -171,12 +171,14 @@ def versions_wait_behind_a_failed_one(make: EngineFactory) -> None:
     source.put(_order(1001, shop=1, total="13.00", updated_at=2), _order(1002, shop=2, total="14.00", updated_at=2))
     result = engine.run(flow, destinations={"dw": dw})
     _expect("what dw took the second time", _sent(result), [("upsert", "1002")])
-    states = [(each.partition_key, each.state) for each in result.deliveries("dw")]
-    _expect(
-        "the deliveries",
-        states,
-        [('{"shop":1}', "failed"), ('{"shop":2}', "applied"), ('{"shop":1}', "waiting"), ('{"shop":2}', "applied")],
-    )
+    states = [(each.partition_key, each.version_no, each.state) for each in result.deliveries("dw")]
+    expected = [
+        ('{"shop":1}', 1, "failed"),
+        ('{"shop":2}', 1, "applied"),
+        ('{"shop":1}', 2, "waiting"),
+        ('{"shop":2}', 2, "applied"),
+    ]
+    _expect("the deliveries", states, expected)
 
 
 def a_retry_sends_the_same_keys(make: EngineFactory) -> None:

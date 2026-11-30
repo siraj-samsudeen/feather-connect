@@ -10,7 +10,7 @@
   again, crash mid-write, fail for good, leave a change without an outcome.
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import ClassVar
@@ -56,7 +56,7 @@ class MemorySource(Source):
 
     def __init__(
         self,
-        records: tuple[Record, ...] | list[Record] = (),
+        records: Iterable[Record] = (),
         *,
         key: str,
         cursor: str | None = None,
@@ -144,16 +144,15 @@ class Faults:
         return None
 
 
-class _MemoryWriter(Destination):
-    """A destination in memory that injects its faults around writing each change with `apply`."""
+class MemoryDestination(Destination):
+    """A destination that keeps each key's latest record, by key, so a change sent twice leaves one copy; `faults` interrupt it."""
+
+    repeat_safe: ClassVar[RepeatSafe | None] = "update_by_key"
 
     def __init__(self, name: str, faults: Faults | None = None) -> None:
         super().__init__(name)
         self.faults = faults if faults is not None else Faults()
-
-    def apply(self, change: Change) -> Outcome:
-        """Writes one change and gives its outcome."""
-        raise NotImplementedError
+        self.records: dict[str, Record] = {}
 
     def write(self, ctx: Context, block: ChangeBlock) -> Outcomes:
         """Writes the block's changes, unless a fault interrupts it (after writing the first few), refusing those it must."""
@@ -170,16 +169,6 @@ class _MemoryWriter(Destination):
             self.faults.unanswered -= 1
             outcomes.pop(next(reversed(outcomes)))
         return outcomes
-
-
-class MemoryDestination(_MemoryWriter):
-    """A destination that keeps each key's latest record, by key: sending a change twice leaves one copy."""
-
-    repeat_safe: ClassVar[RepeatSafe | None] = "update_by_key"
-
-    def __init__(self, name: str, faults: Faults | None = None) -> None:
-        super().__init__(name, faults)
-        self.records: dict[str, Record] = {}
 
     def apply(self, change: Change) -> Outcome:
         """Puts the record under its key, or takes the key out."""

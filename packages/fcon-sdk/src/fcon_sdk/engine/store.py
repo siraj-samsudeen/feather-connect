@@ -55,8 +55,8 @@ class Delivery:
     """A version on its way to one route: its state, its tries and crashes, and its blocks' progress.
 
     `blocks` are fixed when the delivery is made (a complete block's records are pinned then).
-    `started` holds the blocks an attempt began without a full outcome, so the next attempt marks
-    their changes maybe sent; `done` the blocks whose outcomes are recorded.
+    `started` holds the blocks an attempt began (the "block started" mark), so a later attempt of a
+    block with no recorded outcomes marks its changes maybe sent.
     """
 
     id: str
@@ -71,7 +71,6 @@ class Delivery:
     crashes: int = 0
     attempts: int = 0
     started: set[int] = field(default_factory=set[int])
-    done: set[int] = field(default_factory=set[int])
 
 
 @dataclass

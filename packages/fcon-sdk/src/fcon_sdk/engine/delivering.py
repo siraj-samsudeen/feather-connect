@@ -217,18 +217,15 @@ def _attempt(sending: Sending, delivery: Delivery, block: ChangeBlock) -> bool:
 
 
 def _send(sending: Sending, delivery: Delivery) -> None:
-    """Sends each block not done yet, retrying it until its outcomes are recorded or the delivery fails."""
+    """Sends each block in turn, retrying it until its outcomes are recorded or the delivery fails."""
     delivery.state = "applying"
     for block_no, entries in enumerate(delivery.blocks):
-        if block_no in delivery.done:
-            continue
         key = block_key(delivery.id, block_no)
         while delivery.state == "applying":
             maybe_sent = is_maybe_sent(block_no in delivery.started, previous_outcomes_complete=False)
             changes, skipped = _changes(sending, entries, key, maybe_sent)
             block = ChangeBlock(delivery.id, block_no, delivery.version.partition, delivery.kind, key, tuple(changes))
             if _attempt(sending, delivery, block):
-                delivery.done.add(block_no)
                 for entry in skipped:
                     piece = change_id(entry.key)
                     skip = _entry(
