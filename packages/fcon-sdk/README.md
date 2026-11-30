@@ -48,6 +48,24 @@ flow = fc.Flow("orders-sync", orders, to=[Warehouse("dw"), Crm("crm")], schedule
   and idempotency keys, order, split pieces, `maybe_sent` and the order of `find()` calls. The
   server and the in-memory engine both run it (ADR 0025).
 
+## Starting a project
+
+The `fcon` command's project commands (`docs/project-commands.md`) make and check a project
+without the server:
+
+```sh
+fcon new flow orders-sync      # in an empty folder: the project, the flow and its test
+fcon new connector crm         # a connector, its settings and the connector kit's checks
+fcon check                     # every finding, offline; --json for a program
+fcon run orders-sync           # one run in memory, with fcon.toml and fcon.local.toml
+fcon test                      # the project's tests
+fcon build                     # the wheel and the catalog file, in dist/
+```
+
+The project layer of a connector's settings is `fcon.toml`'s `[settings.<dataset or route>]`;
+a local run lays `fcon.local.toml`'s over it and takes secrets from its `[secrets]` or from
+`FCON_SECRET_<NAME>`.
+
 ## Testing a flow
 
 The in-memory engine (`fcon_sdk.engine.MemoryEngine`) runs a flow once, in one process, with no

@@ -1,0 +1,91 @@
+# The project commands
+
+A developer's project is a folder holding one package of flows and connectors. The project
+commands work on it offline, on the developer's machine or in CI: they never reach the server or
+its database. Design: issue #49 point 7; build: issue #52; ADR 0027.
+
+| Command | What it does |
+|---|---|
+| `fcon new flow <name>` | Adds a flow and its test; in a folder with no project, makes the project first (named after the folder, or `--package <name>`) |
+| `fcon new connector <name>` | Adds a connector (its settings, a source and a destination) and the connector kit's checks |
+| `fcon check` | Imports the package's declarations, runs no flow, and lists every finding |
+| `fcon run <flow>` | Runs the flow once, in memory, with the project's and the local settings; prints the counts and each route's results |
+| `fcon test [pytest arguments]` | Runs the project's tests with pytest |
+| `fcon build` | Checks the project; then writes the wheel and `dist/<package>-<version>.catalog.json` (the file `fcon catalog record` takes) |
+
+Every command takes `--json`. `fcon check --env` and the server commands come with issue #57.
+
+## A project's files
+
+```
+shop-flows/
+  pyproject.toml          the package's name and version; pytest's pythonpath = ["src"]
+  fcon.toml               in git: contract = 1, and [settings.<dataset or route>]
+  fcon.local.toml         git-ignored: [settings.<dataset or route>] laid over fcon.toml, and [secrets]
+  .gitignore              names fcon.local.toml
+  conftest.py             pytest_plugins = ["fcon_sdk.testing.plugin"]
+  src/shop_flows/         the package's code
+  tests/                  its tests
+```
+
+A secret's value is never written in `fcon.toml`: `fcon check` fails on a `[secrets]` table
+there, a value for a setting that is a `Secret`, and an address with a password. For a local run a
+secret's value comes from the environment variable `FCON_SECRET_<NAME>` (the name upper-cased,
+`-` as `_`), else from `fcon.local.toml`'s `[secrets]`.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Fine: no finding is an error (warnings and notes included) |
+| 1 | A finding is an error: the check, the run, the tests or the build failed; also a bug in `fcon`, said with its traceback |
+| 2 | The command was used wrongly: a bad argument, no project here, a flow the project does not have, a file `fcon new` would overwrite |
+
+## The JSON answer (schema 1)
+
+With `--json` a command prints one JSON object on stdout and nothing else there (`fcon test`'s
+pytest output goes to stderr). Later versions only add fields; a change that removes or renames
+one raises `schema`.
+
+| Field | In | Meaning |
+|---|---|---|
+| `schema` | every answer | `1` |
+| `command` | every answer | `new`, `check`, `run`, `test` or `build` |
+| `ok` | every answer | `true` when no finding is an error |
+| `exit_code` | every answer | the command's exit code |
+| `findings` | every answer | a list of findings, below |
+| `package`, `files` | `new` | the project's package name; the files written, relative to the project |
+| `package`, `version`, `flows`, `datasets`, `routes` | `check` | what the package declares, by local name |
+| `flow`, `counts`, `routes` | `run` | `counts`: `read`, `added`, `changed`, `unchanged`, `deleted`, `set_aside`, `held`; each route: `name`, `received` (a number), `set_aside` (`key`, `reason`), `holds` (`key`, `op`, `reason`), `deliveries` (`state`, `reason`) |
+| `tests` | `test` | `passed`, `failed`, `errors`, `skipped` |
+| `files` | `build` | the wheel and the catalog file, relative to the project; empty when nothing was built |
+
+A finding:
+
+```json
+{"level": "error", "code": "dataset-without-key", "where": "dataset orders-sync-records",
+ "message": "the dataset orders-sync-records has no key",
+ "fix": "Name the field that identifies a record, such as key=\"order_id\"."}
+```
+
+- `level`: `error` (fails the command), `warning` (worth knowing), `info` (a note).
+- `code`: the kind of finding, stable across versions: the flow library's error codes as they
+  are (`dataset-without-key`, `import-failed`, `setting-wrong-type`, ...), and the commands' own
+  (`no-project`, `no-such-flow`, `exists`, `usage`, `bad-toml`, `bad-pyproject`,
+  `contract-missing`, `literal-secret`, `local-file-not-ignored`, `settings-for-unknown-name`,
+  `connector-without-settings`, `name-used-twice`, `no-such-parent-route`, `parent-cycle`,
+  `personal-not-in-shape`, `personal-without-person-key`, `dataset-shared`,
+  `cursor-misses-deletes`, `deletes-not-applied`, `read-failed`, `delivery-failed`, `set-aside`,
+  `held`, `test-failed`, `no-tests`, `tests-did-not-run`, `pytest-missing`, `uv-missing`,
+  `build-failed`).
+- `where`: the declaration, file or setting it is about (`dataset orders`, `fcon.toml [secrets]`,
+  `route crm`, a test's `module::name`).
+- `message`: what is wrong, a sentence without its full stop; `fix`: what to do. Neither ever
+  holds a secret's value.
+
+In text, each finding is printed through the error helper:
+
+```
+error: dataset orders-sync-records: the dataset orders-sync-records has no key [dataset-without-key].
+  Name the field that identifies a record, such as key="order_id".
+```
