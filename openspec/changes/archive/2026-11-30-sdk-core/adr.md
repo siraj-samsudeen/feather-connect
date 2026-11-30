@@ -5,8 +5,7 @@
 
 ## Review Summary
 
-One new repository-level ADR: where the shared core lives (0025, proposed, for the owner to
-accept). The other choices of this build are in `design.md`.
+One new repository-level ADR: where the shared core lives (0025, accepted by the owner, 30-Nov-2026). The other choices of this build are in `design.md`.
 
 ## In-Force ADRs Reviewed
 

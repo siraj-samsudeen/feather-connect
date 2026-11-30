@@ -1,6 +1,6 @@
 # 0025. The shared core lives in the flow library; the server imports it
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-11-29
 - Decision-makers: the project owner
 - Decided in: issue #50's build (the SDK design, issue #49 round 3: "one shared core library, `fcon_core`")
