@@ -28,9 +28,9 @@
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
-- [ ] 3.1 The report: findings from `FlowCodeError`, levels, text through the error helper, the JSON form, exit codes 0/1/2, usage errors (argparse included) as findings under `--json`
-- [ ] 3.2 The project: found upwards from the current folder; `pyproject.toml` name and version; `fcon.toml` and `fcon.local.toml` read (not TOML, wrong types); secrets from `[secrets]` and `FCON_SECRET_<NAME>`; the package imported fresh each time
-- [ ] 3.3 The check's other findings: unknown setting, wrong type, setting without value (warning), settings for an unknown name, a `Secret` field given a value, an address with a password, one name used by two kinds, a parent route the parent does not have and a cycle of parents, personal fields and the person key against the shape, personal without a person key, two flows sharing a dataset, `fcon.local.toml` not git-ignored, deletes skipped or soft, the package name, the contract unsupported
-- [ ] 3.4 `fcon new`: the project named after the folder or `--package`, a bad name, a file that exists, a flow and a connector added to an existing project
-- [ ] 3.5 `fcon run`: read failure, failed delivery, holds; `fcon test`: no tests, pytest missing, pytest's usage error; `fcon build`: uv missing, a failing build
-- [ ] 3.6 Docs: `docs/project-commands.md` (the commands, the JSON form, exit codes), the SDK's README (starting a project), `docs/architecture.md`, ADR 0027
+- [x] 3.1 The report: findings from `FlowCodeError`, levels, text through the error helper, the JSON form, exit codes 0/1/2, usage errors (argparse included) as findings under `--json`
+- [x] 3.2 The project: found upwards from the current folder; `pyproject.toml` name and version; `fcon.toml` and `fcon.local.toml` read (not TOML, wrong types); secrets from `[secrets]` and `FCON_SECRET_<NAME>`; the package imported fresh each time
+- [x] 3.3 The check's other findings: unknown setting, wrong type, setting without value (warning), settings for an unknown name, a `Secret` field given a value, an address with a password, one name used by two kinds, a parent route the parent does not have and a cycle of parents, personal fields and the person key against the shape, personal without a person key, two flows sharing a dataset, `fcon.local.toml` not git-ignored, deletes skipped or soft, the package name, the contract unsupported
+- [x] 3.4 `fcon new`: the project named after the folder or `--package`, a bad name, a file that exists, a flow and a connector added to an existing project
+- [x] 3.5 `fcon run`: read failure, failed delivery, holds; `fcon test`: no tests, pytest missing, pytest's usage error; `fcon build`: uv missing, a failing build
+- [x] 3.6 Docs: `docs/project-commands.md` (the commands, the JSON form, exit codes), the SDK's README (starting a project), `docs/architecture.md`, ADR 0027

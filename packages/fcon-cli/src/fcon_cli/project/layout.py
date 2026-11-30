@@ -7,6 +7,7 @@ and `[secrets]`. A file that cannot be read is a finding, never a traceback. The
 are imported in this process from `src`, fresh each time.
 """
 
+import importlib
 import sys
 import tomllib
 from collections.abc import Generator, Mapping
@@ -154,6 +155,7 @@ def secret_values(names: set[str], project: Project, environ: Mapping[str, str])
 def _on_path(folder: Path, module: str) -> Generator[None]:
     """Puts `folder` first on the import path, then takes it and `module`'s imported modules away again."""
     sys.path.insert(0, str(folder))
+    importlib.invalidate_caches()  # files written since the last import are found
     try:
         yield
     finally:
