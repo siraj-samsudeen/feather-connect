@@ -222,6 +222,7 @@ def _send(sending: Sending, delivery: Delivery) -> None:
     for block_no, entries in enumerate(delivery.blocks):
         key = block_key(delivery.id, block_no)
         while delivery.state == "applying":
+            # A block's outcomes end its attempts, so an earlier attempt that started never completed them.
             maybe_sent = is_maybe_sent(block_no in delivery.started, previous_outcomes_complete=False)
             changes, skipped = _changes(sending, entries, key, maybe_sent)
             block = ChangeBlock(delivery.id, block_no, delivery.version.partition, delivery.kind, key, tuple(changes))

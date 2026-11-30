@@ -3,7 +3,8 @@
 Each record's fingerprint (`fcon_sdk.core.fingerprints`, over the shape's fields less the
 dataset's exclusions) is compared with its key's record state: a new or returning key is added,
 a different fingerprint or a different slice is changed (a record that moved slices is one
-change, in its new slice, R3.10), the rest unchanged and left out (R3.8). Deletes are the keys the
+change, in its new slice, and its old slice gets a version too, so a route that replaces slices
+whole drops it there, R3.10), the rest unchanged and left out (R3.8). Deletes are the keys the
 source said are gone, and, after a complete `Full()` read, the keys it no longer found; those
 above the dataset's cap are held for approval (#49 round 3). Then each slice with changes gets a
 version, its changes cut into blocks that never change, and the position moves, all at once.
@@ -49,6 +50,11 @@ class _Draft:
         self.partitions[partition_key] = partition
         self.states[entry.key] = state
 
+    def vacate(self, partition: Partition, partition_key: str) -> None:
+        """Gives a slice a record left a version, even with no change of its own, so its complete version drops it."""
+        self.changes.setdefault(partition_key, [])
+        self.partitions[partition_key] = partition
+
 
 def _compare(store: Store, dataset: Dataset, read: ReadOutcome, outcome: SealOutcome) -> _Draft:
     """The upserts of the read's records that are new or changed; counts the unchanged ones."""
@@ -63,6 +69,8 @@ def _compare(store: Store, dataset: Dataset, read: ReadOutcome, outcome: SealOut
             continue
         if old and old.present:
             outcome.changed += 1
+            if old.partition_key != each.partition_key:
+                draft.vacate(store.partitions[(dataset.name, old.partition_key)], old.partition_key)
         else:
             outcome.added += 1
         new_state = KeyState(fingerprint, each.partition_key, present=True, version_id="")

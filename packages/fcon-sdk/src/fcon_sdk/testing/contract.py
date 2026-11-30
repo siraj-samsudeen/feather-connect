@@ -8,6 +8,10 @@ same `RunResult`; a difference fails the build. They use the kit's memory connec
 (1001 and 1002) and one warehouse route, "dw" (design decision 3). Budgets, leases and route
 transforms' pieces are not here: the in-memory engine has no budgets or leases (#49 round 3), and
 route transforms come with build 6.
+
+What an adapter of another engine must also do: wait on the `ControlledClock` it is given (the
+scenarios read `clock.waited`); finish a delivery's retries and crashes inside one `run`; count
+the ledger's `attempt` per delivery; and list a route's deliveries oldest first, history included.
 """
 
 from collections.abc import Callable, Iterator, Mapping, Sequence

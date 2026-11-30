@@ -85,15 +85,21 @@ class MemoryEngine:
         _checked_names(flow, sources, destinations)
         dataset = flow.dataset
         source = sources.get(dataset.name, dataset.source)
-        read = read_dataset(self.store, dataset, source, self._context(source, dataset.name))
+        source_ctx = self._context(source, dataset.name)
+        # Every connector's settings are resolved before anything is read, so a missing value
+        # stops the run before it seals a version some routes would never get.
+        writers = {
+            route.local_name: self._writer(route, destinations.get(route.local_name, route.destination))
+            for route in flow.routes
+        }
+        read = read_dataset(self.store, dataset, source, source_ctx)
         sealed = (
             SealOutcome(failure=read.failure)
             if read.failure
             else seal(self.store, dataset, read, self.settings.block_size)
         )
         reports = {
-            route.local_name: self._deliver(flow, route, destinations.get(route.local_name, route.destination), sealed)
-            for route in flow.routes
+            route.local_name: self._deliver(flow, route, writers[route.local_name], sealed) for route in flow.routes
         }
         counts = Counts(
             read=read.read_count,
@@ -118,14 +124,20 @@ class MemoryEngine:
         """The context of one connector for this run."""
         return context_for(connector, name, self.clock, self.settings.values, self.settings.secrets)
 
-    def _deliver(self, flow: Flow, route: Route, destination: Destination, sealed: SealOutcome) -> RouteReport:
+    def _writer(self, route: Route, destination: Destination) -> tuple[Destination, RunContext]:
+        """The destination a route writes to in this run, with its context."""
+        return destination, self._context(destination, route.local_name)
+
+    def _deliver(
+        self, flow: Flow, route: Route, writer: tuple[Destination, RunContext], sealed: SealOutcome
+    ) -> RouteReport:
         """Adds the new versions' deliveries and the held deletes to the route, and works its waiting deliveries."""
         route_id: RouteId = (flow.name, route.local_name)
         holds = self.store.holds.setdefault(route_id, [])
         holds += [hold for hold in sealed.held if hold not in holds]
         add_deliveries(self.store, route_id, route, sealed.versions, self.settings.block_size)
         report = RouteReport()
-        ctx = self._context(destination, route.local_name)
+        destination, ctx = writer
         deliver_route(Sending(self.store, route_id, destination, ctx, self.clock, self.settings.retry, report))
         return report
 

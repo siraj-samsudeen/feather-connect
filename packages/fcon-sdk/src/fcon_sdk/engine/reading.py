@@ -80,7 +80,8 @@ def _read_blocks(store: Store, dataset: Dataset, source: Source, ctx: Context) -
         for block in source.read(ctx, open_read.cursors.get(slice_key, start), partition):
             open_read.records.extend(block.records)
             open_read.deletes.extend(block.deletes)
-            open_read.cursors[slice_key] = block.cursor
+            if block.cursor is not None:  # a block without a cursor leaves where the read got to
+                open_read.cursors[slice_key] = block.cursor
             if block.last:
                 saw_last = True
                 break

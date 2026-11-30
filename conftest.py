@@ -31,8 +31,6 @@ from pathlib import Path
 
 import psycopg
 import pytest
-
-pytest_plugins = ["fcon_sdk.testing.plugin"]
 from psycopg import conninfo, sql
 
 from fcon_cli.settings import ENV_FILE, read_env_file
@@ -42,6 +40,8 @@ from fcon_server.store.ids import new_id
 from fcon_server.store.migrate import upgrade
 from fcon_server.store.tables import TENANT
 from fcon_server.store.transaction import ConnectionSource, Store
+
+pytest_plugins = ["fcon_sdk.testing.plugin"]  # the flow library's test kit (ADR 0026)
 
 REPO_ROOT = Path(__file__).resolve().parent
 START_IT = "start the database: docker compose up -d"
