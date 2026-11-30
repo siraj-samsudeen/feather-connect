@@ -9,6 +9,10 @@ dependencies = [
     "tzdata>=2026.6",
 ]
 
+[project.optional-dependencies]
+# The test kit's pytest fixtures (fcon_sdk.testing.plugin, ADR 0026); the engine needs nothing more.
+testing = ["pytest>=9.0"]
+
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14"]
 build-backend = "uv_build"

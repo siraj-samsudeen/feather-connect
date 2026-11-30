@@ -1,0 +1,180 @@
+"""Steps of the flow-testing capability: a developer's tests of a flow, and the
+connector kit's checks, written with the flow library's test kit and run with
+pytest (pages/flow_tests.py).
+
+Every quoted value is a Code: text with no quote in it, so a step's line never
+matches a longer step that starts the same way."""
+
+import parse
+from behave import given, register_type, then, when
+
+from pages.flow_tests import AT_TIMES, LOST_AFTER
+
+
+@parse.with_pattern(r'[^"]+')
+def _code(text):
+    return text
+
+
+register_type(Code=_code)
+
+_SHARES = {"half": 0.5, "a fifth": 0.2}
+
+
+def _ok(problem):
+    assert problem is None, problem
+
+
+# -- Given -----------------------------------------------------------------
+
+
+@given('the developer\'s test gives the flow "{flow:Code}" the orders {first:d} and {second:d} from memory, sent to '
+       'the destination "{destination:Code}"')  # fmt: skip
+def step_gives_orders(context, flow, first, second, destination):
+    context.flow_tests.gives_orders(flow, [first, second], destination)
+
+
+@given('the developer\'s test gives the flow "{flow:Code}" the orders {first:d} and {second:d} from memory, read whole '
+       'each time and deleting up to {share} of them without approval, sent to the destination "{destination:Code}"')  # fmt: skip
+def step_gives_orders_read_whole(context, flow, first, second, share, destination):
+    context.flow_tests.gives_orders(flow, [first, second], destination, whole=True, delete_cap=_SHARES[share])
+
+
+@given("the test has run the flow once")
+def step_has_run(context):
+    context.flow_tests.has_run()
+
+
+@given('"{destination:Code}" refuses order {order:d}, because "{reason:Code}"')
+def step_refuses(context, destination, order, reason):
+    context.flow_tests.refuses(order, reason)
+
+
+@given('"{destination:Code}" asks twice to try again in {minutes:d} minutes')
+def step_asks_twice(context, destination, minutes):
+    context.flow_tests.asks_to_try_again(2, minutes)
+
+
+@given('"{destination:Code}" fails for good, because "{reason:Code}"')
+def step_fails_for_good(context, destination, reason):
+    context.flow_tests.fails_for_good(reason)
+
+
+@given('the developer\'s destination "{destination:Code}" adds a new copy of a record each time it is sent one')
+def step_adds_copies(context, destination):
+    context.flow_tests.destination_adds_copies(destination, adds_copies=True)
+
+
+@given('the developer\'s destination "{destination:Code}" updates each record by its key')
+def step_updates_by_key(context, destination):
+    context.flow_tests.destination_adds_copies(destination, adds_copies=False)
+
+
+@given('the developer\'s source "{source:Code}" gives the orders {first:d}, {second:d} and {third:d} one at a time, '
+       "and skips one order when it resumes")  # fmt: skip
+def step_source_skips(context, source, first, second, third):
+    context.flow_tests.source_gives([first, second, third], skips_one=True)
+
+
+@given('the developer\'s source "{source:Code}" gives the orders {first:d}, {second:d} and {third:d} one at a time')
+def step_source_resumes(context, source, first, second, third):
+    context.flow_tests.source_gives([first, second, third], skips_one=False)
+
+
+# -- When ------------------------------------------------------------------
+
+
+@when("the test runs the flow")
+def step_runs(context):
+    context.flow_tests.runs()
+
+
+@when("the total of order {order:d} changes and the test runs the flow again")
+def step_total_changes(context, order):
+    context.flow_tests.changes_total(order)
+    context.flow_tests.runs()
+
+
+@when("order {order:d} is gone from the source and the test runs the flow again")
+def step_gone(context, order):
+    context.flow_tests.gone_from_source(order)
+    context.flow_tests.runs()
+
+
+@when("the connector kit crashes it halfway through writing orders {first:d} and {second:d}, then sends them again")
+def step_kit_crashes(context, first, second):
+    context.flow_tests.kit_resends("check_resend_after_crash", [first, second])
+
+
+@when("the connector kit has it write order {first:d} and then ask to try again, then sends orders {again:d} and "
+      "{second:d} again")  # fmt: skip
+def step_kit_retries(context, first, again, second):
+    context.flow_tests.kit_resends("check_resend_after_retry", [first, second])
+
+
+@when("the connector kit resumes it from each position it gave")
+def step_kit_resumes(context):
+    context.flow_tests.kit_resumes()
+
+
+# -- Then ------------------------------------------------------------------
+
+
+@then('"{destination:Code}" received orders {first:d} and {second:d}')
+def step_received_both(context, destination, first, second):
+    _ok(context.flow_tests.received([("upsert", first), ("upsert", second)]))
+
+
+@then('"{destination:Code}" received order {order:d} only')
+def step_received_only(context, destination, order):
+    _ok(context.flow_tests.received([("upsert", order)]))
+
+
+@then('"{destination:Code}" received a delete of order {order:d}')
+def step_received_delete(context, destination, order):
+    _ok(context.flow_tests.received([("delete", order)]))
+
+
+@then('"{destination:Code}" received nothing')
+def step_received_nothing(context, destination):
+    _ok(context.flow_tests.received([]))
+
+
+@then('the delete of order {order:d} waits for approval on "{destination:Code}"')
+def step_delete_held(context, order, destination):
+    _ok(context.flow_tests.holds([(order, "delete")]))
+
+
+@then('order {order:d} is set aside on "{destination:Code}", because "{reason:Code}"')
+def step_set_aside(context, order, destination, reason):
+    _ok(context.flow_tests.set_aside(order, reason))
+
+
+@then("the ledger shows three attempts, each sending order {order:d} with the same idempotency key")
+def step_three_attempts(context, order):
+    _ok(context.flow_tests.attempts_with_one_key(order, 3))
+
+
+@then("the test's clock moved on {minutes:d} minutes, with no real wait")
+def step_clock_moved(context, minutes):
+    _ok(context.flow_tests.clock_moved(minutes))
+
+
+@then('the delivery to "{destination:Code}" failed, because "{reason:Code}"')
+def step_delivery_failed(context, destination, reason):
+    _ok(context.flow_tests.delivery_failed(reason))
+
+
+@then('the check fails, saying order {order:d} is at "{destination:Code}" {times:d} times')
+def step_check_fails_copies(context, order, destination, times):
+    _ok(context.flow_tests.check_failed_saying(AT_TIMES % (order, destination, times)))
+
+
+@then("the check fails, saying order {lost:d} is lost when the read resumes after order {after:d}")
+def step_check_fails_lost(context, lost, after):
+    _ok(context.flow_tests.check_failed_saying(LOST_AFTER % (lost, after)))
+
+
+@then("the check passes")
+def step_check_passes(context):
+    _ok(context.flow_tests.check_passed())

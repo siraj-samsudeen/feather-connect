@@ -16,6 +16,9 @@ cross-tenant test.
 `app_role`: a login role of the session's own, `fcon_test_app_<6 hex>`, for
 the tests of the rights an upgrade grants (design point 17); roles belong to
 the whole server, so it is dropped at the end.
+
+The flow library's test kit (`fcon_clock`, `fcon_engine`) is turned on here as a
+project's own `conftest.py` turns it on (ADR 0026).
 """
 
 import os
@@ -37,6 +40,8 @@ from fcon_server.store.ids import new_id
 from fcon_server.store.migrate import upgrade
 from fcon_server.store.tables import TENANT
 from fcon_server.store.transaction import ConnectionSource, Store
+
+pytest_plugins = ["fcon_sdk.testing.plugin"]  # the flow library's test kit (ADR 0026)
 
 REPO_ROOT = Path(__file__).resolve().parent
 START_IT = "start the database: docker compose up -d"

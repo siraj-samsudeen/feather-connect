@@ -334,8 +334,17 @@ dependencies = [
     { name = "tzdata" },
 ]
 
+[package.optional-dependencies]
+testing = [
+    { name = "pytest" },
+]
+
 [package.metadata]
-requires-dist = [{ name = "tzdata", specifier = ">=2026.6" }]
+requires-dist = [
+    { name = "pytest", marker = "extra == 'testing'", specifier = ">=9.0" },
+    { name = "tzdata", specifier = ">=2026.6" },
+]
+provides-extras = ["testing"]
 
 [[package]]
 name = "fcon-server"
