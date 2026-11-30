@@ -6,7 +6,6 @@ Lookups go by role, label and visible text, as a person (or a screen reader)
 finds things, so the checks hold whatever the markup's classes are."""
 
 import re
-import time
 from urllib.parse import quote, urlparse
 
 from playwright.sync_api import Page
@@ -34,9 +33,15 @@ MADE_UP_NAMES = ("alex", "sam", "kim", "lee", "max")
 # What someone guessing types: never anyone's password.
 WRONG_PASSWORD = "not-the-password-0"  # noqa: S105 - a wrong password, on purpose
 # The slowing (design point 7): after 3 failures each attempt waits 1 s, then
-# 2 s, 4 s and so on after the last failure, a minute at most. Each wait here
-# is a little longer than the one it outlasts; their sum passes the longest.
-WAITS_S = (1.5, 2.5, 4.5, 8.5, 16.5, 32.5, 61.0)
+# 2 s, 4 s and so on after the last failure, a minute at most. No step sleeps
+# through it: the attempts' recorded times move instead (world.py), since a
+# recording browser (VIDEO=1, 400 ms an action) is slower than the 1 s wait.
+# "At once" moves the failures a minute later, so the user's attempt lands
+# inside the wait at any pace; "once the wait has passed" moves every attempt
+# back by that minute plus the longest wait, still inside the 15 minutes the
+# failures count for.
+AHEAD_S = 60
+LONGEST_WAIT_S = 60
 
 # Words that would tell which half of a sign-in was wrong.
 HINTS = (
@@ -129,19 +134,21 @@ class SignInPage:
             raise ValueError("only %d made-up names" % len(MADE_UP_NAMES))
         return MADE_UP_NAMES[:count]
 
+    def sign_in_at_once(self, user, password):
+        """Signs in while the wait the failures brought still runs, however
+        slowly this browser types: their recorded times move a minute later
+        first."""
+        self.world.move_sign_in_attempts(AHEAD_S, "the failed attempts' recorded times moved a minute later: still at once")
+        self.sign_in(user, password)
+
     def sign_in_once_the_wait_has_passed(self, user, password):
-        """(yes?, why): waits out the slowing (1 s after the third failure,
-        twice as long after each one more, a minute at most), then signs in;
-        tries again after a longer wait if the attempt was still too early,
-        up to the longest wait there is."""
-        waited = 0.0
-        for wait in WAITS_S:
-            time.sleep(wait)
-            waited += wait
-            self.sign_in(user, password)
-            if not self.is_at_sign_in():
-                return True, ""
-        return False, "still refused after waiting %.0f s in all: %s" % (waited, self.where())
+        """(yes?, why): signs in after the wait, without the scenario waiting:
+        every attempt's recorded time moves back past the longest wait."""
+        self.world.move_sign_in_attempts(
+            -(AHEAD_S + LONGEST_WAIT_S + 1), "the attempts' recorded times moved back past the longest wait"
+        )
+        self.sign_in(user, password)
+        return self.signed_in()
 
     def asked_to_sign_in_problems(self):
         """Why this is not the user being asked to sign in: not at the sign-in

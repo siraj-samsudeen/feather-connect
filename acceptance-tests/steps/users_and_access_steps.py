@@ -321,7 +321,7 @@ def step_someone_failed_names(context, count):
 
 @when('the user signs in as "{user}" with the password "{password}" at once')
 def step_sign_in_at_once(context, user, password):
-    context.sign_in_page.sign_in(user, password)
+    context.sign_in_page.sign_in_at_once(user, password)
 
 
 @then("the sign-in is refused, in the same words as a wrong password")
