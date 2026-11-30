@@ -12,10 +12,10 @@ from uuid import UUID
 
 import pytest
 
+from fcon_sdk.core.fingerprints import fingerprint
+from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data import sealing
 from fcon_server.data.blocks import decode_records
-from fcon_server.data.fingerprints import fingerprint
-from fcon_server.data.partitions import Field, Scheme, Values
 from fcon_server.data.reading import ReadSettings, start_read
 from fcon_server.data.sealing import SliceResult
 from fcon_server.data.versions import Counts, Dataset, EmptySliceError

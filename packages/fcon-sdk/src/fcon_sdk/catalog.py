@@ -1,0 +1,149 @@
+"""Writing a package version's catalog: the definitions file `fcon catalog record` reads (#31 point 2; design decision 2).
+
+The file is JSON: `package`, `version`, and the lists `flows`, `datasets` and `routes`, each item
+named `<package>.<local name>`. What the code decides is kept in the item as plain data: a
+dataset's source, key, partition fields, change detection and shape; a route's destination,
+write mode and parent. A source's or destination's own settings are described by its
+`settings_schema` (JSON Schema, a secret by its name only), so the server checks an operator's
+values without importing the code. The code's values of operator settings go under `settings`:
+a flow's `schedule` and a cursor's overlap as the dataset's `look-back`. No secret's value and
+no connection is ever written.
+"""
+
+import json
+import re
+from collections.abc import Callable
+from pathlib import Path
+
+from fcon_sdk.change_detection import Cursor, Events, length_setting
+from fcon_sdk.connectors import Destination, Source, implements
+from fcon_sdk.core.shape import shape_json
+from fcon_sdk.declarations import Dataset, Flow, Route
+from fcon_sdk.errors import FlowCodeError
+from fcon_sdk.reading import Declarations
+
+type Item = dict[str, object]
+
+_PACKAGE = re.compile(r"[a-z][a-z0-9-]{0,63}")  # the catalog's rule for a package's name
+
+
+def _qualified(function: Callable[..., object] | type) -> str:
+    """A function's or class's importable name: `shop_flows.flows.clean`."""
+    return f"{function.__module__}.{function.__qualname__}"
+
+
+def _connector(connector: Source | Destination) -> Item:
+    """A source or destination as the catalog keeps it: its class, what it describes itself by, its settings."""
+    settings = type(connector).settings
+    return {
+        "class": _qualified(type(connector)),
+        "described": connector.describe(),
+        "settings_schema": None if settings is None else settings.schema(),
+    }
+
+
+def _source(source: Source) -> Item:
+    """A dataset's source, with the optional reads it implements."""
+    optional = [method for method in ("partitions", "fetch", "list_all") if implements(source, method)]
+    return {**_connector(source), "implements": optional}
+
+
+def _destination(destination: Destination) -> Item:
+    """A route's destination, with how it is repeat-safe, what it does with deletes, how long it remembers a key."""
+    memory = destination.key_memory
+    return {
+        **_connector(destination),
+        "repeat_safe": destination.repeat_safe,
+        "deletes": destination.deletes,
+        "key_memory": None if memory is None else length_setting(memory),
+    }
+
+
+def _dataset(full: Callable[[str], str], dataset: Dataset) -> Item:
+    """A dataset's catalog item."""
+    change = dataset.change
+    settings = {"look-back": length_setting(change.overlap)} if isinstance(change, Cursor) and change.overlap else {}
+    shape = dataset.declared_shape
+    item: Item = {"name": full(dataset.name)}
+    if dataset.renamed_from:
+        item["renamed_from"] = full(dataset.renamed_from)
+    return item | {
+        "source": _source(dataset.source),
+        "key": dataset.key_field,
+        "partition": [vars(field) for field in dataset.scheme.fields],
+        "time_zone": dataset.scheme.time_zone,
+        "change": None if change is None else change.as_json(),
+        "event_kind": ("trigger" if implements(dataset.source, "fetch") else "full")
+        if isinstance(change, Events)
+        else None,
+        "shape": None if shape is None else shape_json(shape),
+        "on_invalid": dataset.on_invalid,
+        "personal": list(dataset.personal),
+        "person_key": dataset.person_key,
+        "budget": dataset.budget,
+        "transform_version": dataset.transform_version,
+        "transforms": [_qualified(each) for each in dataset.transforms],
+        "fingerprint_exclude": list(dataset.fingerprint_exclude),
+        "allow_empty": dataset.allow_empty,
+        "partition_labels": None if dataset.partition_labels is None else _qualified(dataset.partition_labels),
+        "settings": settings,
+    }
+
+
+def _route(full: Callable[[str], str], flow: Flow, route: Route) -> Item:
+    """A route's catalog item."""
+    item: Item = {"name": full(route.local_name)}
+    if route.renamed_from:
+        item["renamed_from"] = full(route.renamed_from)
+    parent = route.parent
+    return item | {
+        "flow": full(flow.name),
+        "dataset": full(flow.dataset.name),
+        "destination": _destination(route.destination),
+        "write_mode": route.write_mode,
+        "dedupe_key": route.dedupe_key,
+        "parent": None
+        if parent is None
+        else {"dataset": full(parent.dataset.name), "route": full(parent.route), "link_field": parent.link_field},
+        "priority": route.priority,
+        "transforms": [_qualified(each) for each in route.transforms],
+    }
+
+
+def catalog_definitions(declarations: Declarations, *, package: str, version: str) -> Item:
+    """The package version's definitions, as the catalog's file holds them.
+
+    Raises `FlowCodeError` for a package name the catalog cannot take.
+    """
+    if not _PACKAGE.fullmatch(package):
+        raise FlowCodeError(
+            "bad-package-name",
+            f"package {package!r}",
+            f"{package!r} cannot name a package",
+            "A package name is a letter, then up to 63 of a-z, 0-9 and -, such as shop-flows.",
+        )
+
+    def full(local: str) -> str:
+        return f"{package}.{local}"
+
+    flows: list[Item] = [
+        {
+            "name": full(flow.name),
+            "dataset": full(flow.dataset.name),
+            "routes": [full(route.local_name) for route in flow.routes],
+            "settings": {} if flow.schedule is None else {"schedule": flow.schedule},
+        }
+        for flow in declarations.flows
+    ]
+    routes = [_route(full, flow, route) for flow in declarations.flows for route in flow.routes]
+    datasets = [_dataset(full, dataset) for dataset in declarations.datasets]
+    return {"package": package, "version": version, "flows": flows, "datasets": datasets, "routes": routes}
+
+
+def write_catalog(path: str | Path, declarations: Declarations, *, package: str, version: str) -> None:
+    """Writes the package version's definitions file to `path`, as UTF-8 JSON.
+
+    Raises `FlowCodeError` for a package name the catalog cannot take.
+    """
+    definitions = catalog_definitions(declarations, package=package, version=version)
+    Path(path).write_text(json.dumps(definitions, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

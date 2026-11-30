@@ -10,10 +10,11 @@ from uuid import UUID
 
 import pytest
 
+from fcon_sdk.core.fingerprints import record_fingerprint
+from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data.blocks import BlockRecord, decode_records
-from fcon_server.data.partitions import Field, Scheme, Values
 from fcon_server.data.reading import ReadSettings, resume_read, start_read
-from fcon_server.data.versions import Counts, Dataset, ReadInProgressError, record_fingerprint
+from fcon_server.data.versions import Counts, Dataset, ReadInProgressError
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id

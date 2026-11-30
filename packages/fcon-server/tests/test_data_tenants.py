@@ -10,8 +10,8 @@ from decimal import Decimal
 
 import pytest
 
+from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data.listing import record_now, slices_with_versions
-from fcon_server.data.partitions import Field, Scheme, Values
 from fcon_server.data.reading import ReadSettings, resume_read, start_read
 from fcon_server.data.versions import Counts, Dataset
 from fcon_server.store.clock import FixedClock

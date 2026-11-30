@@ -16,9 +16,11 @@ from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
 
+from fcon_sdk.core.keys import record_key
+from fcon_sdk.core.partitions import business_name
 from fcon_server.data.blocks import BlockRecord, decode_records, encode_records
-from fcon_server.data.partitions import Partition, business_name
-from fcon_server.data.versions import Dataset, StoredBlock, VersionState, record_key, stored_blocks
+from fcon_server.data.partitions import Partition
+from fcon_server.data.versions import Dataset, StoredBlock, VersionState, stored_blocks
 from fcon_server.store.context import Context
 from fcon_server.store.errors import AlreadyExistsError, ChangedBySomeoneElseError
 from fcon_server.store.ids import new_id

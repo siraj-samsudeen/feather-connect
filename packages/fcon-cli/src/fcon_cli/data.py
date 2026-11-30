@@ -23,12 +23,14 @@ from fcon_cli import problems
 from fcon_cli.problems import ProblemError
 from fcon_cli.services import open_store
 from fcon_cli.settings import DatabaseSettings
+from fcon_sdk.core.keys import record_key
+from fcon_sdk.core.partitions import Scheme, Values, slice_values
 from fcon_server.data.listing import record_now, slices_with_versions, version_records
-from fcon_server.data.partitions import Scheme, Values, ensure_partition, parse_scheme, parse_slice, slice_values
+from fcon_server.data.partitions import ensure_partition, parse_scheme, parse_slice
 from fcon_server.data.reading import Read, start_read
 from fcon_server.data.sealing import SliceResult
 from fcon_server.data.snapshot import SnapshotError, record_as_of
-from fcon_server.data.versions import Counts, Dataset, EmptySliceError, ReadInProgressError, record_key
+from fcon_server.data.versions import Counts, Dataset, EmptySliceError, ReadInProgressError
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store, Transaction

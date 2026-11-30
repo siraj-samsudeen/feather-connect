@@ -35,7 +35,7 @@ from uuid import UUID
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from fcon_server.data.fingerprints import canonical_json
+from fcon_sdk.core.fingerprints import canonical_json
 
 FORMAT_KEY = b"fcon.format"
 FORMAT = b"1"

@@ -8,6 +8,7 @@ from uuid import UUID
 
 import pytest
 
+from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data.listing import (
     RecordNow,
     VersionRecord,
@@ -15,7 +16,6 @@ from fcon_server.data.listing import (
     slices_with_versions,
     version_records,
 )
-from fcon_server.data.partitions import Field, Scheme, Values
 from fcon_server.data.reading import ReadSettings, start_read
 from fcon_server.data.sealing import SliceResult
 from fcon_server.data.versions import Counts, Dataset

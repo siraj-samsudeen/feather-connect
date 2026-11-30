@@ -66,14 +66,16 @@ flowchart LR
 - **Commit numbers** rise per dataset, given last in sealing, so "as of N" is exact. The
   **snapshot** of a partition is a base as of N plus the later versions; compaction swaps a new
   base in whole.
-- The code is `fcon_server.data`, above the store; the connector SDK (area 1) will call it.
+- The code is `fcon_server.data`, above the store. The rules it shares with the flow library's
+  in-memory engine (fingerprints, a record's slice, its key) are the shared core's, `fcon_sdk.core`
+  (ADR 0025).
 
 ## Code: the three packages
 
 | Package | Holds | Never |
 |---|---|---|
-| `fcon-sdk` | The library flows are written with | imports the server or the command line |
-| `fcon-server` | The web app, the store (database access), users and sessions, the catalog and operator settings | is imported by flow code |
+| `fcon-sdk` | The library flows are written with: declarations, connector base classes, settings and secrets, reading a package's declarations and writing its catalog file; and `fcon_sdk.core`, the pure rules the server and the in-memory engine both run (ADR 0025) | imports the server or the command line |
+| `fcon-server` | The web app, the store (database access), users and sessions, the catalog and operator settings; imports the flow library's core | is imported by flow code |
 | `fcon-cli` | The `fcon` command | holds business rules of its own |
 
 ## Data: the catalog and operator settings
@@ -85,4 +87,5 @@ definition. Later tables (versions, deliveries) point to the stable entry and to
 version that made them. Beside the catalog, an operator's value per entry and setting; the value
 in force is the operator's, else the code's, else the product's default
 (`fcon_server.catalog`). Until packages can be installed, `fcon catalog record <file>` records a
-package version from a file of its definitions.
+package version from a file of its definitions, the file the flow library writes from the code
+(`fcon_sdk.write_catalog`), with each connector's settings described as JSON Schema.

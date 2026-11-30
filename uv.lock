@@ -312,6 +312,7 @@ name = "fcon-cli"
 version = "0.0.0"
 source = { editable = "packages/fcon-cli" }
 dependencies = [
+    { name = "fcon-sdk" },
     { name = "fcon-server" },
     { name = "psycopg" },
     { name = "uvicorn" },
@@ -319,6 +320,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "fcon-sdk", editable = "packages/fcon-sdk" },
     { name = "fcon-server", editable = "packages/fcon-server" },
     { name = "psycopg", specifier = ">=3.3.9" },
     { name = "uvicorn" },
@@ -328,6 +330,12 @@ requires-dist = [
 name = "fcon-sdk"
 version = "0.0.0"
 source = { editable = "packages/fcon-sdk" }
+dependencies = [
+    { name = "tzdata" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "tzdata", specifier = ">=2026.6" }]
 
 [[package]]
 name = "fcon-server"
@@ -336,6 +344,7 @@ source = { editable = "packages/fcon-server" }
 dependencies = [
     { name = "argon2-cffi" },
     { name = "fastapi" },
+    { name = "fcon-sdk" },
     { name = "jinja2" },
     { name = "markupsafe" },
     { name = "psycopg", extra = ["binary"] },
@@ -350,6 +359,7 @@ dependencies = [
 requires-dist = [
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "fastapi" },
+    { name = "fcon-sdk", editable = "packages/fcon-sdk" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "markupsafe", specifier = ">=3.0.4" },
     { name = "psycopg", extras = ["binary"] },
