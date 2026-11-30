@@ -1,0 +1,189 @@
+"""The in-memory engine's read and seal (engine/reading.py, engine/sealing.py): slices, incomplete reads, transforms, failures, deletes."""
+
+from collections.abc import Iterator
+from decimal import Decimal
+
+import fcon_sdk as fc
+from fcon_sdk.engine import ControlledClock, Killed, MemoryEngine, RunResult, SetAside
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+
+def _order(order_id: int, *, shop: int = 1, updated_at: int = 1) -> dict[str, object]:
+    return {"order_id": order_id, "total": Decimal("12.00"), "updated_at": updated_at, "shop": shop}
+
+
+def _flow(source: fc.Source, change: object = None, **dataset: object) -> fc.Flow:
+    orders = fc.Dataset("orders", source=source, key="order_id", change=change or fc.Cursor("updated_at"), **dataset)  # pyright: ignore[reportArgumentType]
+    return fc.Flow("orders-sync", orders, to=[MemoryDestination("dw")])
+
+
+def _sent(result: RunResult) -> list[tuple[str, str]]:
+    return [(change.op, change.key) for change in result.received("dw")]
+
+
+class ShopSlices(fc.Source):
+    """A source that splits a full read by shop, one slice per shop."""
+
+    def __init__(self) -> None:
+        self.by_shop: dict[int, list[dict[str, object]]] = {1: [_order(1001, shop=1)], 2: [_order(1002, shop=2)]}
+
+    def partitions(self, ctx: fc.Context) -> list[fc.Partition]:
+        return [fc.Partition({"shop": shop}) for shop in self.by_shop]
+
+    def read(
+        self, ctx: fc.Context, pos: fc.Position | None, partition: fc.Partition | None = None
+    ) -> Iterator[fc.Block]:
+        assert partition is not None
+        yield fc.Block(self.by_shop[int(str(partition.values["shop"]))], last=True)
+
+
+class CrashesInShopTwo(ShopSlices):
+    """A source split by shop that crashes in shop 2 the first time, noting the slices it reads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.read_slices: list[object] = []
+
+    def read(
+        self, ctx: fc.Context, pos: fc.Position | None, partition: fc.Partition | None = None
+    ) -> Iterator[fc.Block]:
+        assert partition is not None
+        self.read_slices.append(partition.values["shop"])
+        if self.read_slices == [1, 2]:
+            raise Killed
+        yield from super().read(ctx, pos, partition)
+
+
+class NeverLast(fc.Source):
+    """A source whose read ends without its last block."""
+
+    def __init__(self, *orders: dict[str, object]) -> None:
+        self.orders = list(orders)
+
+    def read(
+        self, ctx: fc.Context, pos: fc.Position | None, partition: fc.Partition | None = None
+    ) -> Iterator[fc.Block]:
+        yield fc.Block(self.orders)
+
+
+class FailsOnce(MemorySource):
+    """A memory source whose first read raises an error after its first block."""
+
+    def __init__(self) -> None:
+        super().__init__([_order(1001), _order(1002, updated_at=2)], key="order_id", cursor="updated_at", block_size=1)
+        self.reads = 0
+
+    def read(
+        self, ctx: fc.Context, pos: fc.Position | None, partition: fc.Partition | None = None
+    ) -> Iterator[fc.Block]:
+        self.reads += 1
+        blocks = super().read(ctx, pos, partition)
+        yield next(blocks)
+        if self.reads == 1:
+            raise ConnectionError("the shop's database went away")
+        yield from blocks
+
+
+def test_a_full_read_split_by_the_sources_slices_reads_each_and_deletes_within_them() -> None:
+    source, dw, engine = ShopSlices(), MemoryDestination("dw"), MemoryEngine(ControlledClock())
+    flow = _flow(source, fc.Full(delete_cap=0.5), partition=fc.ByValue("shop"))
+    assert _sent(engine.run(flow, destinations={"dw": dw})) == [("upsert", "1001"), ("upsert", "1002")]
+    source.by_shop[2] = []
+    assert _sent(engine.run(flow, destinations={"dw": dw})) == [("delete", "1002")]
+
+
+def test_a_split_read_that_crashed_resumes_with_the_slices_it_had_not_finished() -> None:
+    source, engine = CrashesInShopTwo(), MemoryEngine(ControlledClock())
+    flow = _flow(source, fc.Full(delete_cap=0.5), partition=fc.ByValue("shop"))
+    assert engine.run(flow).read_failure is not None
+    assert _sent(engine.run(flow)) == [("upsert", "1001"), ("upsert", "1002")]
+    assert source.read_slices == [1, 2, 2]
+
+
+def test_a_read_that_ends_without_its_last_block_decides_no_deletes() -> None:
+    source, engine = NeverLast(_order(1001), _order(1002)), MemoryEngine(ControlledClock())
+    flow = _flow(source, fc.Full(delete_cap=1))
+    engine.run(flow)
+    source.orders = [_order(1001)]
+    result = engine.run(flow)
+    assert (result.counts.deleted, _sent(result)) == (0, [])
+
+
+def test_a_record_without_its_key_is_set_aside() -> None:
+    result = MemoryEngine(ControlledClock()).run(_flow(NeverLast({"total": 1}, _order(1001))))
+    assert result.set_aside("dw") == [SetAside("(no key)", "the record has no order_id, the dataset's key")]
+    assert _sent(result) == [("upsert", "1001")]
+
+
+def test_dataset_transforms_change_skip_or_set_aside_a_record_with_the_reason() -> None:
+    source = MemorySource([_order(each) for each in range(1001, 1007)], key="order_id")
+    flow = _flow(source, fc.Full(delete_cap=1))
+
+    @flow.dataset.transform
+    def clean(change: fc.SourceChange, ctx: fc.Context) -> object:
+        match change.key:
+            case "1002":
+                return fc.Skip
+            case "1003":
+                return [change, change]
+            case "1004":
+                return "not a change"
+            case "1005":
+                return fc.SourceChange("9999", change.record)
+            case "1006":
+                raise ValueError("the total cannot be read")
+            case _:
+                return fc.SourceChange(change.key, {**change.record, "total": Decimal("13.00")})
+
+    engine = MemoryEngine(ControlledClock())
+    result = engine.run(flow)
+    assert [change.record for change in result.received("dw")] == [{**_order(1001), "total": Decimal("13.00")}]
+    assert [aside.reason for aside in result.set_aside("dw")] == [
+        "a dataset transform returned several records; only a route transform may split one",
+        "a dataset transform returned 'not a change', not a change or Skip",
+        "a dataset transform changed the key from 1005 to 9999",
+        "a dataset transform failed: ValueError: the total cannot be read",
+    ]
+    assert engine.run(flow).counts.deleted == 0  # a key a transform skips or sets aside is still at the source
+
+
+def test_a_record_without_the_field_its_slice_comes_from_is_set_aside() -> None:
+    source = MemorySource([_order(1001), {"order_id": 1002, "updated_at": 1}], key="order_id", cursor="updated_at")
+    result = MemoryEngine(ControlledClock()).run(_flow(source, partition=fc.ByValue("shop")))
+    assert result.set_aside("dw") == [SetAside("1002", "the record has no shop, which the slice's shop comes from")]
+
+
+def test_an_error_of_the_source_fails_the_read_and_the_next_run_resumes_it() -> None:
+    source, engine = FailsOnce(), MemoryEngine(ControlledClock())
+    flow = _flow(source)
+    first = engine.run(flow)
+    assert first.read_failure is not None
+    assert "ConnectionError: the shop's database went away" in first.read_failure
+    assert _sent(first) == []
+    assert _sent(engine.run(flow)) == [("upsert", "1001"), ("upsert", "1002")]
+
+
+def test_a_shape_check_that_fails_the_version_seals_nothing() -> None:
+    source = MemorySource([_order(1001), {"order_id": 1002, "updated_at": 1}], key="order_id", cursor="updated_at")
+    flow = _flow(source, shape={"order_id": int, "total": Decimal}, on_invalid="fail_version")
+    result = MemoryEngine(ControlledClock()).run(flow)
+    assert result.read_failure == "the shape check failed the read: record 1002: total is missing"
+    assert _sent(result) == []
+
+
+def test_an_empty_complete_read_fails_unless_the_dataset_allows_it() -> None:
+    for allow_empty, failed in ((False, True), (True, False)):
+        source, engine = MemorySource([_order(1001)], key="order_id"), MemoryEngine(ControlledClock())
+        flow = _flow(source, fc.Full(delete_cap=1), allow_empty=allow_empty)
+        engine.run(flow)
+        source.remove("1001")
+        result = engine.run(flow)
+        assert (result.read_failure is not None, _sent(result)) == (failed, [] if failed else [("delete", "1001")])
+
+
+def test_a_delete_of_a_key_never_stored_sends_nothing() -> None:
+    source = MemorySource([_order(1001)], key="order_id", cursor="updated_at")
+    source.put(_order(1002))
+    source.delete("1002")
+    result = MemoryEngine(ControlledClock()).run(_flow(source))
+    assert (_sent(result), result.counts.deleted) == ([("upsert", "1001")], 0)

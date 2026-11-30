@@ -1,0 +1,171 @@
+"""The test kit (fcon_sdk.testing): memory connectors, the connector kit's checks, the pytest fixtures, and a broken engine failing the contract."""
+
+from collections.abc import Iterator
+from datetime import UTC, date, datetime
+from decimal import Decimal
+
+import pytest
+
+import fcon_sdk as fc
+from fcon_sdk.engine import ControlledClock, MemoryEngine, RunResult
+from fcon_sdk.engine.context import context_for
+from fcon_sdk.testing import (
+    KitFailure,
+    MemoryDestination,
+    MemorySource,
+    SearchFirstDestination,
+    check_resend_after_crash,
+    check_resend_after_retry,
+    check_source_resumes,
+)
+from fcon_sdk.testing.contract import ContractBroken, new_records_are_sent
+
+ORDERS = [{"order_id": 1001, "total": Decimal("12.00")}, {"order_id": 1002, "total": Decimal("13.00")}]
+
+
+def _ctx() -> fc.Context:
+    return context_for(MemoryDestination("kit"), "kit", ControlledClock(), {}, {})
+
+
+class Appends(fc.Destination):
+    """A destination that adds a new copy of a record each time it is sent one, though it says it updates by key."""
+
+    repeat_safe = "update_by_key"
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.rows: list[str] = []
+
+    def write_each(self, ctx: fc.Context, change: fc.Change) -> fc.Outcome:
+        self.rows.append(change.key)
+        return fc.Outcome("applied")
+
+
+class SkipsOnResume(MemorySource):
+    """A memory source that skips one record when it resumes."""
+
+    def read(
+        self, ctx: fc.Context, pos: fc.Position | None, partition: fc.Partition | None = None
+    ) -> Iterator[fc.Block]:
+        blocks = super().read(ctx, pos, partition)
+        if pos is not None:
+            next(blocks, None)
+        yield from blocks
+
+
+class NoLastBlock(fc.Source):
+    """A source whose read never says it ended."""
+
+    def read(
+        self, ctx: fc.Context, pos: fc.Position | None, partition: fc.Partition | None = None
+    ) -> Iterator[fc.Block]:
+        yield fc.Block(ORDERS)
+
+
+class EmptyFirst(fc.Source):
+    """A source whose first block is empty and whose resume loses everything after it."""
+
+    def read(
+        self, ctx: fc.Context, pos: fc.Position | None, partition: fc.Partition | None = None
+    ) -> Iterator[fc.Block]:
+        if pos is None:
+            yield fc.Block(cursor=0)
+            yield fc.Block(ORDERS, cursor=1, last=True)
+        else:
+            yield fc.Block(last=True)
+
+
+def test_a_memory_source_reads_from_its_position_by_a_time_or_a_date() -> None:
+    for first, second in (
+        (datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 11, 2, tzinfo=UTC)),
+        (date(2026, 11, 1), date(2026, 11, 2)),
+    ):
+        source = MemorySource([{"id": 1, "at": second}, {"id": 2, "at": first}], key="id", cursor="at")
+        blocks = list(source.read(_ctx(), first.isoformat()))
+        assert ([[row["id"] for row in each.records] for each in blocks], blocks[-1].cursor) == (
+            [[2, 1]],
+            second.isoformat(),
+        )
+
+
+def test_a_memory_source_spells_another_cursor_value_as_text_and_refuses_a_position_of_another_kind() -> None:
+    source = MemorySource([{"id": 1, "at": Decimal("1.5")}], key="id", cursor="at")
+    assert [each.cursor for each in source.read(_ctx(), None)] == ["1.5"]
+    with pytest.raises(TypeError, match="the position 2 cannot be compared with the cursor value '1.5'"):
+        list(source.read(_ctx(), 2))
+
+
+def test_a_memory_source_without_a_cursor_resumes_from_its_offset() -> None:
+    source = MemorySource(ORDERS, key="order_id", block_size=1)
+    assert [each.cursor for each in source.read(_ctx(), None)] == [{"offset": 1}, {"offset": 2}]
+    assert [len(each.records) for each in source.read(_ctx(), {"offset": 1})] == [1]
+    assert [len(each.records) for each in source.read(_ctx(), {"offset": "x"})] == [1, 1]
+
+
+def test_a_search_first_destination_finds_a_delete_already_done() -> None:
+    dw = SearchFirstDestination("dw")
+    gone = fc.Change("1001#0", "delete", "1001", None, "k", maybe_sent=True)
+    assert dw.find(_ctx(), gone) == fc.Outcome("already_current")
+    dw.records["1001"] = ORDERS[0]
+    assert dw.find(_ctx(), gone) is None
+
+
+def test_the_crash_check_passes_a_destination_that_updates_by_key() -> None:
+    dw = MemoryDestination("crm")
+    check_resend_after_crash(dw, ORDERS, lambda: list(dw.records), key="order_id")
+
+
+def test_the_crash_check_catches_a_second_copy() -> None:
+    crm = Appends("crm")
+    with pytest.raises(KitFailure, match="1001 is at crm 2 times after a crash halfway through a write, sent again"):
+        check_resend_after_crash(crm, ORDERS, lambda: crm.rows, key="order_id", ctx=_ctx())
+
+
+def test_the_retry_check_catches_a_second_copy() -> None:
+    crm = Appends("crm")
+    with pytest.raises(KitFailure, match="1001 is at crm 2 times after asking to try again halfway through a write"):
+        check_resend_after_retry(crm, ORDERS, lambda: crm.rows, key="order_id")
+
+
+def test_the_checks_ask_find_first_for_a_search_first_destination() -> None:
+    dw = SearchFirstDestination("crm")
+    check_resend_after_retry(dw, ORDERS[:1], lambda: list(dw.records), key="order_id")
+    assert dw.found == ["1001#0"]
+
+
+def test_the_resume_check_passes_a_source_that_resumes_where_it_stopped() -> None:
+    check_source_resumes(MemorySource(ORDERS, key="order_id", block_size=1), key="order_id", ctx=_ctx())
+
+
+def test_the_resume_check_names_the_record_lost_and_where_the_read_resumed() -> None:
+    orders = [*ORDERS, {"order_id": 1003}]
+    with pytest.raises(KitFailure, match="1002 is lost when the read resumes after 1001"):
+        check_source_resumes(SkipsOnResume(orders, key="order_id", block_size=1), key="order_id")
+    with pytest.raises(KitFailure, match="1001 is lost when the read resumes after block 1"):
+        check_source_resumes(EmptyFirst(), key="order_id")
+
+
+def test_the_resume_check_needs_a_last_block() -> None:
+    with pytest.raises(KitFailure, match="the read did not end with a last block"):
+        check_source_resumes(NoLastBlock(), key="order_id")
+
+
+def test_the_fixtures_give_an_empty_engine_on_the_tests_clock(
+    fcon_engine: MemoryEngine, fcon_clock: ControlledClock
+) -> None:
+    assert fcon_engine.clock is fcon_clock
+    assert fcon_engine.store.states == {}
+
+
+class _Forgetful:
+    """An engine that runs nothing: every contract scenario must catch it."""
+
+    def run(self, flow: fc.Flow, **_: object) -> RunResult:
+        return RunResult()
+
+
+def test_a_contract_scenario_catches_an_engine_that_breaks_it() -> None:
+    with pytest.raises(
+        ContractBroken, match=r"what dw took: expected \[\('upsert', '1001'\), \('upsert', '1002'\)\], got \[\]"
+    ):
+        new_records_are_sent(lambda clock: _Forgetful())  # pyright: ignore[reportArgumentType]

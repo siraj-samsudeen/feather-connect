@@ -16,6 +16,9 @@ cross-tenant test.
 `app_role`: a login role of the session's own, `fcon_test_app_<6 hex>`, for
 the tests of the rights an upgrade grants (design point 17); roles belong to
 the whole server, so it is dropped at the end.
+
+The flow library's test kit (`fcon_clock`, `fcon_engine`) is turned on here as a
+project's own `conftest.py` turns it on (ADR 0026).
 """
 
 import os
@@ -28,6 +31,8 @@ from pathlib import Path
 
 import psycopg
 import pytest
+
+pytest_plugins = ["fcon_sdk.testing.plugin"]
 from psycopg import conninfo, sql
 
 from fcon_cli.settings import ENV_FILE, read_env_file
