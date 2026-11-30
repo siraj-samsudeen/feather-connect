@@ -115,6 +115,11 @@ def test_the_crash_check_passes_a_destination_that_updates_by_key() -> None:
     check_resend_after_crash(dw, ORDERS, lambda: list(dw.records), key="order_id")
 
 
+def test_the_checks_count_keys_read_back_as_their_values() -> None:
+    dw = MemoryDestination("crm")
+    check_resend_after_crash(dw, ORDERS, lambda: [int(key) for key in dw.records], key="order_id")
+
+
 def test_the_crash_check_catches_a_second_copy() -> None:
     crm = Appends("crm")
     with pytest.raises(KitFailure, match="1001 is at crm 2 times after a crash halfway through a write, sent again"):

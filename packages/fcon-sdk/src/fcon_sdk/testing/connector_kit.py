@@ -10,7 +10,7 @@
 The resend follows the hub's own rules (`fcon_sdk.core`): the same block and idempotency keys,
 `find()` first for a "search_first" destination, by `change_id`. A failed check raises
 `KitFailure` saying which key and why. `read_back` gives the key of every copy of a record at the
-destination, one entry per copy, so a check can count them.
+destination (its value or its text), one entry per copy, so a check can count them.
 """
 
 from collections.abc import Callable, Iterable, Sequence
@@ -47,7 +47,7 @@ def _block(records: Sequence[Record], key: str) -> ChangeBlock:
 
 
 def _resend(
-    destination: Destination, context: Context, whole: ChangeBlock, read_back: Callable[[], Iterable[str]], what: str
+    destination: Destination, context: Context, whole: ChangeBlock, read_back: Callable[[], Iterable[object]], what: str
 ) -> None:
     """Writes the first half of the block and drops its outcomes, sends the block again maybe sent, and counts the copies."""
     destination.write(context, replace(whole, changes=whole.changes[: max(1, len(whole.changes) // 2)]))
@@ -55,7 +55,7 @@ def _resend(
     found, rest = find_before_write(destination, context, again)
     written = destination.write(context, rest) if rest.changes else Outcomes()
     outcomes_or_retry(again, Outcomes({**written, **found}))
-    copies = list(read_back())
+    copies = [str(each) for each in read_back()]
     for change in again.changes:
         count = copies.count(change.key)
         if count != 1:
@@ -65,7 +65,7 @@ def _resend(
 def check_resend_after_crash(
     destination: Destination,
     records: Sequence[Record],
-    read_back: Callable[[], Iterable[str]],
+    read_back: Callable[[], Iterable[object]],
     *,
     key: str,
     ctx: Context | None = None,
@@ -80,7 +80,7 @@ def check_resend_after_crash(
 def check_resend_after_retry(
     destination: Destination,
     records: Sequence[Record],
-    read_back: Callable[[], Iterable[str]],
+    read_back: Callable[[], Iterable[object]],
     *,
     key: str,
     ctx: Context | None = None,
