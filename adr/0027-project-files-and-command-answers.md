@@ -1,8 +1,8 @@
 # 0027. A project's files, and one answer form for the project commands
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-11-30
-- Decision-makers: the project owner
+- Decision-makers: the project owner (accepted 30-Nov-2026)
 - Decided in: issue #52's build (the SDK design, issue #49 points 4 and 7)
 
 ## Context and Problem Statement
