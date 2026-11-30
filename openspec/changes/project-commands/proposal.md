@@ -70,6 +70,8 @@ and exits 1.
 - Docs: the CLI's JSON schema and exit codes (`docs/project-commands.md`), the SDK's README
   (starting a project), `docs/architecture.md` (the project commands), CONTRIBUTING if it
   mentions writing a project by hand; ADR 0027 (the project's files and the commands' answers).
-- Not in this change: `fcon check --env` and the server commands (issue 57); templates (issue
+- Not in this change: the checks R1.5 names for things not built yet (budgets, issue 46;
+  derived datasets and readiness waits, issues 55 and 37) and names shared with other packages
+  (`--env`); `fcon check --env` and the server commands (issue 57); templates (issue
   59); the host's time limit on importing a package (issue 53); packaging beyond a wheel and its
   catalog (pinned dependencies, checksums, signing: the packaging design, D-06).
