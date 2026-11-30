@@ -74,7 +74,7 @@ flowchart LR
 
 | Package | Holds | Never |
 |---|---|---|
-| `fcon-sdk` | The library flows are written with: declarations, connector base classes, settings and secrets, reading a package's declarations and writing its catalog file; and `fcon_sdk.core`, the pure rules the server and the in-memory engine both run (ADR 0025) | imports the server or the command line |
+| `fcon-sdk` | The library flows are written with: declarations, connector base classes, settings and secrets, reading a package's declarations and writing its catalog file; `fcon_sdk.core`, the pure rules the server and the in-memory engine both run (ADR 0025); `fcon_sdk.engine`, the in-memory engine that runs a flow in one process; and `fcon_sdk.testing`, the test kit and the contract scenarios every engine passes (ADR 0026) | imports the server or the command line |
 | `fcon-server` | The web app, the store (database access), users and sessions, the catalog and operator settings; imports the flow library's core | is imported by flow code |
 | `fcon-cli` | The `fcon` command | holds business rules of its own |
 

@@ -47,3 +47,42 @@ flow = fc.Flow("orders-sync", orders, to=[Warehouse("dw"), Crm("crm")], schedule
 - **The shared core**, `fcon_sdk.core`: fingerprints, the shape check, a record's partition, keys
   and idempotency keys, order, split pieces, `maybe_sent` and the order of `find()` calls. The
   server and the in-memory engine both run it (ADR 0025).
+
+## Testing a flow
+
+The in-memory engine (`fcon_sdk.engine.MemoryEngine`) runs a flow once, in one process, with no
+server or database: it reads in blocks, runs the dataset transforms and the shape check, finds
+what changed, seals a version per slice and delivers it to each route, with the shared core's
+rules. It keeps what it read between runs, so a second run sends only what changed. The test kit
+is `fcon_sdk.testing`; install `fcon-sdk[testing]` and turn its fixtures on in the project's
+`conftest.py` (ADR 0026):
+
+```python
+pytest_plugins = ["fcon_sdk.testing.plugin"]  # fcon_engine and fcon_clock
+```
+
+```python
+from fcon_sdk.testing import Faults, MemoryDestination, MemorySource
+
+from shop_flows.flows import flow
+
+
+def test_orders_sync(fcon_engine, fcon_clock):
+    source = MemorySource([{"order_id": 1001, "updated_at": 1}], key="order_id", cursor="updated_at")
+    dw = MemoryDestination("dw", Faults(retries=2))  # asks twice to try again
+    result = fcon_engine.run(flow, sources={"orders": source}, destinations={"dw": dw})
+    assert [change.key for change in result.received("dw")] == ["1001"]
+    assert len(result.ledger("dw")) == 3  # three attempts, one idempotency key
+```
+
+- **The result** (`RunResult`): `counts`, `read_failure`, and per route `received`, `set_aside`,
+  `holds`, `ledger` and `deliveries`.
+- **Memory connectors:** `MemorySource` (`put`, `remove`, `delete`), `MemoryDestination` (by
+  key), `RecordingDestination` (every block it was sent), `SearchFirstDestination` (`find()`).
+- **Faults** (`Faults`): refuse a record, ask to try again (after a wait), crash mid-write, fail
+  for good, leave a change without an outcome. Waits pass on the engine's clock, never for real.
+- **The connector kit**, for a connector's own tests: `check_resend_after_crash`,
+  `check_resend_after_retry` (no record twice at the destination) and `check_source_resumes` (no
+  record lost when the read resumes from any position it gave).
+- **The contract scenarios** (`fcon_sdk.testing.contract.CONTRACT_SCENARIOS`): what every engine
+  must do; the in-memory engine passes them, and the Postgres engine will (issue 54).
