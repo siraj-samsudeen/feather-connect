@@ -8,6 +8,7 @@ changes and answers with an outcome per change; one without bulk writes implemen
 `settings` class says what an operator can set for it.
 """
 
+import re
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta
 from logging import Logger
@@ -29,6 +30,10 @@ REPEAT_SAFE: tuple[RepeatSafe, ...] = (
 )
 DELETES: tuple[Deletes, ...] = ("apply", "skip", "soft")
 _DESCRIBED = (str, int, float, bool, type(None))
+# Names and values a connector should never hold as plain text: left out of its description, so
+# a mistake (a password in an attribute) never reaches the catalog.
+_SECRET_LOOKING = re.compile(r"password|passwd|secret|token|api_?key|credential|dsn", re.IGNORECASE)
+_URL_WITH_USER = re.compile(r"://[^/\s]*@")
 
 
 class Context(Protocol):
@@ -54,7 +59,9 @@ class _Connector:
     def describe(self) -> dict[str, object]:
         """The connector's plain public attributes, for the catalog: texts, numbers, booleans, a secret's name.
 
-        Anything else (a client, a callable) is left out. Override it to describe more or less.
+        Anything else (a client, a callable) is left out, and so is a plain value whose name looks
+        like a secret's (a password, a token) or an address with a user in it: a secret belongs in
+        a `Secret`. Override it to describe more or less.
         """
         described: dict[str, object] = {}
         for name, value in vars(self).items():
@@ -62,9 +69,14 @@ class _Connector:
                 continue
             if isinstance(value, Secret):
                 described[name] = {"secret": value.name}
-            elif isinstance(value, _DESCRIBED):
+            elif isinstance(value, _DESCRIBED) and not _looks_secret(name, value):
                 described[name] = value
         return described
+
+
+def _looks_secret(name: str, value: object) -> bool:
+    """Whether a plain attribute may hold a secret: its name says so, or it is an address with a user."""
+    return bool(_SECRET_LOOKING.search(name)) or (isinstance(value, str) and bool(_URL_WITH_USER.search(value)))
 
 
 class Source(_Connector):

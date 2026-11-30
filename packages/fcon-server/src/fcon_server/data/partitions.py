@@ -21,11 +21,7 @@ from fcon_server.store.tables import PARTITION
 from fcon_server.store.transaction import Transaction
 
 _KINDS: tuple[Kind, ...] = ("value", "day", "month", "bucket")
-
-
 _WHOLE_NUMBER = re.compile(r"-?\d+")
-
-
 _MONTH = re.compile(r"\d{4}-\d{2}")
 
 

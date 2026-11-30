@@ -63,3 +63,17 @@ def test_a_connector_describes_itself_by_its_plain_public_attributes():
         "page_size": 100,
         "token": {"secret": "api_token"},
     }
+
+
+def test_a_plain_value_that_may_be_a_secret_is_never_described():
+    class Careless(fc.Source):
+        def __init__(self) -> None:
+            self.table = "shop.orders"
+            self.password = "hunter2"
+            self.api_key = "k-123"
+            self.address = "postgresql://shop:hunter2@db.example/shop"
+
+    careless = Careless()
+
+    assert (careless.password, careless.api_key, careless.address) != ("", "", "")
+    assert careless.describe() == {"table": "shop.orders"}

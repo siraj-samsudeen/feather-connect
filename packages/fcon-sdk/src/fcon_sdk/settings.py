@@ -163,8 +163,12 @@ def _read_field(owner: str, name: str, annotation: object, default: object) -> S
 
 
 def _from_text(each: SettingField, text: str) -> object:
-    """An environment's text as the field's type; `_NO_DEFAULT` when it is not one."""
-    if each.optional and text.strip().lower() in _NONE:
+    """An environment's text as the field's type; `_NO_DEFAULT` when it is not one.
+
+    For a field that may be None, "none" or nothing is None, except for a text field, whose text
+    is always kept as it is.
+    """
+    if each.optional and each.kind != "text" and text.strip().lower() in _NONE:
         return None
     match each.kind:
         case "integer":

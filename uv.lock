@@ -330,6 +330,12 @@ requires-dist = [
 name = "fcon-sdk"
 version = "0.0.0"
 source = { editable = "packages/fcon-sdk" }
+dependencies = [
+    { name = "tzdata" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "tzdata", specifier = ">=2026.6" }]
 
 [[package]]
 name = "fcon-server"
