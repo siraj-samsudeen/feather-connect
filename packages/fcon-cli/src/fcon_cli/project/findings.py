@@ -4,18 +4,20 @@ A finding is `{level, code, where, message, fix}`: a `FlowCodeError` with its le
 holds a command's findings, the lines it says, and its own data for JSON. In text it is printed
 through the error helper (`fcon_cli.problems.Problem`, convention 2); with `--json` as one JSON
 object whose form `docs/project-commands.md` documents (fields are only ever added; removing or
-renaming one raises `SCHEMA`). The exit code is 0 when no finding is an error, 1 when one is,
+renaming one raises `SCHEMA`). The values in `hidden` (a local run's secrets) are printed as
+`****` wherever they appear, in text and in JSON. The exit code is 0 when no finding is an error, 1 when one is,
 and 2 when the command was used wrongly. A finding never carries a secret's value.
 """
 
 import json
 from dataclasses import dataclass, field
-from typing import TextIO
+from typing import TextIO, cast
 
 from fcon_cli.problems import Level, Problem
 from fcon_sdk import FlowCodeError
 
 SCHEMA = 1  # the JSON form's version (docs/project-commands.md)
+MASK = "****"
 FINE = 0
 FAILING = 1
 USED_WRONGLY = 2
@@ -64,6 +66,19 @@ def plural(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
+def _masked(value: object, hidden: tuple[str, ...]) -> object:
+    """`value` with every hidden text in its strings, at any depth, printed as `MASK`."""
+    if isinstance(value, str):
+        for each in hidden:
+            value = value.replace(each, MASK)
+        return value
+    if isinstance(value, dict):
+        return {key: _masked(item, hidden) for key, item in cast(dict[str, object], value).items()}
+    if isinstance(value, list):
+        return [_masked(item, hidden) for item in cast(list[object], value)]
+    return value
+
+
 @dataclass
 class Report:
     """What one command found and did: its findings, the lines it says, its data for JSON, and its closing line."""
@@ -74,6 +89,7 @@ class Report:
     data: dict[str, object] = field(default_factory=dict[str, object])
     closing: str | None = None
     used_wrongly: bool = False
+    hidden: tuple[str, ...] = ()
 
     def add(self, finding: Finding) -> None:
         """Adds a finding."""
@@ -117,12 +133,10 @@ class Report:
 
     def print(self, out: TextIO, *, as_json: bool) -> None:
         """Prints the report on `out`: one JSON object, or its lines, its findings and its closing line."""
+        hidden = tuple(each for each in self.hidden if each)
         if as_json:
-            print(json.dumps(self.as_json(), ensure_ascii=False), file=out)
+            print(json.dumps(_masked(self.as_json(), hidden), ensure_ascii=False), file=out)
             return
-        for line in self.lines:
-            print(line, file=out)
-        for finding in self.findings:
-            print(finding.problem().text(), file=out)
-        if self.closing:
-            print(self.closing, file=out)
+        texts = [*self.lines, *(finding.problem().text() for finding in self.findings)]
+        for text in [*texts, *([self.closing] if self.closing else [])]:
+            print(_masked(text, hidden), file=out)

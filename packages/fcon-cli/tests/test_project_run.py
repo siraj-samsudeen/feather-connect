@@ -137,3 +137,51 @@ def test_holds_are_warnings() -> None:
     [finding] = _route_findings("dw", result)
     assert (finding.level, finding.code) == ("warning", "held")
     assert finding.message == "the delete of record 1002 waits for approval: too many deletes"
+
+
+_LEAKY = '''"""A flow whose source fails with its secret in the error."""
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination
+
+
+class ShopSettings(fc.Settings):
+    token: fc.Secret = fc.Secret("shop_token")
+
+
+class Shop(fc.Source):
+    settings = ShopSettings
+
+    def read(self, ctx, pos, partition=None):
+        raise OSError(f"401 for https://shop/api?token={ctx.settings.token.reveal()}")
+
+
+records = fc.Dataset("records", source=Shop(), key="id", change=fc.Full())
+flow = fc.Flow("orders-sync", records, to=[MemoryDestination("dw")])
+'''
+
+
+def test_a_secrets_value_is_masked_in_the_text_and_the_json(project: Path, fcon: Fcon) -> None:
+    _write(project, FLOW_MODULE, _LEAKY)
+    _write(project, "fcon.local.toml", '[secrets]\nshop_token = "tok-12345"\n')
+    for arguments in (("run", "orders-sync"), ("run", "--json", "orders-sync")):
+        code, output = fcon(*arguments)
+        assert code == 1 and "tok-12345" not in output and "token=****" in output
+
+
+def test_the_flows_connectors_import_the_package_while_the_flow_runs(project: Path, fcon: Fcon) -> None:
+    _write(project, "src/shop_flows/helper.py", '"""A helper."""\nOUTCOME = "applied"\n')
+    text = (
+        (project / FLOW_MODULE)
+        .read_text(encoding="utf-8")
+        .replace('MemoryDestination("orders-sync-destination")', 'Lazy("orders-sync-destination")')
+    )
+    lazy = (
+        "class Lazy(MemoryDestination):\n"
+        "    def write_each(self, ctx, change):\n"
+        "        from shop_flows.helper import OUTCOME\n"
+        "        return fc.Outcome(OUTCOME)\n\n\n"
+    )
+    text = text.replace("SAMPLE = [", lazy + "SAMPLE = [", 1)
+    _write(project, FLOW_MODULE, text)
+    code, output = fcon("run", "orders-sync")
+    assert code == 0 and "orders-sync-destination: received 3," in output, output

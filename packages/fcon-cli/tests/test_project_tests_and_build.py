@@ -76,7 +76,7 @@ def test_a_test_that_could_not_run_is_an_error(project: Path) -> None:
 
 
 @pytest.mark.parametrize(("code", "finding"), [(5, "no-tests"), (2, "tests-did-not-run"), (3, "tests-did-not-run"),
-                                               (1, "test-failed")])  # fmt: skip
+                                               (1, "test-failed"), (-9, "tests-did-not-run")])  # fmt: skip
 def test_pytest_ending_without_results_is_an_error(project: Path, code: int, finding: str) -> None:
     report = run_tests(project, [], as_json=False, runner=_pytest_answering(code))
     assert [each.code for each in report.findings] == [finding]
@@ -125,3 +125,18 @@ def test_a_build_uv_refuses_names_uvs_last_lines(project: Path) -> None:
     assert finding.code == "build-failed"
     assert finding.message == "uv could not build the package: Building wheel... / error: no module src/shop_flows"
     assert not (project / "dist").exists()
+
+
+def test_a_junit_file_pytest_left_half_written_counts_nothing(project: Path) -> None:
+    report = run_tests(project, [], as_json=True, runner=_pytest_answering(-9, "<testsuites><testsuite>"))
+    assert report.data["tests"] == {"passed": 0, "failed": 0, "errors": 0, "skipped": 0}
+    assert [each.code for each in report.findings] == ["tests-did-not-run"]
+
+
+def test_a_build_that_leaves_no_wheel_of_the_version_has_failed(project: Path) -> None:
+    def no_wheel(command: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    report = build(project, runner=no_wheel)
+    assert [each.code for each in report.findings] == ["build-failed"]
+    assert report.data == {"files": []}

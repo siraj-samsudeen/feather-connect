@@ -22,16 +22,19 @@ from fcon_cli.project.layout import require_root
 type Runner = Callable[..., subprocess.CompletedProcess[bytes]]
 
 STDERR = 2  # the process's stderr, where pytest's output goes when the answer is JSON
-_FAILED, _INTERRUPTED, _INTERNAL, _USAGE, _NO_TESTS = 1, 2, 3, 4, 5  # pytest's exit codes
+_FAILED, _USAGE, _NO_TESTS = 1, 4, 5  # pytest's exit codes; any other but 0: it stopped early
 
 
 def _counts(junit: Path) -> tuple[dict[str, int], list[Finding]]:
     """The tests' counts from pytest's JUnit XML, and a finding for each test that failed or erred."""
-    if not junit.is_file():
-        return {"passed": 0, "failed": 0, "errors": 0, "skipped": 0}, []
-    root = ElementTree.parse(junit).getroot()  # noqa: S314  # pytest's own file, written for this command
-    findings: list[Finding] = []
     counts = {"passed": 0, "failed": 0, "errors": 0, "skipped": 0}
+    if not junit.is_file():
+        return counts, []
+    try:
+        root = ElementTree.parse(junit).getroot()  # noqa: S314  # pytest's own file, written for this command
+    except ElementTree.ParseError:  # pytest died while writing it; its exit code says it stopped early
+        return counts, []
+    findings: list[Finding] = []
     for case in root.iter("testcase"):
         outcome = next((child for child in case if child.tag in ("failure", "error", "skipped")), None)
         kind = {"failure": "failed", "error": "errors", "skipped": "skipped"}.get(
@@ -58,7 +61,7 @@ def _stopped(code: int) -> Finding | None:
         return Finding(
             Level.ERROR, "no-tests", "tests", "pytest found no test to run", "Write tests under tests/, test_*.py."
         )
-    if code in (_INTERRUPTED, _INTERNAL):
+    if code not in (0, _FAILED):  # interrupted, an internal error, a signal or a crash
         return Finding(
             Level.ERROR,
             "tests-did-not-run",

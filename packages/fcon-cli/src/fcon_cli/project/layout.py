@@ -152,8 +152,12 @@ def secret_values(names: set[str], project: Project, environ: Mapping[str, str])
 
 
 @contextmanager
-def _on_path(folder: Path, module: str) -> Generator[None]:
-    """Puts `folder` first on the import path, then takes it and `module`'s imported modules away again."""
+def importing(project: Project) -> Generator[None]:
+    """While it lasts, the package imports from the project's `src`; then it leaves the path and `sys.modules`.
+
+    `fcon run` runs the flow inside it, so a connector's own imports at run time find the package.
+    """
+    folder, module = project.root / "src", project.module
     sys.path.insert(0, str(folder))
     importlib.invalidate_caches()  # files written since the last import are found
     try:
@@ -170,5 +174,5 @@ def declarations(project: Project) -> Declarations:
     Raises `FlowCodeError` for a module that cannot be imported, a mistake in a declaration, or
     a name two declarations share.
     """
-    with _on_path(project.root / "src", project.module):
+    with importing(project):
         return import_declarations(project.module)

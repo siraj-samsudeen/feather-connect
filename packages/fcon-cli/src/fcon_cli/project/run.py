@@ -4,7 +4,8 @@ The flow runs with the connectors its code declares, in a new in-memory engine (
 a first run), with the project's settings and the local file's laid over them, and the secrets
 from the environment or `fcon.local.toml`. The report gives the counts, and per route what was
 received, set aside and held, and each delivery's state. A failed read or delivery is an error;
-a record set aside or a hold is a warning.
+a record set aside or a hold is a warning. The secrets' values are masked in all it prints,
+since a connector's error or traceback may hold one.
 """
 
 from collections.abc import Mapping
@@ -13,8 +14,8 @@ from pathlib import Path
 from fcon_cli.problems import Level
 from fcon_cli.project.declared_checks import connectors, secret_names
 from fcon_cli.project.findings import Finding, Report, UsedWronglyError
-from fcon_cli.project.layout import Project, declarations, load, require_root, run_values, secret_values
-from fcon_sdk import Declarations, Flow, FlowCodeError
+from fcon_cli.project.layout import Project, importing, load, require_root, run_values, secret_values
+from fcon_sdk import Declarations, Flow, FlowCodeError, import_declarations
 from fcon_sdk.engine import EngineSettings, MemoryEngine, RunResult
 
 
@@ -84,7 +85,7 @@ def _say(report: Report, flow: Flow, result: RunResult) -> None:
                 Level.ERROR,
                 "read-failed",
                 f"dataset {flow.dataset.name}",
-                f"the read failed: {result.read_failure}",
+                result.read_failure,  # it says itself that the read failed or crashed
                 "Correct the source or its settings, then run again.",
             )
         )
@@ -127,9 +128,12 @@ def run(start: Path, name: str, environ: Mapping[str, str]) -> Report:
     if not report.ok or not project.package:
         return report
     try:
-        declared = declarations(project)
-        flow = _flow_named(project, declared, name)
-        result = _engine(project, flow, declared, environ).run(flow)
+        with importing(project):
+            declared = import_declarations(project.module)
+            flow = _flow_named(project, declared, name)
+            engine = _engine(project, flow, declared, environ)
+            report.hidden = tuple(engine.settings.secrets.values())
+            result = engine.run(flow)
     except FlowCodeError as err:
         report.add_error(err)
         return report

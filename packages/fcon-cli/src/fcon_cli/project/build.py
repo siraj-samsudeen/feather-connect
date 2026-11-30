@@ -64,9 +64,22 @@ def build(start: Path, runner: Runner = subprocess.run) -> Report:
         report.closing = "nothing was built."
         report.data = {"files": []}
         return report
+    wheels = sorted(dist.glob(f"{project.module}-{project.version}-*.whl"))
+    if not wheels:  # uv names the wheel by the normalised version (PEP 440), which may differ from the text
+        report.add(
+            Finding(
+                Level.ERROR,
+                "build-failed",
+                "pyproject.toml",
+                f"uv built no wheel named {project.module}-{project.version}-*.whl",
+                'Write the version as Python normalises it, such as "1.0b1" for "1.0-beta".',
+            )
+        )
+        report.closing = "nothing was built."
+        report.data = {"files": []}
+        return report
     catalog = dist / f"{project.package}-{project.version}.catalog.json"
     write_catalog(catalog, declared, package=project.package, version=project.version)
-    wheels = sorted(dist.glob(f"{project.module}-{project.version}-*.whl"))
     files = [each.relative_to(project.root).as_posix() for each in [*wheels, catalog]]
     report.data = {"files": files}
     report.closing = f"built {project.package} {project.version}: {', '.join(files)}."
