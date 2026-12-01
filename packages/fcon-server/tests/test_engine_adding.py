@@ -1,10 +1,12 @@
-"""Adding tasks and runs, and the unique indexes that keep each one once (engine-core tasks 1.2 to 1.4).
+"""Adding tasks and runs, and the unique indexes that keep each one once (engine-core tasks 1.2 to 1.4, 4.0).
 
 One open task per delivery; one open seal task per partition; the run keys; poll tasks keyed by
-flow and interval time (#42 round 3).
+flow and interval time (#42 round 3). The engine's own creation of work writes no audit record;
+a run started by hand does (decision 3, ADR 0030).
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -13,8 +15,9 @@ import pytest
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.tasks import NewTask, add_seal_task, add_task
 from fcon_server.store.context import Context
+from fcon_server.store.clock import FixedClock
 from fcon_server.store.ids import new_id
-from fcon_server.store.transaction import Store
+from fcon_server.store.transaction import ConnectionSource, Store
 
 pytestmark = pytest.mark.database
 
@@ -174,3 +177,82 @@ def test_a_second_poll_task_for_a_flow_and_interval_creates_nothing(
     first, second = add_twice(store, tenant, add_task, poll)
 
     assert first is not None and second is None
+
+
+# -- the audit record (task 4.0) -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Count:
+    count: int
+
+
+AUDITS = "SELECT count(*) AS count FROM fcon.audit WHERE tenant_id = %(tenant_id)s AND table_name = %(table)s"
+
+
+def audits(store: Store, tenant: Context, table: str) -> int:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(Count, AUDITS, {"table": table})
+    assert row is not None
+    return row.count
+
+
+def test_adding_a_task_writes_no_audit_record(store: Store, tenant: Context, flow_id: UUID):
+    with store.transaction(tenant) as tx:
+        add_task(tx, deliver_task(flow_id))
+
+    assert audits(store, tenant, "fcon.task") == 0
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        {"started_by": "schedule", "scheduled_at": LATER},
+        {"started_by": "day", "day": LATER.date(), "time_zone": "Europe/Paris"},
+        {"started_by": "readiness", "start_key": "2026-11-30"},
+        {"started_by": "backfill"},
+    ],
+    ids=lambda start: start["started_by"],
+)
+def test_a_run_the_engine_starts_writes_no_audit_record(
+    store: Store, tenant: Context, flow_id: UUID, start: dict[str, object]
+):
+    with store.transaction(tenant) as tx:
+        add_run(tx, NewRun(flow_id=flow_id, **start))  # pyright: ignore[reportArgumentType]
+
+    assert audits(store, tenant, "fcon.run") == 0
+
+
+def test_a_run_started_by_hand_is_audited(store: Store, tenant: Context, flow_id: UUID):
+    with store.transaction(tenant) as tx:
+        add_run(tx, NewRun(flow_id=flow_id, started_by="hand", start_key="request-1"))
+
+    assert audits(store, tenant, "fcon.run") == 1
+
+
+@dataclass(frozen=True)
+class Stamps:
+    created_at: datetime
+    created_by: str
+    updated_at: datetime
+    updated_by: str
+    row_version: int
+
+
+STAMPS = """
+    SELECT created_at, created_by, updated_at, updated_by, row_version
+    FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s
+"""
+
+
+def test_a_task_the_engine_adds_is_created_by_the_contexts_actor_at_the_stores_time(
+    store_source: ConnectionSource, tenant: Context, flow_id: UUID
+):
+    at = datetime.now(UTC).replace(microsecond=0)
+    fixed = Store(store_source, FixedClock(at), new_id)
+    with fixed.transaction(tenant) as tx:
+        task_id = add_task(tx, deliver_task(flow_id))
+
+    with fixed.transaction(tenant) as tx:
+        stamps = tx.fetch_one(Stamps, STAMPS, {"id": task_id})
+    assert stamps == Stamps(at, tenant.actor, at, tenant.actor, 1)

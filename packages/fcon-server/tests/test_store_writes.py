@@ -426,6 +426,12 @@ def test_a_row_added_if_absent_when_one_is_there_gives_nothing(fixed_store: Stor
     assert (key, len(audits(fixed_store, tenant, "fcon_test.note"))) == (None, 1)
 
 
+def test_the_insert_without_an_audit_record_takes_only_the_engines_tables(fixed_store: Store, tenant: Context):
+    """The engine's own creation of work is its one use (ADR 0030); every other table keeps its audit record."""
+    with pytest.raises(ValueError, match="only the engine's"), fixed_store.transaction(tenant) as tx:
+        tx.insert_engine_work(NOTE, {"body": "hello"})
+
+
 def test_a_refusal_writes_a_refused_audit_record_with_its_reason(fixed_store: Store, tenant: Context):
     with fixed_store.transaction(tenant) as tx:
         tx.refuse(THING, str(FIXED_ID), "the form's token is not the session's")
