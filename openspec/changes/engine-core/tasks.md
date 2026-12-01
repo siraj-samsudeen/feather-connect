@@ -29,7 +29,7 @@ the unique indexes and the claim count first.
 
 ## 4. Ending an attempt
 
-- [ ] 4.0 (added) The engine's own creation of runs and tasks writes no audit record (decision 3, ADR 0030); a run started by hand is audited
+- [x] 4.0 (added) The engine's own creation of runs and tasks writes no audit record (decision 3, ADR 0030); a run started by hand is audited
 - [ ] 4.1 `finish` in the caller's transaction: the task done, an attempt row with its outcome, the claim count cleared
 - [ ] 4.2 `retry` for a passing error: back to queued, one try spent, "not before" from the growing, randomised wait, a "retry after" honoured up to its cap; at the last try the task fails instead
 - [ ] 4.3 `fail` for a lasting error, or a host crash counted against the task the third time: failed, with its attempt row

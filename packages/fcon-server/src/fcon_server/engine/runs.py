@@ -33,7 +33,11 @@ class NewRun:
 
 
 def add_run(tx: Transaction, run: NewRun) -> UUID | None:
-    """Adds `run`, queued; gives its id, or None when its start has a run already."""
+    """Adds `run`, queued; gives its id, or None when its start has a run already.
+
+    A run by hand is a person's or an agent's action, with its audit record; every other start
+    is the engine's own work, without one (ADR 0030).
+    """
     values = {
         "flow_id": run.flow_id,
         "started_by": run.started_by,
@@ -43,5 +47,5 @@ def add_run(tx: Transaction, run: NewRun) -> UUID | None:
         "day": run.day,
         "time_zone": run.time_zone,
     }
-    key = tx.insert_if_absent(RUN, values)
+    key = tx.insert_if_absent(RUN, values) if run.started_by == "hand" else tx.insert_engine_work(RUN, values)
     return None if key is None else UUID(str(key["id"]))

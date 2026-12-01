@@ -52,7 +52,8 @@ _OPEN_SEAL_TASK = """
 def add_task(tx: Transaction, task: NewTask) -> UUID | None:
     """Adds `task`, queued; gives its id, or None when a unique rule finds one like it there already.
 
-    Its "not before" is left to the column's default, the database's clock (ADR 0029).
+    Its "not before" is left to the column's default, the database's clock (ADR 0029). The
+    engine's own work: no audit record (ADR 0030).
     """
     values = {
         "kind": task.kind,
@@ -65,7 +66,7 @@ def add_task(tx: Transaction, task: NewTask) -> UUID | None:
         "interval_at": task.interval_at,
         "priority": task.priority,
     }
-    key = tx.insert_if_absent(TASK, values)
+    key = tx.insert_engine_work(TASK, values)
     return None if key is None else UUID(str(key["id"]))
 
 
