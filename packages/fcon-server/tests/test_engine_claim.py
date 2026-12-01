@@ -147,3 +147,10 @@ def test_a_claim_is_an_update_by_the_engine_at_the_stores_time(store_source: Con
 
     row = read(fixed, tenant, task_id)
     assert (row.updated_at, row.updated_by, row.row_version) == (at, "system:engine", 2)
+
+
+def test_a_task_whose_not_before_lies_ahead_is_not_claimed(store: Store, tenant: Context, force_task: ForceTask):
+    task_id = add(store, tenant)
+    force_task(tenant, task_id, not_before=datetime.now(UTC) + timedelta(hours=1))
+
+    assert claim_one(store, tenant) is None
