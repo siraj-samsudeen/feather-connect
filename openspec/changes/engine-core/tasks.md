@@ -12,7 +12,7 @@ the unique indexes and the claim count first.
 
 ## 2. Claiming
 
-- [ ] 2.1 The store's cross-tenant method accepts only the engine's claim and the sweeper's scans, and refuses any other statement (design decision 2)
+- [x] 2.1 The store's cross-tenant method accepts only the engine's claim and the sweeper's scans, and refuses any other statement (design decision 2)
 - [ ] 2.2 Claim a queued task whose "not before" has passed: claimed, a new token, claim count plus one, the lease's end by the database's clock (decision 7); returns the task with its tenant
 - [ ] 2.3 A task whose "not before" lies ahead, a waiting task and a claimed task are never claimed; the claim never takes over a claimed row
 - [ ] 2.4 Race: two connections claim at once, each gets a different task, never the same

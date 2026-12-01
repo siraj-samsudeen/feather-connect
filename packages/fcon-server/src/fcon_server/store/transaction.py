@@ -8,6 +8,8 @@ The transaction carries the context's tenant and actor.
   comments and literals. The check counts text, it does not parse SQL: a
   guardrail against a forgotten tenant, not a proof. Each test's own tenant
   is what shows that no query reaches another tenant's rows.
+- `tx.fetch_across_tenants` runs only a statement `across_tenants` names: the
+  engine's claim and the sweeper's scans, the one way across tenants (ADR 0027).
 - `tx.insert` and `tx.update` write one row: they fill the tenant, the
   who-and-when columns and the row version, and write its audit record in the
   same transaction. `tx.insert_if_absent` is `tx.insert` for what must happen
@@ -32,6 +34,7 @@ from psycopg import sql
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
+from fcon_server.store.across_tenants import STATEMENTS
 from fcon_server.store.clock import Clock
 from fcon_server.store.context import Context
 from fcon_server.store.errors import (
@@ -178,6 +181,18 @@ class Transaction:
         """Runs one query scoped to the context's tenant and gives all its rows, each as a `row`."""
         cursor = self._connection.cursor(row_factory=class_row(row))
         self._run(cursor, query, self._scoped(query, params))
+        return cursor.fetchall()
+
+    def fetch_across_tenants[R](self, row: type[R], statement: str, params: Params | None = None) -> list[R]:
+        """Runs the statement named `statement` in `across_tenants`, over every tenant, and gives its rows.
+
+        The one way across tenants (ADR 0027): raises `UnscopedQueryError` for any name not there.
+        """
+        query = STATEMENTS.get(statement)
+        if query is None:
+            raise UnscopedQueryError(f"only the engine's claim and the sweeper's scans run across tenants: {statement}")
+        cursor = self._connection.cursor(row_factory=class_row(row))
+        self._run(cursor, query, {**(params or {})})
         return cursor.fetchall()
 
     def insert(self, table: Table, values: Params) -> Row:
