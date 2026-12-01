@@ -41,3 +41,8 @@ def add_task(tx: Transaction, task: NewTask) -> UUID | None:
     """
     key = tx.insert_if_absent(TASK, {**asdict(task), "state": "queued"})
     return None if key is None else UUID(str(key["id"]))
+
+
+def add_seal_task(tx: Transaction, task: NewTask) -> UUID:
+    """Adds the seal task `task` unless its partition has one queued or waiting; gives the id of the open one."""
+    raise NotImplementedError
