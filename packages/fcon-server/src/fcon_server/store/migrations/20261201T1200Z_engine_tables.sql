@@ -57,7 +57,7 @@ CREATE TABLE fcon.task (
     delivery_id uuid,
     interval_at timestamptz,
     priority text NOT NULL CONSTRAINT task_priority CHECK (priority IN ('high', 'normal', 'low')),
-    not_before timestamptz NOT NULL,
+    not_before timestamptz NOT NULL DEFAULT statement_timestamp(),
     tries_spent integer NOT NULL DEFAULT 0 CONSTRAINT task_tries_spent CHECK (tries_spent >= 0),
     claim_count integer NOT NULL DEFAULT 0 CONSTRAINT task_claim_count CHECK (claim_count >= 0),
     claim_token uuid,
@@ -94,6 +94,9 @@ CREATE INDEX task_run_id ON fcon.task (tenant_id, run_id);
 CREATE INDEX task_flow_id ON fcon.task (tenant_id, flow_id);
 CREATE INDEX task_partition_id ON fcon.task (tenant_id, partition_id);
 CREATE INDEX task_delivery_id ON fcon.task (tenant_id, delivery_id);
+-- One open task per delivery (#42 round 3).
+CREATE UNIQUE INDEX task_delivery_open ON fcon.task (tenant_id, delivery_id)
+    WHERE state IN ('queued', 'claimed', 'waiting');
 CREATE INDEX task_waits_for_task_id ON fcon.task (tenant_id, waits_for_task_id);
 -- The claim's index, across tenants: the one index not led by the tenant
 -- (decision 6, ADR 0027).

@@ -6,7 +6,7 @@ the unique indexes and the claim count first.
 ## 1. Tables and the unique indexes
 
 - [x] 1.1 One migration that only adds `fcon.run`, `fcon.task` and `fcon.task_attempt` (design decision 4): kinds and states as text with a `CHECK`; a `CHECK` per kind on which reference columns are set; references carry the tenant, are indexed, and have no foreign key; the table descriptions in `store/tables.py`, checked against the database
-- [ ] 1.2 One open task per delivery: a second queued, claimed or waiting task for a delivery is refused; one after the first is done, failed or cancelled goes in
+- [x] 1.2 One open task per delivery: a second queued, claimed or waiting task for a delivery is refused; one after the first is done, failed or cancelled goes in
 - [ ] 1.3 One open seal task per partition, over queued and waiting: asking for a second returns the open one (`ON CONFLICT DO NOTHING`)
 - [ ] 1.4 The run keys: a second scheduled run for one flow and time, or a second day's run for one flow and day, creates nothing; readiness and hand-started runs have their own keys; poll tasks are unique by flow and interval time
 

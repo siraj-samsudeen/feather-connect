@@ -4,11 +4,12 @@ A task is added queued, its "not before" the database's clock (ADR 0026). Called
 scheduler (#44), by a plan or a seal task's effect, and by the ledger (#36).
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from fcon_server.store.tables import TASK
 from fcon_server.store.transaction import Transaction
 
 type TaskKind = Literal["plan", "read", "seal", "deliver"]
@@ -34,5 +35,9 @@ class NewTask:
 
 
 def add_task(tx: Transaction, task: NewTask) -> UUID | None:
-    """Adds `task`, queued; gives its id, or None when a unique rule finds one like it there already."""
-    raise NotImplementedError
+    """Adds `task`, queued; gives its id, or None when a unique rule finds one like it there already.
+
+    Its "not before" is left to the column's default, the database's clock (ADR 0026).
+    """
+    key = tx.insert_if_absent(TASK, {**asdict(task), "state": "queued"})
+    return None if key is None else UUID(str(key["id"]))
