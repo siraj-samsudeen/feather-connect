@@ -1,4 +1,4 @@
-# 0025. Durable execution: our own engine, on Postgres, behind a small interface
+# 0028. Durable execution: our own engine, on Postgres, behind a small interface
 
 - Status: proposed
 - Date: 2026-12-01

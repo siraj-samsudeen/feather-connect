@@ -1,4 +1,4 @@
-"""The only statements that run across tenants (engine-core design decision 2, ADR 0027), by name.
+"""The only statements that run across tenants (engine-core design decision 2, ADR 0030), by name.
 
 The engine's claim and the sweeper's scans serve every tenant, so they can't be scoped to one.
 `Transaction.fetch_across_tenants` runs a statement named here and refuses anything else; each
@@ -17,7 +17,7 @@ type AcrossTenants = Literal["claim"]
 # are left out, and the rest are taken by priority, then place, then age, so every flow's oldest
 # task comes before any flow's second. The first free one is locked with SKIP LOCKED, so two
 # claims never take the same one; it is rechecked as still queued once locked. It is set claimed
-# with the caller's new token and a lease by the database's clock (ADR 0026).
+# with the caller's new token and a lease by the database's clock (ADR 0029).
 # Params: claim_token, lease, cap_per_flow, now, engine.
 _CLAIM = """
     WITH claimed_per_flow AS (

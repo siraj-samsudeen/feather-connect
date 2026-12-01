@@ -2,7 +2,7 @@
 
 Called by a worker's supervisor (#45) in the transaction that writes the task's effect, so the
 effect and the end commit together, or roll back together when the lease was lost. No audit
-record (ADR 0027).
+record (ADR 0030).
 """
 
 from dataclasses import dataclass

@@ -1,6 +1,6 @@
 """Renewing a claim's lease (engine-core design decisions 3 and 7): every 10 s by default, by the worker's supervisor (#45).
 
-Fenced by the claim's token, by the database's clock, without an audit record (ADR 0027).
+Fenced by the claim's token, by the database's clock, without an audit record (ADR 0030).
 """
 
 from dataclasses import dataclass

@@ -9,7 +9,7 @@ The transaction carries the context's tenant and actor.
   guardrail against a forgotten tenant, not a proof. Each test's own tenant
   is what shows that no query reaches another tenant's rows.
 - `tx.fetch_across_tenants` runs only a statement `across_tenants` names: the
-  engine's claim and the sweeper's scans, the one way across tenants (ADR 0027).
+  engine's claim and the sweeper's scans, the one way across tenants (ADR 0030).
 - `tx.insert` and `tx.update` write one row: they fill the tenant, the
   who-and-when columns and the row version, and write its audit record in the
   same transaction. `tx.insert_if_absent` is `tx.insert` for what must happen
@@ -191,13 +191,13 @@ class Transaction:
         return cursor.fetchall()
 
     def now(self) -> datetime:
-        """The store's clock time, for the who-and-when columns a plain-SQL write fills itself (ADR 0027)."""
+        """The store's clock time, for the who-and-when columns a plain-SQL write fills itself (ADR 0030)."""
         return self._clock.now()
 
     def fetch_across_tenants[R](self, row: type[R], statement: AcrossTenants, params: Params | None = None) -> list[R]:
         """Runs the statement named `statement` in `across_tenants`, over every tenant, and gives its rows.
 
-        The one way across tenants (ADR 0027): raises `UnscopedQueryError` for any name not there.
+        The one way across tenants (ADR 0030): raises `UnscopedQueryError` for any name not there.
         """
         query = STATEMENTS.get(statement)
         if query is None:

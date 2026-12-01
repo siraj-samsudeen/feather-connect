@@ -13,7 +13,7 @@ pytestmark = pytest.mark.database
 WHO_AND_WHEN = {"tenant_id", "created_at", "created_by"}
 CHANGES = {"updated_at", "updated_by", "row_version"}
 NOT_DESCRIBED = {"fcon.migration", "fcon.audit"}  # written by the runner and by the store itself
-NOT_LED_BY_TENANT = {"task_claim"}  # the claim's index, across tenants (ADR 0027)
+NOT_LED_BY_TENANT = {"task_claim"}  # the claim's index, across tenants (ADR 0030)
 
 
 def query(url: str, text: bytes, params: list[object]) -> list[tuple[object, ...]]:

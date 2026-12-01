@@ -1,4 +1,4 @@
-"""The store's one way across tenants (engine-core design decision 2, ADR 0027).
+"""The store's one way across tenants (engine-core design decision 2, ADR 0030).
 
 `tx.fetch_across_tenants` runs only the engine's claim and the sweeper's scans, named; any other
 statement is refused, so no other code reads across tenants through it.

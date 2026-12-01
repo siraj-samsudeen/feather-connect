@@ -1,4 +1,4 @@
-# 0026. Leases and every expiry use the database's clock
+# 0029. Leases and every expiry use the database's clock
 
 - Status: proposed
 - Date: 2026-12-01

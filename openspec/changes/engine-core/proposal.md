@@ -53,7 +53,7 @@ broken flow can't starve the others (R6.13); and every run ends in a recorded st
 - **References by id.** Flows (#34), partitions (#35) and deliveries (#36) don't exist yet: the
   engine refers to them by id, with the tenant, indexed, and with no foreign key; each of those
   builds adds its own in its migration.
-- **ADRs 0025** (the engine: our own, on Postgres; settles D-03) **and 0026** (the database's
+- **ADRs 0028** (the engine: our own, on Postgres; settles D-03) **and 0029** (the database's
   clock for leases and every expiry, the recorded exception to convention 12).
 
 How we will know it is broken: one log line per sweeper action (a lease reclaimed, a task failed
@@ -84,7 +84,7 @@ None.
   including races between two connections (two claims of one task, a reclaim during a late
   write).
 - Dependencies: none new.
-- Docs: `adr/0025`, `adr/0026`; `docs/requirements.md` (D-03 settled); `docs/architecture.md`
+- Docs: `adr/0028`, `adr/0029`; `docs/requirements.md` (D-03 settled); `docs/architecture.md`
   (the engine); `AGENTS.md` § Project, convention 12 pointing at its exception.
 - Undoing it: the change only adds tables, and nothing calls them on a live server yet.
 - Not in this change: the scheduler and its leader (#44); workers, the supervisor and package

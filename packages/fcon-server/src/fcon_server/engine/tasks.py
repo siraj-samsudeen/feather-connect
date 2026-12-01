@@ -1,6 +1,6 @@
 """Adding tasks (engine-core design decision 4): one table for the four kinds, each kept once by its unique index.
 
-A task is added queued, its "not before" the database's clock (ADR 0026). Called by the
+A task is added queued, its "not before" the database's clock (ADR 0029). Called by the
 scheduler (#44), by a plan or a seal task's effect, and by the ledger (#36).
 """
 
@@ -52,7 +52,7 @@ _OPEN_SEAL_TASK = """
 def add_task(tx: Transaction, task: NewTask) -> UUID | None:
     """Adds `task`, queued; gives its id, or None when a unique rule finds one like it there already.
 
-    Its "not before" is left to the column's default, the database's clock (ADR 0026).
+    Its "not before" is left to the column's default, the database's clock (ADR 0029).
     """
     values = {
         "kind": task.kind,

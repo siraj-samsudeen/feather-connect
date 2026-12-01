@@ -143,7 +143,7 @@ lock); one queue in arrival order (a backfill delays every other flow, #42 point
 ### 7. The database's clock is `statement_timestamp()`
 
 Leases, "not before", retry waits and the day's close are set and compared with
-`statement_timestamp()`, never the application's clock (#42 round 1; ADR 0026). It is fixed for
+`statement_timestamp()`, never the application's clock (#42 round 1; ADR 0029). It is fixed for
 one statement, so a claim compares every row against one time and can use the claim's index,
 which `clock_timestamp()` (a new value per row) can't; unlike `now()`, it doesn't stay at the
 transaction's start. The day of a day's run is computed from the flow's time zone by the
@@ -201,4 +201,4 @@ roles of ADR 0014 apply as for every table: the app role reads and writes them.
 - The owner, on the PR: no spec capability in this change, against the issue's "Touches" line
   (proposal).
 - The owner, at the ADR step: decisions 2, 3 and 6's exceptions to conventions 11 and 14 recorded
-  together in one ADR (0027), beside 0025 (the engine) and 0026 (the database's clock).
+  together in one ADR (0030), beside 0028 (the engine) and 0029 (the database's clock).

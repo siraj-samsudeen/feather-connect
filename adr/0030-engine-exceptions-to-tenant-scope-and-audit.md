@@ -1,4 +1,4 @@
-# 0027. The engine's exceptions: claiming across tenants, and its own moves without audit records
+# 0030. The engine's exceptions: claiming across tenants, and its own moves without audit records
 
 - Status: proposed
 - Date: 2026-12-01

@@ -1,7 +1,7 @@
 """Fixtures of the server's tests.
 
 `force_task`: sets a task's columns by hand, for the engine's tests that need a state no move
-makes yet, or a time the database's clock can't be moved to (ADR 0026).
+makes yet, or a time the database's clock can't be moved to (ADR 0029).
 """
 
 from collections.abc import Callable

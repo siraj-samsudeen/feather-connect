@@ -6,9 +6,8 @@
 ## Review Summary
 
 ADR review completed for this change. Three repository-level ADRs are proposed, for the owner to
-decide on the PR. Numbers 0019 to 0024 are left to the builds running beside this one (#35 takes
-0020 to 0024), so this change starts at 0025, as the issue says. None supersedes an earlier ADR:
-0026 and 0027 record exceptions to conventions 11, 12 and 14 and to ADRs 0009 and 0014, which stay
+decide on the PR. Main took 0019 to 0027 while this change was planned, so its ADRs are 0028 to
+0030. None supersedes an earlier ADR: 0029 and 0030 record exceptions to conventions 11, 12 and 14 and to ADRs 0009 and 0014, which stay
 in force for everything else.
 
 ## In-Force ADRs Reviewed
@@ -27,7 +26,7 @@ in force for everything else.
 - [0007 A strict content policy](../../../adr/0007-strict-content-policy.md): unchanged.
 - [0008 fcon as the technical name](../../../adr/0008-fcon-technical-names.md): unchanged; the
   tables are `fcon.run`, `fcon.task` and `fcon.task_attempt`, the logger `fcon.engine`.
-- [0009 A tenant on every row and call](../../../adr/0009-tenants-on-every-row.md): in force; 0027
+- [0009 A tenant on every row and call](../../../adr/0009-tenants-on-every-row.md): in force; 0030
   records the engine's cross-tenant claim as a narrow exception.
 - [0010 Database upgrades](../../../adr/0010-database-upgrades.md): unchanged; one migration that
   only adds.
@@ -36,16 +35,26 @@ in force for everything else.
 - [0013 Concurrency](../../../adr/0013-concurrency.md): in force, and this change builds the
   `SKIP LOCKED` claiming with leases it promised.
 - [0014 The audit log is written by the store](../../../adr/0014-audit-log-and-two-roles.md): in
-  force; 0027 records the engine's own moves as written without audit records.
+  force; 0030 records the engine's own moves as written without audit records.
 - [0015 Container setup](../../../adr/0015-container-setup.md): unchanged.
 - [0016 Users, roles and one rights check](../../../adr/0016-users-roles-and-one-rights-check.md):
   unchanged; an operator's cancel or retry goes through the service layer when its page or command
   comes.
 - [0017 Sessions in the database](../../../adr/0017-sessions-in-the-database.md): unchanged.
 - [0018 Passwords with argon2id](../../../adr/0018-passwords-with-argon2id.md): unchanged.
+- [0019 Catalog and operator settings](../../../adr/0019-catalog-and-operator-settings.md): in
+  force; the engine's flow references now point at the catalog's entries, and its numbers will
+  come from the operator settings.
+- [0020 Sealed versions and record state](../../../adr/0020-sealed-versions-and-record-state.md),
+  [0024 Read and sealing locks](../../../adr/0024-read-and-sealing-locks.md): in force; the seal
+  task calls sealing and the read lock through #35's interface.
+- [0021](../../../adr/0021-pyarrow-for-record-blocks.md), [0022](../../../adr/0022-bulk-data-rows-audited-per-version.md),
+  [0023](../../../adr/0023-record-blocks-parquet-by-day.md), [0025](../../../adr/0025-shared-core-in-the-flow-library.md),
+  [0026](../../../adr/0026-test-kit-in-the-flow-library.md), [0027](../../../adr/0027-project-files-and-command-answers.md):
+  unchanged by this change.
 
 ## New Durable ADRs Created
 
-- [0025 Durable execution: our own engine, on Postgres, behind a small interface](../../../adr/0025-our-own-engine-on-postgres.md) (D-03)
-- [0026 Leases and every expiry use the database's clock](../../../adr/0026-database-clock-for-expiries.md)
-- [0027 The engine's exceptions: claiming across tenants, and its own moves without audit records](../../../adr/0027-engine-exceptions-to-tenant-scope-and-audit.md)
+- [0028 Durable execution: our own engine, on Postgres, behind a small interface](../../../adr/0028-our-own-engine-on-postgres.md) (D-03)
+- [0029 Leases and every expiry use the database's clock](../../../adr/0029-database-clock-for-expiries.md)
+- [0030 The engine's exceptions: claiming across tenants, and its own moves without audit records](../../../adr/0030-engine-exceptions-to-tenant-scope-and-audit.md)
