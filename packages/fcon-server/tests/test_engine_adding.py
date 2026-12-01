@@ -8,7 +8,6 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-import psycopg
 import pytest
 
 from fcon_server.engine.runs import NewRun, add_run
@@ -66,17 +65,12 @@ def test_a_task_for_a_delivery_whose_task_ended_goes_in(
 
 
 @pytest.fixture
-def run_id(database_url: str, tenant: Context) -> UUID:
-    """A queued scheduled run of the test's tenant, written by hand."""
-    run_id, now = new_id(), datetime.now(UTC)
-    with psycopg.connect(database_url) as connection:
-        connection.execute(
-            "INSERT INTO fcon.run (tenant_id, id, flow_id, started_by, state, scheduled_at,"
-            " created_at, created_by, updated_at, updated_by, row_version)"
-            " VALUES (%s, %s, %s, 'schedule', 'queued', %s, %s, 'system:test', %s, 'system:test', 1)",
-            [tenant.tenant_id, run_id, new_id(), now, now, now],
-        )
-    return run_id
+def run_id(store: Store, tenant: Context) -> UUID:
+    """A queued scheduled run of the test's tenant."""
+    with store.transaction(tenant) as tx:
+        added = add_run(tx, NewRun(flow_id=new_id(), started_by="schedule", scheduled_at=LATER))
+    assert added is not None
+    return added
 
 
 def seal_task(run_id: UUID) -> NewTask:
