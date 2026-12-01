@@ -148,6 +148,7 @@ def test_a_zombies_finish_after_its_task_was_claimed_again_rolls_its_effect_back
 ):
     """The zombie's transaction stays open while, on other connections, the task is reclaimed and claimed again."""
     zombie = claimed_task(store, tenant)
+    effect: UUID | None = None
 
     with pytest.raises(LeaseLostError), store.transaction(tenant) as late:
         effect = add_task(late, deliver_task())

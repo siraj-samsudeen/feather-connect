@@ -52,7 +52,9 @@ class DatabaseTime:
 
 
 def add(store: Store, tenant: Context, **values: object) -> UUID:
-    task = NewTask(**{"kind": "deliver", "flow_id": new_id(), "package_version": "1.0.0", "delivery_id": new_id(), **values})  # pyright: ignore[reportArgumentType]
+    task = NewTask(
+        **{"kind": "deliver", "flow_id": new_id(), "package_version": "1.0.0", "delivery_id": new_id(), **values}
+    )  # pyright: ignore[reportArgumentType]
     with store.transaction(tenant) as tx:
         task_id = add_task(tx, task)
     assert task_id is not None

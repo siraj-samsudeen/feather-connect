@@ -22,8 +22,6 @@ class TenantId:
     ["SELECT tenant_id FROM fcon.user", "DELETE FROM fcon.task", "", "Claim"],
     ids=repr,
 )
-def test_a_statement_other_than_the_engines_claim_and_scans_is_refused(
-    store: Store, tenant: Context, statement: str
-):
+def test_a_statement_other_than_the_engines_claim_and_scans_is_refused(store: Store, tenant: Context, statement: str):
     with store.transaction(tenant) as tx, pytest.raises(UnscopedQueryError):
         tx.fetch_across_tenants(TenantId, statement)  # pyright: ignore[reportArgumentType]
