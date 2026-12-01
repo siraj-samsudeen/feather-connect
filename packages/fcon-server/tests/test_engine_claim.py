@@ -226,3 +226,14 @@ def test_a_high_priority_task_is_claimed_first(store: Store, tenant: Context):
     claimed = claim_one(store, tenant)
 
     assert claimed is not None and claimed.id == urgent
+
+
+def test_a_waiting_task_holds_no_slot_under_the_cap(store: Store, tenant: Context, force_task: ForceTask):
+    flow_id = new_id()
+    waiting = add(store, tenant, flow_id=flow_id)
+    force_task(tenant, waiting, state="waiting", waiting_reason="budget")
+    queued = add(store, tenant, flow_id=flow_id)
+
+    claimed = claim_one(store, tenant, Settings(lease=SETTINGS.lease, cap_per_flow=1))
+
+    assert claimed is not None and claimed.id == queued
