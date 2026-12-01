@@ -7,11 +7,13 @@ that ends with an outcome leaves one row in `fcon.task_attempt` and clears the c
 """
 
 from dataclasses import dataclass
+from datetime import timedelta
 from uuid import UUID
 
 from fcon_server.engine import ENGINE
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.errors import LeaseLostError
+from fcon_server.engine.settings import Settings
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Transaction
 
@@ -79,3 +81,17 @@ def finish(tx: Transaction, claimed: ClaimedTask) -> None:
     the caller's transaction, and with it the effect written there.
     """
     _end(tx, claimed, "done")
+
+
+def retry_wait(settings: Settings, try_number: int, jitter: float, retry_after: timedelta | None = None) -> timedelta:
+    """How long the task waits before its next try, after its `try_number`th try failed with a passing error.
+
+    The first wait doubles at each try, up to the longest wait, and is shortened by `jitter`
+    (from 0 to 1) times half of it, so retries of many tasks spread out. A `retry_after` the other
+    system asked for is honoured when longer, up to its cap.
+    """
+    doubled = settings.first_wait * 2 ** (try_number - 1)
+    wait = min(doubled, settings.longest_wait) * (1 - jitter / 2)
+    if retry_after is None:
+        return wait
+    return max(wait, min(retry_after, settings.retry_after_cap))
