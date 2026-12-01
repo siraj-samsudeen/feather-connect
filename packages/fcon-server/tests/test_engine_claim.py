@@ -237,3 +237,13 @@ def test_a_waiting_task_holds_no_slot_under_the_cap(store: Store, tenant: Contex
     claimed = claim_one(store, tenant, Settings(lease=SETTINGS.lease, cap_per_flow=1))
 
     assert claimed is not None and claimed.id == queued
+
+
+def test_a_task_whose_predecessor_is_not_done_is_not_claimed(store: Store, tenant: Context, force_task: ForceTask):
+    """Woken early, by a wake that missed its order: the claim still keeps the order (#42 point 8)."""
+    predecessor = add(store, tenant)
+    claim_one(store, tenant)
+    successor = add(store, tenant)
+    force_task(tenant, successor, waits_for_task_id=predecessor)
+
+    assert claim_one(store, tenant) is None
