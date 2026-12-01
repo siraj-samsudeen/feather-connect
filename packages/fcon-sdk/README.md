@@ -1,3 +1,106 @@
 # fcon-sdk
 
-The flow library of Feather Connect: `import fcon_sdk as fc`. It imports neither the server nor the command line.
+The flow library of Feather Connect: `import fcon_sdk as fc`. It imports neither the server nor the
+command line (ADR 0002). The contract it implements is issue #49's design; its version is
+`fc.CONTRACT`.
+
+```python
+from typing import Literal
+
+import fcon_sdk as fc
+
+
+class CrmSettings(fc.Settings):
+    batch_size: int = 500
+    region: Literal["eu", "in"] = "in"
+    token: fc.Secret = fc.Secret("crm_token")  # a name; its value comes from the environment
+
+
+class Crm(fc.Destination):
+    repeat_safe = "idempotency_key"  # how sending a change twice does no harm
+    settings = CrmSettings
+
+    def write_each(self, ctx, change):  # or write(ctx, block) for bulk writes
+        return fc.Outcome("applied")
+
+
+orders = fc.Dataset(
+    "orders",
+    source=ShopDatabase("shop.orders"),
+    key="order_id",
+    partition=fc.ByDay("created_at"),
+    change=fc.Cursor("updated_at"),
+    shape={"order_id": int, "total": Decimal},
+)
+flow = fc.Flow("orders-sync", orders, to=[Warehouse("dw"), Crm("crm")], schedule="*/15 * * * *")
+```
+
+- **Declarations** (`Dataset`, `Flow`, `Route`) are plain data, checked when they are made: a
+  mistake raises `fc.FlowCodeError` with `code`, `where`, `message` and `fix`.
+- **Connectors** subclass `fc.Source` (`read`, optionally `partitions`, `fetch`, `list_all`) or
+  `fc.Destination` (`write` or `write_each`, `find` when it searches first).
+- **Settings** resolve from the environment, else the project, else the code:
+  `CrmSettings.resolve(project=..., environment=..., secrets=...)` gives the values and the layer
+  that set each.
+- **The catalog:** `fc.write_catalog(path, fc.import_declarations("shop_flows"), package="shop-flows",
+  version="1.0")` writes the file `fcon catalog record` takes.
+- **The shared core**, `fcon_sdk.core`: fingerprints, the shape check, a record's partition, keys
+  and idempotency keys, order, split pieces, `maybe_sent` and the order of `find()` calls. The
+  server and the in-memory engine both run it (ADR 0025).
+
+## Starting a project
+
+The `fcon` command's project commands (`docs/project-commands.md`) make and check a project
+without the server:
+
+```sh
+fcon new flow orders-sync      # in an empty folder: the project, the flow and its test
+fcon new connector crm         # a connector, its settings and the connector kit's checks
+fcon check                     # every finding, offline; --json for a program
+fcon run orders-sync           # one run in memory, with fcon.toml and fcon.local.toml
+fcon test                      # the project's tests
+fcon build                     # the wheel and the catalog file, in dist/
+```
+
+The project layer of a connector's settings is `fcon.toml`'s `[settings.<dataset or route>]`;
+a local run lays `fcon.local.toml`'s over it and takes secrets from its `[secrets]` or from
+`FCON_SECRET_<NAME>`.
+
+## Testing a flow
+
+The in-memory engine (`fcon_sdk.engine.MemoryEngine`) runs a flow once, in one process, with no
+server or database: it reads in blocks, runs the dataset transforms and the shape check, finds
+what changed, seals a version per slice and delivers it to each route, with the shared core's
+rules. It keeps what it read between runs, so a second run sends only what changed. The test kit
+is `fcon_sdk.testing`; install `fcon-sdk[testing]` and turn its fixtures on in the project's
+`conftest.py` (ADR 0026):
+
+```python
+pytest_plugins = ["fcon_sdk.testing.plugin"]  # fcon_engine and fcon_clock
+```
+
+```python
+from fcon_sdk.testing import Faults, MemoryDestination, MemorySource
+
+from shop_flows.flows import flow
+
+
+def test_orders_sync(fcon_engine, fcon_clock):
+    source = MemorySource([{"order_id": 1001, "updated_at": 1}], key="order_id", cursor="updated_at")
+    dw = MemoryDestination("dw", Faults(retries=2))  # asks twice to try again
+    result = fcon_engine.run(flow, sources={"orders": source}, destinations={"dw": dw})
+    assert [change.key for change in result.received("dw")] == ["1001"]
+    assert len(result.ledger("dw")) == 3  # three attempts, one idempotency key
+```
+
+- **The result** (`RunResult`): `counts`, `read_failure`, and per route `received`, `set_aside`,
+  `holds`, `ledger` and `deliveries`.
+- **Memory connectors:** `MemorySource` (`put`, `remove`, `delete`), `MemoryDestination` (by
+  key), `RecordingDestination` (every block it was sent), `SearchFirstDestination` (`find()`).
+- **Faults** (`Faults`): refuse a record, ask to try again (after a wait), crash mid-write, fail
+  for good, leave a change without an outcome. Waits pass on the engine's clock, never for real.
+- **The connector kit**, for a connector's own tests: `check_resend_after_crash`,
+  `check_resend_after_retry` (no record twice at the destination) and `check_source_resumes` (no
+  record lost when the read resumes from any position it gave).
+- **The contract scenarios** (`fcon_sdk.testing.contract.CONTRACT_SCENARIOS`): what every engine
+  must do; the in-memory engine passes them, and the Postgres engine will (issue 54).

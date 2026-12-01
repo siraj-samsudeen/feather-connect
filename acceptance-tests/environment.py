@@ -7,10 +7,15 @@ import os
 from pages.accessibility import AccessibilityCheck
 from pages.another_site import AnotherSite
 from pages.audit_log import AuditLog
+from pages.catalog_commands import CatalogCommands
 from pages.choose_password_page import ChoosePasswordPage
 from pages.container_host import ContainerHost
+from pages.data_commands import DataCommands
 from pages.database_commands import DatabaseCommands
 from pages.first_admin import FirstAdministrator
+from pages.flow_code import FlowCode
+from pages.flow_tests import FlowTests
+from pages.project_commands import ProjectCommands
 from pages.form_expired_page import FormExpiredPage
 from pages.monitor import Monitor
 from pages.not_found_page import NotFoundPage
@@ -26,7 +31,15 @@ from support import auth, captions, docker, run_database, stack, world
 
 # Capabilities whose scenarios open no web page: with VIDEO=1 they are shown on
 # a terminal-like page of the test's own (support/screen.py).
-SCREEN_FEATURES = ("Database upgrades", "Logs and health")
+SCREEN_FEATURES = (
+    "Project Commands",
+    "Catalog and Settings",
+    "Database upgrades",
+    "Flow Library",
+    "Flow Testing",
+    "Logs and health",
+    "Stored data",
+)
 
 
 def before_all(context):
@@ -73,6 +86,11 @@ def before_scenario(context, scenario):
     context.accessibility = AccessibilityCheck()
     context.terminal = Terminal(context.world)
     context.database_commands = DatabaseCommands(context.world)
+    context.catalog = CatalogCommands(context.world)
+    context.data_commands = DataCommands(context.world)
+    context.flow_code = FlowCode(context.world, context.catalog)
+    context.flow_tests = FlowTests(context.world)
+    context.project_commands = ProjectCommands(context.world)
     context.server_log = ServerLog(context.world)
     context.container_host = ContainerHost(context.world)
     context.standard_setup = StandardSetup(context.world, context.container_host)
@@ -84,6 +102,18 @@ def after_scenario(context, scenario):
     terminal = getattr(context, "terminal", None)
     if terminal is not None:
         terminal.close()  # the other program lets go of its port
+    catalog = getattr(context, "catalog", None)
+    if catalog is not None:
+        catalog.close()  # the scenario's definitions files
+    flow_code = getattr(context, "flow_code", None)
+    if flow_code is not None:
+        flow_code.close()  # the scenario's package
+    flow_tests = getattr(context, "flow_tests", None)
+    if flow_tests is not None:
+        flow_tests.close()  # the scenario's project
+    project_commands = getattr(context, "project_commands", None)
+    if project_commands is not None:
+        project_commands.close()  # the scenario's project folder
     standard_setup = getattr(context, "standard_setup", None)
     container_host = getattr(context, "container_host", None)
     try:

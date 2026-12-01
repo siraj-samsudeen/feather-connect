@@ -1,0 +1,140 @@
+"""The base classes a connector subclasses: `Source` reads, `Destination` writes (#49 rounds 3 to 6).
+
+A source yields blocks; the hub works out what changed. A destination receives a block of
+changes and answers with an outcome per change; one without bulk writes implements only
+`write_each`. Optional methods are left as they are here when a connector does not have them;
+`implements` tells the hub which ones a connector has. A connector is constructed with names
+(a connection's, a table's), never a password, and connects nowhere until the hub calls it. Its
+`settings` class says what an operator can set for it.
+"""
+
+import re
+from collections.abc import Iterator, Sequence
+from datetime import datetime, timedelta
+from logging import Logger
+from typing import ClassVar, Literal, Protocol
+
+from fcon_sdk.changes import Block, Change, ChangeBlock, Outcome, Outcomes
+from fcon_sdk.settings import Secret, Settings
+from fcon_sdk.values import Partition, Position
+
+type RepeatSafe = Literal["update_by_key", "same_transaction", "idempotency_key", "external_id", "search_first"]
+type Deletes = Literal["apply", "skip", "soft"]
+
+REPEAT_SAFE: tuple[RepeatSafe, ...] = (
+    "update_by_key",
+    "same_transaction",
+    "idempotency_key",
+    "external_id",
+    "search_first",
+)
+DELETES: tuple[Deletes, ...] = ("apply", "skip", "soft")
+_DESCRIBED = (str, int, float, bool, type(None))
+# Names and values a connector should never hold as plain text: left out of its description, so
+# a mistake (a password in an attribute) never reaches the catalog.
+_SECRET_LOOKING = re.compile(r"password|passwd|secret|token|api_?key|credential|dsn", re.IGNORECASE)
+_URL_WITH_USER = re.compile(r"://[^/\s]*@")
+
+
+class Context(Protocol):
+    """What the hub hands a connector's call: its settings, a logger, the clock, and whether to stop.
+
+    Lookups and the shared web client join it with the builds that serve them (#49 builds 4 and 6).
+    """
+
+    settings: Settings | None
+    log: Logger
+    cancelled: bool
+
+    def clock(self) -> datetime:
+        """The time now, in UTC: the hub's clock, controlled in tests."""
+        ...
+
+
+class _Connector:
+    """What sources and destinations share: their settings class, and the plain data they describe themselves by."""
+
+    settings: ClassVar[type[Settings] | None] = None
+
+    def describe(self) -> dict[str, object]:
+        """The connector's plain public attributes, for the catalog: texts, numbers, booleans, a secret's name.
+
+        Anything else (a client, a callable) is left out, and so is a plain value whose name looks
+        like a secret's (a password, a token) or an address with a user in it: a secret belongs in
+        a `Secret`. Override it to describe more or less.
+        """
+        described: dict[str, object] = {}
+        for name, value in vars(self).items():
+            if name.startswith("_"):
+                continue
+            if isinstance(value, Secret):
+                described[name] = {"secret": value.name}
+            elif isinstance(value, _DESCRIBED) and not _looks_secret(name, value):
+                described[name] = value
+        return described
+
+
+def _looks_secret(name: str, value: object) -> bool:
+    """Whether a plain attribute may hold a secret: its name says so, or it is an address with a user."""
+    return bool(_SECRET_LOOKING.search(name)) or (isinstance(value, str) and bool(_URL_WITH_USER.search(value)))
+
+
+class Source(_Connector):
+    """A source: `read` is required; `partitions`, `fetch` and `list_all` only where a dataset needs them."""
+
+    def read(self, ctx: Context, pos: Position | None, partition: Partition | None = None) -> Iterator[Block]:
+        """The blocks of a read from `pos`, the dataset's position (None the first time).
+
+        `partition` is None for the whole dataset, a slice only for `Full()` reads split by
+        slice. The last block has `last=True`, even for an empty read.
+        """
+        raise NotImplementedError
+
+    def partitions(self, ctx: Context) -> list[Partition]:
+        """The slices a `Full()` read is split into, in agreement with the dataset's partitions."""
+        raise NotImplementedError
+
+    def fetch(self, ctx: Context, keys: Sequence[str]) -> Iterator[Block]:
+        """The current records of `keys`, for a pushed dataset's trigger events; a key not found as `Deleted(key)`."""
+        raise NotImplementedError
+
+    def list_all(self, ctx: Context) -> Iterator[Block]:
+        """Every record, for a pushed dataset's scheduled full comparison."""
+        raise NotImplementedError
+
+
+class Destination(_Connector):
+    """A destination, by its name: says how it is repeat-safe, and writes a block, or each change.
+
+    `repeat_safe` is how sending a change twice does no harm (#49 round 1, fix 2); `deletes`
+    what it does with a delete; `key_memory` how long it remembers an idempotency key.
+    """
+
+    repeat_safe: ClassVar[RepeatSafe | None] = None
+    deletes: ClassVar[Deletes] = "apply"
+    key_memory: ClassVar[timedelta | None] = None
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def write(self, ctx: Context, block: ChangeBlock) -> Outcomes:
+        """Writes the block's changes, in order, and answers for each: by default one `write_each` call per change."""
+        return Outcomes({change.change_id: self.write_each(ctx, change) for change in block.changes})
+
+    def write_each(self, ctx: Context, change: Change) -> Outcome:
+        """Writes one change: for a destination without bulk writes, instead of `write`."""
+        raise NotImplementedError
+
+    def find(self, ctx: Context, change: Change) -> Outcome | None:
+        """The outcome of a change an earlier attempt may have sent, found at the destination by its `change_id`.
+
+        Required when `repeat_safe` is "search_first". None when it was not sent; for a delete,
+        `already_current` when the record is gone.
+        """
+        raise NotImplementedError
+
+
+def implements(connector: _Connector, method: str) -> bool:
+    """Whether the connector's class has its own `method`, not the base class's."""
+    base = Destination if isinstance(connector, Destination) else Source
+    return getattr(type(connector), method) is not getattr(base, method)

@@ -24,9 +24,47 @@ USER = Table("fcon.user", key=("tenant_id", "id"), changes=True, secret=frozense
 SESSION = Table("fcon.session", key=("tenant_id", "id"), changes=True, secret=frozenset({"id_hash", "form_token"}))
 SIGN_IN_ATTEMPT = Table("fcon.sign_in_attempt", key=("tenant_id", "id"), changes=False)
 
+# The stored data (stored-versions, design § Tables). Record state, record blocks and snapshot
+# blocks are written in bulk, set-based and not audited per row (ADR 0022).
+PARTITION = Table("fcon.partition", key=("tenant_id", "id"), changes=True)
+VERSION = Table("fcon.version", key=("tenant_id", "id"), changes=True)
+RECORD_BLOCK = Table("fcon.record_block", key=("tenant_id", "id", "created_at"), changes=False)
+RECORD_STATE = Table("fcon.record_state", key=("tenant_id", "id"), changes=True)
+DATASET_PROGRESS = Table("fcon.dataset_progress", key=("tenant_id", "dataset_id"), changes=True)
+SNAPSHOT_BASE = Table("fcon.snapshot_base", key=("tenant_id", "id"), changes=True)
+SNAPSHOT_BLOCK = Table("fcon.snapshot_block", key=("tenant_id", "id"), changes=False)
+SNAPSHOT_PIN = Table("fcon.snapshot_pin", key=("tenant_id", "id"), changes=False)
+STORED_DATA = (
+    PARTITION,
+    VERSION,
+    RECORD_BLOCK,
+    RECORD_STATE,
+    DATASET_PROGRESS,
+    SNAPSHOT_BASE,
+    SNAPSHOT_BLOCK,
+    SNAPSHOT_PIN,
+)
+
+PACKAGE_VERSION = Table("fcon.package_version", key=("tenant_id", "id"), changes=False)
+CATALOG_ENTRY = Table("fcon.catalog_entry", key=("tenant_id", "id"), changes=True)
+CATALOG_DEFINITION = Table("fcon.catalog_definition", key=("tenant_id", "id"), changes=False)
+OPERATOR_SETTING = Table("fcon.operator_setting", key=("tenant_id", "id"), changes=True)
+
 # The engine's (ADR 0025): only fcon_server.engine writes them. A claim token is never shown.
 RUN = Table("fcon.run", key=("tenant_id", "id"), changes=True)
 TASK = Table("fcon.task", key=("tenant_id", "id"), changes=True, secret=frozenset({"claim_token"}))
 TASK_ATTEMPT = Table("fcon.task_attempt", key=("tenant_id", "id"), changes=False, secret=frozenset({"claim_token"}))
+ENGINE = (RUN, TASK, TASK_ATTEMPT)
 
-TABLES = (TENANT, USER, SESSION, SIGN_IN_ATTEMPT, RUN, TASK, TASK_ATTEMPT)
+TABLES = (
+    TENANT,
+    USER,
+    SESSION,
+    SIGN_IN_ATTEMPT,
+    PACKAGE_VERSION,
+    CATALOG_ENTRY,
+    CATALOG_DEFINITION,
+    OPERATOR_SETTING,
+    *STORED_DATA,
+    *ENGINE,
+)

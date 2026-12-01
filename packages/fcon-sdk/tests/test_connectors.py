@@ -1,0 +1,79 @@
+"""`Source` and `Destination`: what a connector describes itself by, the default `write`, and which optional methods it has."""
+
+from typing import Any
+
+import pytest
+
+import fcon_sdk as fc
+
+
+def test_a_destination_without_bulk_writes_writes_each_change_in_turn(crm: fc.Destination, ctx: fc.Context):
+    changes = tuple(fc.Change(f"{key}#0", "upsert", key, {}, "idem") for key in ("1001", "1002"))
+    block = fc.ChangeBlock("d", 1, fc.Partition({}), "changes", "d:1", changes)
+
+    outcomes = crm.write(ctx, block)
+
+    assert outcomes == {"1001#0": fc.Outcome("applied", "crm-1001"), "1002#0": fc.Outcome("applied", "crm-1002")}
+
+
+@pytest.mark.parametrize(
+    ("method", "arguments"),
+    [("read", (None,)), ("partitions", ()), ("fetch", (["1001"],)), ("list_all", ())],
+)
+def test_a_sources_methods_it_does_not_have_are_not_implemented(
+    method: str, arguments: tuple[Any, ...], ctx: fc.Context
+):
+    with pytest.raises(NotImplementedError):
+        next(iter(getattr(fc.Source(), method)(ctx, *arguments)))
+
+
+@pytest.mark.parametrize("method", ["write_each", "find"])
+def test_a_destinations_methods_it_does_not_have_are_not_implemented(method: str, ctx: fc.Context):
+    change = fc.Change("1001#0", "upsert", "1001", {}, "idem")
+
+    with pytest.raises(NotImplementedError):
+        getattr(fc.Destination("x"), method)(ctx, change)
+
+
+def test_implements_tells_a_connectors_own_methods(shop_api: fc.Source, crm: fc.Destination, warehouse: fc.Destination):
+    assert fc.implements(shop_api, "read") and fc.implements(shop_api, "fetch")
+    assert not fc.implements(shop_api, "list_all")
+    assert fc.implements(crm, "write_each") and not fc.implements(crm, "write")
+    assert fc.implements(warehouse, "write")
+
+
+def test_a_connector_describes_itself_by_its_plain_public_attributes():
+    class Api(fc.Destination):
+        repeat_safe = "external_id"
+
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+            self.base_path = "/v2"
+            self.page_size = 100
+            self.token = fc.Secret("api_token").with_value("value-of-the-token")
+            self._client = object()
+            self.on_error = print
+
+    api = Api("api")
+
+    assert (api.base_path, api.page_size, api.on_error) == ("/v2", 100, print)
+    assert api.describe() == {
+        "name": "api",
+        "base_path": "/v2",
+        "page_size": 100,
+        "token": {"secret": "api_token"},
+    }
+
+
+def test_a_plain_value_that_may_be_a_secret_is_never_described():
+    class Careless(fc.Source):
+        def __init__(self) -> None:
+            self.table = "shop.orders"
+            self.password = "hunter2"
+            self.api_key = "k-123"
+            self.address = "postgresql://shop:hunter2@db.example/shop"
+
+    careless = Careless()
+
+    assert (careless.password, careless.api_key, careless.address) != ("", "", "")
+    assert careless.describe() == {"table": "shop.orders"}

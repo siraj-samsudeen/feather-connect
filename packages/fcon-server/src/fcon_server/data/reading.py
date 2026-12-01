@@ -1,0 +1,403 @@
+"""Reading records into a dataset: an open version per slice, its blocks written as the records come.
+
+Stored-versions design decisions 1, 5 and 6a. `start_read` opens a read: for a complete read, an
+open version of each slice it covers, which is the slice's read lock (a second open read is
+refused, naming the open version). `Read.add` takes records as dicts, block by block, each block
+in its own short transaction with the read cursor and a renewed lease: each record's fingerprint
+and slice, the read-time look-up of the block's keys in record state (by dataset and key only:
+a filter on the slice too made the planner pick the wrong index), and the candidates, the
+records that differ from their state, written as a `records` block; a complete read also writes
+a `keys` block of every key read. A record of a slice the read has no version of yet opens a
+changes-only version there. `Read.seal` seals the read (`sealing`); a changes-only read seals by
+itself every `seal_every` candidates. `resume_read` claims a read whose worker died, to go on or
+to clean up.
+"""
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from itertools import batched
+from typing import Any, cast
+from uuid import UUID
+
+from psycopg.types.json import Jsonb
+
+from fcon_sdk.core.fingerprints import record_fingerprint
+from fcon_sdk.core.keys import record_key
+from fcon_sdk.core.partitions import Values, business_name, slice_values, values_key
+from fcon_server.data import sealing
+from fcon_server.data.blocks import BlockRecord, decode_fingerprints, encode_keys, encode_records
+from fcon_server.data.partitions import Partition, ensure_partition
+from fcon_server.data.versions import (
+    VERSION_COLUMNS,
+    Dataset,
+    NewBlock,
+    ReadInProgressError,
+    VersionKind,
+    VersionRow,
+    move_state,
+    open_versions,
+    partitions,
+    remove_blocks,
+    stored_blocks,
+    write_blocks,
+)
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.tables import VERSION
+from fcon_server.store.transaction import Store, Transaction
+
+BLOCK_SIZE = 5_000  # records per block: the speed prototype's (design § The speed prototype)
+LEASE_S = 300  # how long a read's worker may be silent before another may claim the read
+SEAL_EVERY = 200_000  # candidates per changes-only version (decision 6a)
+
+
+@dataclass(frozen=True)
+class ReadSettings:
+    """How a read goes: records per block, the lease's length, and candidates per changes-only seal."""
+
+    block_size: int = BLOCK_SIZE
+    lease_s: float = LEASE_S
+    seal_every: int = SEAL_EVERY
+
+
+@dataclass(frozen=True)
+class _Record:
+    """One record read: its fields, key, fingerprint, and the values of its slice."""
+
+    fields: Mapping[str, object]
+    key: str
+    fingerprint: bytes
+    values: Values
+
+
+@dataclass(frozen=True)
+class _State:
+    """A record's state at read time: its fingerprint, slice and whether it is at the source."""
+
+    key: str
+    fingerprint: bytes
+    partition_id: UUID
+    is_present: bool
+
+
+@dataclass
+class _SliceOfBlock:
+    """What one block of the read holds for one open version: its counts, candidates and keys read."""
+
+    version: VersionRow
+    records_read: int = 0
+    unchanged: int = 0
+    candidates: list[BlockRecord] = field(default_factory=list[BlockRecord])
+    keys: list[tuple[str, bytes]] = field(default_factory=list[tuple[str, bytes]])
+    blocks: list[NewBlock] = field(default_factory=list[NewBlock])
+
+
+_LOOK_UP = """
+    SELECT key, fingerprint, partition_id, is_present FROM fcon.record_state
+    WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s AND key = ANY(%(keys)s)
+"""
+_OPEN_OF_PARTITION = """
+    SELECT id FROM fcon.version WHERE tenant_id = %(tenant_id)s AND partition_id = %(partition_id)s AND state = 'open'
+"""
+
+
+@dataclass(frozen=True)
+class _Id:
+    """A row's id."""
+
+    id: UUID
+
+
+def _is_unchanged(state: _State | None, record_fingerprint: bytes, partition_id: UUID) -> bool:
+    """Whether the record matches its state: present, with the same fingerprint, in the same slice."""
+    return (
+        state is not None
+        and state.is_present
+        and state.fingerprint == record_fingerprint
+        and state.partition_id == partition_id
+    )
+
+
+def _moved_from(state: _State | None, partition_id: UUID) -> UUID | None:
+    """The slice a present record leaves when it is read in another, or None."""
+    if state is not None and state.is_present and state.partition_id != partition_id:
+        return state.partition_id
+    return None
+
+
+def _now(tx: Transaction) -> datetime:
+    """The clock's time, as the store stamps it."""
+    return cast(datetime, tx.stamp()["stamped_at"])
+
+
+class Read:
+    """One read of a dataset, from its start or its resumption to its seal or clean-up.
+
+    It keeps the read's candidate keys (a key that is a candidate stays one for every later copy,
+    so the last copy counts across blocks), its slices' partitions and its block counter.
+    """
+
+    def __init__(self, store: Store, context: Context, dataset: Dataset, read_id: UUID, settings: ReadSettings) -> None:
+        self.read_id = read_id
+        self.cursor: object = None
+        self.results: list[sealing.SliceResult] = []
+        self._store = store
+        self._context = context
+        self._dataset = dataset
+        self._settings = settings
+        self._partitions: dict[str, Partition] = {}
+        self._candidates: set[str] = set()
+        self._blocks = 0
+        self._is_complete = False
+
+    def add(self, records: Iterable[Mapping[str, object]]) -> None:
+        """Adds the records in blocks of the settings' size, each with no cursor of its own."""
+        for block in batched(records, self._settings.block_size, strict=False):
+            self.add_block(block)
+
+    def add_block(
+        self, records: Sequence[Mapping[str, object]], cursor: object = None, position: object = None
+    ) -> None:
+        """Adds one block of records in one short transaction, with the read cursor and a renewed lease.
+
+        `cursor` is where the source is after these records (kept so a resumed read goes on from
+        it); `position`, the dataset position they bring the read to, moved when it seals. A
+        changes-only read whose candidates reach the settings' `seal_every` seals there.
+        Raises `ReadInProgressError` when a record's slice has another read open, and
+        `ValueError` for a record without its key or its slice's fields.
+        """
+        rows = [self._record(fields) for fields in records]
+        self._blocks += 1
+        with self._store.transaction(self._context) as tx:
+            versions = {version.partition_id: version for version in open_versions(tx, self.read_id)}
+            slices = {partition_id: _SliceOfBlock(version) for partition_id, version in versions.items()}
+            partition_ids = [self._version_for(tx, row.values, slices).version.partition_id for row in rows]
+            new_candidates = self._sort(rows, partition_ids, slices, self._look_up(tx, rows))
+            for part in slices.values():
+                part.blocks = self._new_blocks(part)
+            write_blocks(tx, [block for part in slices.values() for block in part.blocks])
+            self._renew(tx, slices.values(), cursor, position)
+        self._candidates |= new_candidates
+        self.cursor = cursor if cursor is not None else self.cursor
+        if not self._is_complete and len(self._candidates) >= self._settings.seal_every:
+            self.results += self._seal(position)
+
+    def seal(self, position: object = None) -> list[sealing.SliceResult]:
+        """Seals the read's open versions in one transaction; gives every seal's results of the read.
+
+        `position`, when given, is the dataset position the read brings; else the last block's.
+        Raises `EmptySliceError` when a complete read returned nothing for a slice that may not be
+        emptied; the read stays open, for `clean_up`.
+        """
+        self.results += self._seal(position)
+        return self.results
+
+    def clean_up(self) -> None:
+        """Ends the read without sealing it: its open versions cleaned up and their blocks removed."""
+        with self._store.transaction(self._context) as tx:
+            versions = open_versions(tx, self.read_id)
+            remove_blocks(tx, [version.id for version in versions])
+            for version in versions:
+                move_state(tx, version, "cleaned_up", {"lease_expires_at": None})
+
+    def _seal(self, position: object) -> list[sealing.SliceResult]:
+        """Seals the open versions, then forgets their candidates: a new version starts from none."""
+        results = sealing.seal(self._store, self._context, self._dataset, self.read_id, position)
+        self._candidates.clear()
+        return results
+
+    def _record(self, fields: Mapping[str, object]) -> _Record:
+        """One record's key, fingerprint and slice values."""
+        key = record_key(fields, self._dataset.key_field)
+        values = slice_values(self._dataset.scheme, fields, key)
+        return _Record(fields, key, record_fingerprint(fields, self._dataset.shape), values)
+
+    def _look_up(self, tx: Transaction, rows: Sequence[_Record]) -> dict[str, _State]:
+        """The state of the block's keys, by key: looked up by dataset and key alone, without a lock."""
+        keys = list({row.key for row in rows})
+        states = tx.fetch_all(_State, _LOOK_UP, {"dataset_id": self._dataset.id, "keys": keys})
+        return {state.key: state for state in states}
+
+    def _version_for(self, tx: Transaction, values: Values, slices: dict[UUID, _SliceOfBlock]) -> _SliceOfBlock:
+        """The block's part for the slice of `values`, opening a changes-only version there if the read has none."""
+        partition = self._partition(tx, values)
+        if partition.id not in slices:
+            slices[partition.id] = _SliceOfBlock(self._open_version(tx, partition, "changes_only"))
+        return slices[partition.id]
+
+    def open_slices(self, slices: Sequence[Values]) -> None:
+        """Makes the read a complete read of `slices`, opening a version of each, in one transaction.
+
+        Raises `ReadInProgressError` when one of them is read already; then none is opened.
+        """
+        self._is_complete = True
+        with self._store.transaction(self._context) as tx:
+            for values in slices:
+                self._open_version(tx, self._partition(tx, values), "complete")
+
+    def resume(self, tx: Transaction, versions: Sequence[VersionRow]) -> None:
+        """Takes over the claimed open versions of a read whose worker died, renewing their leases.
+
+        Rebuilds the read's kind, cursor, partitions, candidate keys and block counter from them.
+        """
+        lease = self._lease(tx)
+        for version in versions:
+            tx.update(VERSION, {"id": version.id}, {"lease_expires_at": lease}, version.row_version)
+        self._is_complete = any(version.kind == "complete" for version in versions)
+        self.cursor = next((version.read_cursor for version in versions if version.read_cursor is not None), None)
+        for partition in partitions(tx, [version.partition_id for version in versions]):
+            self._partitions[partition.values_key] = partition
+        for block in stored_blocks(tx, [version.id for version in versions]):
+            self._blocks = max(self._blocks, block.number)
+            if block.kind == "records":
+                keys = decode_fingerprints(block.data, self._dataset.key_field)
+                self._candidates |= {str(key) for key, _ in keys}
+
+    def _open_version(self, tx: Transaction, partition: Partition, kind: VersionKind) -> VersionRow:
+        """Opens a version of the slice for this read: its read lock, with a lease and the read's start.
+
+        Raises `ReadInProgressError`, naming the open version, when the slice has one already.
+        """
+        if found := tx.fetch_one(_Id, _OPEN_OF_PARTITION, {"partition_id": partition.id}):
+            name = business_name(self._dataset.scheme, partition.values, partition.labels)
+            raise ReadInProgressError(name, found.id)
+        dataset = self._dataset
+        values: dict[str, Any] = {
+            "dataset_id": dataset.id,
+            "partition_id": partition.id,
+            "read_id": self.read_id,
+            "kind": kind,
+            "state": "open",
+            "package_version_id": dataset.package_version_id,
+            "shape": None if dataset.shape is None else Jsonb(list(dataset.shape)),
+            "lease_expires_at": self._lease(tx),
+            "read_started_at": _now(tx),
+        }
+        key = tx.insert(VERSION, values)
+        version = tx.fetch_one(VersionRow, "SELECT" + VERSION_COLUMNS + _BY_ID, {"id": key["id"]})
+        if version is None:  # pragma: no cover - the row was inserted in this transaction
+            raise LookupError(key["id"])
+        return version
+
+    def _partition(self, tx: Transaction, values: Values) -> Partition:
+        """The slice's row for `values`, made the first time any read sees them, then kept by the read."""
+        key = values_key(values)
+        if key not in self._partitions:
+            self._partitions[key] = ensure_partition(tx, self._dataset.id, self._dataset.scheme, values)
+        return self._partitions[key]
+
+    def _sort(
+        self,
+        rows: Sequence[_Record],
+        partition_ids: Sequence[UUID],
+        slices: dict[UUID, _SliceOfBlock],
+        states: Mapping[str, _State],
+    ) -> set[str]:
+        """Counts each record in its slice, then keeps each key's last copy as a candidate unless it is unchanged.
+
+        A key already a candidate in this read stays one (design decision 1). Gives the keys that
+        became candidates, for the read to keep once the block is written.
+        """
+        new_candidates: set[str] = set()
+        last = {row.key: index for index, row in enumerate(rows)}
+        for index, (row, partition_id) in enumerate(zip(rows, partition_ids, strict=True)):
+            part = slices[partition_id]
+            part.records_read += 1
+            if part.version.kind == "complete":
+                part.keys.append((row.key, row.fingerprint))
+            if last[row.key] != index:
+                continue
+            state = states.get(row.key)
+            if row.key not in self._candidates and _is_unchanged(state, row.fingerprint, partition_id):
+                part.unchanged += 1
+                continue
+            new_candidates.add(row.key)
+            moved_from = _moved_from(state, partition_id)
+            part.candidates.append(BlockRecord(dict(row.fields), moved_from=moved_from, fingerprint=row.fingerprint))
+        return new_candidates
+
+    def _new_blocks(self, part: _SliceOfBlock) -> list[NewBlock]:
+        """The block's blocks for one version: its candidates' records, and a complete read's keys."""
+        blocks: list[NewBlock] = []
+        if part.candidates:
+            data = encode_records(part.candidates)
+            blocks.append(NewBlock(part.version.id, self._blocks, "records", len(part.candidates), data))
+        if part.keys:
+            blocks.append(NewBlock(part.version.id, self._blocks, "keys", len(part.keys), encode_keys(part.keys)))
+        return blocks
+
+    def _renew(self, tx: Transaction, parts: Iterable[_SliceOfBlock], cursor: object, position: object) -> None:
+        """Writes each open version's counts, blocks, read cursor and position, and renews its lease."""
+        lease = self._lease(tx)
+        for part in parts:
+            version = part.version
+            values: dict[str, object] = {
+                "records_read": version.records_read + part.records_read,
+                "unchanged": version.unchanged + part.unchanged,
+                "block_count": version.block_count + len(part.blocks),
+                "lease_expires_at": lease,
+            }
+            if cursor is not None:
+                values["read_cursor"] = Jsonb(cursor)
+            if position is not None:
+                values["position"] = Jsonb(position)
+            tx.update(VERSION, {"id": version.id}, values, version.row_version)
+
+    def _lease(self, tx: Transaction) -> datetime:
+        """When a lease renewed now expires."""
+        return _now(tx) + timedelta(seconds=self._settings.lease_s)
+
+
+_BY_ID = "FROM fcon.version WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+def start_read(
+    store: Store,
+    context: Context,
+    dataset: Dataset,
+    slices: Sequence[Values] | None = None,
+    settings: ReadSettings = ReadSettings(),  # frozen, so one shared default is safe
+) -> Read:
+    """Starts a read of the dataset: a complete read of `slices`, or a changes-only read when None.
+
+    A complete read opens a version of each slice it covers at once, so a slice read already is
+    refused before anything is read (`ReadInProgressError`).
+    """
+    read = Read(store, context, dataset, new_id(), settings)
+    if slices is not None:
+        read.open_slices(slices)
+    return read
+
+
+_EXPIRED = """
+    SELECT read_id AS id FROM fcon.version
+    WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s AND state = 'open' AND lease_expires_at < %(now)s
+    ORDER BY read_started_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+"""
+_CLAIM = (
+    "SELECT"
+    + VERSION_COLUMNS
+    + """FROM fcon.version WHERE tenant_id = %(tenant_id)s AND read_id = %(read_id)s AND state = 'open'
+    ORDER BY partition_id FOR UPDATE SKIP LOCKED"""
+)
+
+
+def resume_read(
+    store: Store,
+    context: Context,
+    dataset: Dataset,
+    settings: ReadSettings = ReadSettings(),  # frozen, so one shared default is safe
+) -> Read | None:
+    """Claims a read of the dataset whose lease expired, to go on from its cursor or to clean it up.
+
+    The read's open versions are claimed with `FOR UPDATE SKIP LOCKED` (convention 13) and their
+    leases renewed, so no other worker claims it too. None when no read's lease has expired.
+    """
+    with store.transaction(context) as tx:
+        found = tx.fetch_one(_Id, _EXPIRED, {"dataset_id": dataset.id, "now": _now(tx)})
+        if found is None:
+            return None
+        read = Read(store, context, dataset, found.id, settings)
+        read.resume(tx, tx.fetch_all(VersionRow, _CLAIM, {"read_id": found.id}))
+    return read

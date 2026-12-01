@@ -26,6 +26,16 @@ not build the feature. A change that adds an alert adds its entry here (`change-
 - **What to do:** start or reach the database; or run `fcon db upgrade`. The server becomes ready
   by itself once the database is.
 
+### The record blocks are running out of days
+
+- **What it means:** the server's log warns that the record blocks have partitions for fewer
+  than 30 days after today. The stored data keeps each read's records in a table split by UTC
+  day, and each upgrade makes the days from today through 90 ahead. When today's is missing,
+  the server is not ready: no read can be stored.
+- **First checks:** `fcon db status`; when the last upgrade ran.
+- **What to do:** run `fcon db upgrade`, even with no upgrade waiting: it makes the missing
+  days. The warning goes once the days are there.
+
 ### A person says they can't sign in
 
 - **What it means:** usually a mistyped password, or repeated failures being slowed: after 3
@@ -40,6 +50,17 @@ not build the feature. A change that adds an alert adds its entry here (`change-
 
 - **What to do:** on the host, `fcon users add <name> --admin` makes another administrator; the
   command asks for the password.
+
+### An operator's value is for a name the code no longer has
+
+- **What it means:** a new package version no longer declares a flow, dataset or route that an
+  operator had set a value for. The value is kept, never dropped, and does nothing until a later
+  version declares that name again. Recording the version printed a warning, and the server's
+  log has a `fcon.catalog` warning naming it.
+- **First checks:** `fcon settings list` shows every operator value, flagged "no longer in the
+  code"; ask the package's developer whether the name was renamed without `renamed_from`.
+- **What to do:** if the name was renamed, set the value again on the new name; then, or if the
+  name is gone for good, `fcon settings clear <name> <setting> --reason "..."`.
 
 ## Alerts
 

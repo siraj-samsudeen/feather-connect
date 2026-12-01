@@ -1,0 +1,203 @@
+"""The in-memory engine's delivery and its run (engine/delivering.py, engine/engine.py, engine/context.py).
+
+Complete blocks, skipped deletes, the last try, unclassified errors, settings in `ctx`, connectors replaced by name.
+"""
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import ClassVar
+
+import pytest
+
+import fcon_sdk as fc
+from fcon_sdk.connectors import Deletes
+from fcon_sdk.engine import ControlledClock, EngineSettings, MemoryEngine, RetryPolicy, RunResult
+from fcon_sdk.testing import Faults, MemoryDestination, MemorySource
+
+START = datetime(2026, 11, 30, 9, 0, tzinfo=UTC)
+
+
+def _order(order_id: int, *, shop: int = 1, updated_at: int = 1) -> dict[str, object]:
+    return {"order_id": order_id, "total": Decimal("12.00"), "updated_at": updated_at, "shop": shop}
+
+
+def _source() -> MemorySource:
+    return MemorySource([_order(1001), _order(1002)], key="order_id", cursor="updated_at")
+
+
+def _flow(source: fc.Source, *to: fc.Route | fc.Destination, partition: fc.ByValue | None = None) -> fc.Flow:
+    orders = fc.Dataset("orders", source=source, key="order_id", change=fc.Cursor("updated_at"), partition=partition)
+    return fc.Flow("orders-sync", orders, to=list(to) or [MemoryDestination("dw")])
+
+
+def _sent(result: RunResult, route: str = "dw") -> list[tuple[str, str]]:
+    return [(change.op, change.key) for change in result.received(route)]
+
+
+class KeepsDeletes(MemoryDestination):
+    """A destination that never applies a delete."""
+
+    deletes: ClassVar[Deletes] = "skip"
+
+
+class Slices(MemoryDestination):
+    """A destination that replaces a slice whole, keeping each block it got."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.kinds: list[str] = []
+
+    def write(self, ctx: fc.Context, block: fc.ChangeBlock) -> fc.Outcomes:
+        self.kinds.append(block.kind)
+        self.records.clear()  # the test's flow has one slice
+        return super().write(ctx, block)
+
+
+class CrmSettings(fc.Settings):
+    """The settings of the test's CRM."""
+
+    batch_size: int = 500
+
+
+class Crm(MemoryDestination):
+    """A destination that notes its batch size and the time it wrote."""
+
+    settings: ClassVar[type[fc.Settings] | None] = CrmSettings
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.seen: list[tuple[object, datetime]] = []
+
+    def write(self, ctx: fc.Context, block: fc.ChangeBlock) -> fc.Outcomes:
+        self.seen.append((getattr(ctx.settings, "batch_size", None), ctx.clock()))
+        return super().write(ctx, block)
+
+
+class Flaky(MemoryDestination):
+    """A destination whose first write raises an error it does not classify."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.writes = 0
+
+    def write(self, ctx: fc.Context, block: fc.ChangeBlock) -> fc.Outcomes:
+        self.writes += 1
+        if self.writes == 1:
+            raise ConnectionResetError("the connection was reset")
+        return super().write(ctx, block)
+
+
+def test_a_replace_slice_route_gets_the_slices_complete_records_and_no_deletes() -> None:
+    source, slices, engine = _source(), Slices("dw"), MemoryEngine(ControlledClock())
+    flow = _flow(source, fc.Route(Slices("dw"), write_mode="replace_slice"))
+    engine.run(flow, destinations={"dw": slices})
+    source.put(_order(1001, updated_at=2) | {"total": Decimal("13.00")})
+    source.delete("1002")
+    result = engine.run(flow, destinations={"dw": slices})
+    assert (_sent(result), slices.kinds) == ([("upsert", "1001")], ["complete", "complete"])
+
+
+def test_a_replace_slice_route_gets_one_empty_block_when_its_slice_is_emptied() -> None:
+    source = MemorySource([_order(1001)], key="order_id", cursor="updated_at")
+    slices, engine = Slices("dw"), MemoryEngine(ControlledClock())
+    flow = _flow(source, fc.Route(Slices("dw"), write_mode="replace_slice"))
+    engine.run(flow, destinations={"dw": slices})
+    source.delete("1001")
+    engine.run(flow, destinations={"dw": slices})
+    assert (slices.kinds, slices.records) == (["complete", "complete"], {})
+
+
+def test_a_destination_that_skips_deletes_gets_none_and_the_ledger_says_so() -> None:
+    source, dw, engine = _source(), KeepsDeletes("dw"), MemoryEngine(ControlledClock())
+    flow = _flow(source, KeepsDeletes("dw"))
+    engine.run(flow, destinations={"dw": dw})
+    source.delete("1002")
+    result = engine.run(flow, destinations={"dw": dw})
+    assert _sent(result) == []
+    assert [(each.key, each.status, each.reason) for each in result.ledger("dw")] == [
+        ("1002", "skipped", "the destination skips deletes")
+    ]
+
+
+def test_the_last_try_fails_the_delivery_and_says_how_many_tries() -> None:
+    clock = ControlledClock(START)
+    engine = MemoryEngine(clock, EngineSettings(retry=RetryPolicy(tries=3)))
+    result = engine.run(_flow(_source()), destinations={"dw": MemoryDestination("dw", Faults(retries=5))})
+    delivery = result.deliveries("dw")[0]
+    assert (delivery.state, delivery.reason) == ("failed", "gave up after 3 tries: the destination asked to try again")
+    assert clock.waited == timedelta(minutes=1 + 2)
+
+
+def test_a_destinations_own_wait_is_capped() -> None:
+    clock = ControlledClock(START)
+    dw = MemoryDestination("dw", Faults(retries=1, retry_after=timedelta(days=1)))
+    MemoryEngine(clock).run(_flow(_source()), destinations={"dw": dw})
+    assert clock.waited == timedelta(hours=1)
+
+
+def test_an_unclassified_error_is_tried_again_after_the_growing_wait() -> None:
+    clock, flaky = ControlledClock(START), Flaky("dw")
+    result = MemoryEngine(clock).run(_flow(_source()), destinations={"dw": flaky})
+    assert _sent(result) == [("upsert", "1001"), ("upsert", "1002")]
+    assert result.ledger("dw")[0].reason == "ConnectionResetError: the connection was reset"
+    assert clock.waited == timedelta(minutes=1)
+
+
+def test_a_connector_gets_its_settings_and_the_runs_clock() -> None:
+    crm = Crm("crm")
+    engine = MemoryEngine(ControlledClock(START), EngineSettings(values={"crm": {"batch_size": 50}}))
+    engine.run(_flow(_source(), Crm("crm")), destinations={"crm": crm})
+    assert crm.seen == [(50, START)]
+
+
+def test_the_ledger_carries_the_engines_tenant() -> None:
+    engine = MemoryEngine(ControlledClock(), EngineSettings(tenant="tenant-7"))
+    result = engine.run(_flow(_source()))
+    assert {each.tenant for each in result.ledger("dw")} == {"tenant-7"}
+    assert engine.store.tenant == "tenant-7"
+
+
+def test_an_engine_made_without_a_clock_runs_on_the_real_time() -> None:
+    before = datetime.now(UTC)
+    assert MemoryEngine().clock.now() >= before
+
+
+def test_a_connector_for_a_dataset_or_a_route_the_flow_lacks_is_refused() -> None:
+    engine, flow = MemoryEngine(ControlledClock()), _flow(_source())
+    with pytest.raises(fc.FlowCodeError) as dataset:
+        engine.run(flow, sources={"customers": _source()})
+    with pytest.raises(fc.FlowCodeError) as route:
+        engine.run(flow, destinations={"crm": MemoryDestination("crm")})
+    assert (dataset.value.code, dataset.value.message) == (
+        "no-such-dataset",
+        "the flow has no dataset customers to give a source",
+    )
+    assert (route.value.code, route.value.fix) == ("no-such-route", "Use one of: dw.")
+
+
+def test_each_route_has_its_own_result() -> None:
+    flow = _flow(_source(), MemoryDestination("dw"), MemoryDestination("crm", Faults(fail="down")))
+    result = MemoryEngine(ControlledClock()).run(flow)
+    assert (len(_sent(result, "dw")), _sent(result, "crm"), _sent(result, "nowhere")) == (2, [], [])
+    assert (result.holds("dw"), result.ledger("nowhere"), result.deliveries("nowhere")) == ([], [], [])
+
+
+class NeedsToken(fc.Settings):
+    """Settings with a secret that has no value."""
+
+    token: fc.Secret = fc.Secret("crm_token")
+
+
+class LockedCrm(MemoryDestination):
+    """A destination whose settings need a secret."""
+
+    settings: ClassVar[type[fc.Settings] | None] = NeedsToken
+
+
+def test_a_destinations_settings_error_stops_the_run_before_anything_is_read() -> None:
+    source, dw, engine = _source(), MemoryDestination("dw"), MemoryEngine(ControlledClock())
+    flow = _flow(source, LockedCrm("crm"), MemoryDestination("dw"))
+    with pytest.raises(fc.FlowCodeError):
+        engine.run(flow, destinations={"dw": dw})
+    fixed = _flow(source, MemoryDestination("crm"), MemoryDestination("dw"))
+    assert _sent(engine.run(fixed, destinations={"dw": dw})) == [("upsert", "1001"), ("upsert", "1002")]

@@ -1,0 +1,590 @@
+"""Reading records into a dataset and sealing the read (stored-versions, design decisions 1, 3, 6, 6a and 7).
+
+A read writes its candidates block by block; sealing compares them again with record state, writes
+the changes set-based, numbers the version in its slice and gives the commit number last.
+"""
+
+import logging
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import LiteralString
+from uuid import UUID
+
+import pytest
+
+from fcon_sdk.core.fingerprints import fingerprint
+from fcon_sdk.core.partitions import Field, Scheme, Values
+from fcon_server.data import sealing
+from fcon_server.data.blocks import decode_records
+from fcon_server.data.reading import ReadSettings, start_read
+from fcon_server.data.sealing import SliceResult
+from fcon_server.data.versions import Counts, Dataset, EmptySliceError
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import Store
+
+pytestmark = pytest.mark.database
+
+BY_SHOP_AND_DAY = Scheme((Field("shop", "value", "shop"), Field("day", "day", "ordered_at")))
+SHOP_12_ON_18_OCT: Values = {"shop": 12, "day": "2026-10-18"}
+
+
+def an_order(order_id: int, amount: str = "10.00", day: str = "2026-10-18") -> dict[str, object]:
+    return {"order_id": order_id, "shop": 12, "ordered_at": f"{day}T09:30:00+00:00", "amount": Decimal(amount)}
+
+
+def orders(*, allows_empty: bool = False) -> Dataset:
+    return Dataset(id=new_id(), key_field="order_id", scheme=BY_SHOP_AND_DAY, allows_empty=allows_empty)
+
+
+def read_once(
+    store: Store,
+    tenant: Context,
+    dataset: Dataset,
+    records: list[dict[str, object]],
+    slices: list[Values] | None = None,
+) -> list[SliceResult]:
+    read = start_read(store, tenant, dataset, slices)
+    read.add(records)
+    return read.seal()
+
+
+def three_orders(store: Store, tenant: Context, dataset: Dataset) -> None:
+    read_once(store, tenant, dataset, [an_order(1001), an_order(1002), an_order(1003)])
+
+
+@dataclass(frozen=True)
+class StateRow:
+    key: str
+    partition_id: UUID
+    is_present: bool
+    fingerprint: bytes
+
+
+def record_states(store: Store, tenant: Context, dataset: Dataset) -> list[StateRow]:
+    with store.transaction(tenant) as tx:
+        return tx.fetch_all(
+            StateRow,
+            "SELECT key, partition_id, is_present, fingerprint FROM fcon.record_state"
+            " WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s ORDER BY key",
+            {"dataset_id": dataset.id},
+        )
+
+
+def state_fingerprint(store: Store, tenant: Context, dataset: Dataset, key: str) -> bytes | None:
+    found = [row.fingerprint for row in record_states(store, tenant, dataset) if row.key == key]
+    return found[0] if found else None
+
+
+@dataclass(frozen=True)
+class Block:
+    kind: str
+    row_count: int
+    left_out_rows: list[int]
+    data: bytes
+
+
+def blocks_of(store: Store, tenant: Context, version_id: UUID | None) -> list[Block]:
+    with store.transaction(tenant) as tx:
+        return tx.fetch_all(
+            Block,
+            "SELECT kind, row_count, left_out_rows, data FROM fcon.record_block"
+            " WHERE tenant_id = %(tenant_id)s AND version_id = %(version_id)s ORDER BY number, kind",
+            {"version_id": version_id},
+        )
+
+
+@dataclass(frozen=True)
+class Count:
+    count: int
+
+
+def count(store: Store, tenant: Context, query: LiteralString, params: dict[str, object]) -> int:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(Count, query, params)
+    assert row is not None
+    return row.count
+
+
+def versions_of_dataset(store: Store, tenant: Context, dataset: Dataset) -> int:
+    return count(
+        store,
+        tenant,
+        "SELECT count(*) FROM fcon.version WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s",
+        {"dataset_id": dataset.id},
+    )
+
+
+def audit_count(store: Store, tenant: Context, table_name: str, row_key: str = "", state: str = "") -> int:
+    """Audit records of the table; of one row moved to one state when those are given."""
+    return count(
+        store,
+        tenant,
+        "SELECT count(*) FROM fcon.audit WHERE tenant_id = %(tenant_id)s AND table_name = %(table_name)s"
+        " AND (%(row_key)s = '' OR row_key = %(row_key)s) AND (%(state)s = '' OR after ->> 'state' = %(state)s)",
+        {"table_name": table_name, "row_key": row_key, "state": state},
+    )
+
+
+@dataclass(frozen=True)
+class Position:
+    position: object
+    last_commit_number: int
+
+
+def progress(store: Store, tenant: Context, dataset: Dataset) -> Position | None:
+    with store.transaction(tenant) as tx:
+        return tx.fetch_one(
+            Position,
+            "SELECT position, last_commit_number FROM fcon.dataset_progress"
+            " WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s",
+            {"dataset_id": dataset.id},
+        )
+
+
+# -- versions and counts ---------------------------------------------------------------------------
+
+
+def test_the_first_read_of_a_slice_adds_every_record(store: Store, tenant: Context):
+    dataset = orders()
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001), an_order(1002), an_order(1003)])
+
+    assert (result.name, result.number, result.counts) == (
+        "Shop 12 · 18 Oct 2026",
+        1,
+        Counts(records_read=3, added=3, changed=0, deleted=0, unchanged=0),
+    )
+
+
+def test_a_read_again_keeps_only_the_changed_record(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001), an_order(1002, "12.00"), an_order(1003)])
+
+    assert (result.number, result.counts) == (2, Counts(records_read=3, added=0, changed=1, deleted=0, unchanged=2))
+
+
+def test_a_version_holds_its_changed_records_only(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001), an_order(1002, "12.00"), an_order(1003)])
+
+    [block] = blocks_of(store, tenant, result.version_id)
+    assert [record.fields["order_id"] for record in decode_records(block.data)] == [1002]
+
+
+def test_a_read_that_changes_nothing_stores_no_version(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001), an_order(1002), an_order(1003)])
+
+    assert (result.number, result.counts, versions_of_dataset(store, tenant, dataset)) == (
+        None,
+        Counts(records_read=3, unchanged=3),
+        1,
+    )
+
+
+def test_each_seal_with_changes_takes_the_datasets_next_commit_number(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1004, day="2026-10-19")])
+
+    assert (result.name, result.number, result.commit_number) == ("Shop 12 · 19 Oct 2026", 1, 2)
+
+
+def test_a_seal_that_changes_nothing_takes_no_commit_number(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+    read_once(store, tenant, dataset, [an_order(1001)])
+
+    [result] = read_once(store, tenant, dataset, [an_order(1004)])
+
+    assert result.commit_number == 2
+
+
+# -- the last copy ---------------------------------------------------------------------------------
+
+
+def test_the_last_copy_of_a_record_in_one_read_counts(store: Store, tenant: Context):
+    dataset = orders()
+
+    read_once(store, tenant, dataset, [an_order(1001, "10.00"), an_order(1001, "12.00")])
+
+    assert state_fingerprint(store, tenant, dataset, "1001") == fingerprint(an_order(1001, "12.00"))
+
+
+def test_the_last_copy_counts_across_blocks(store: Store, tenant: Context):
+    dataset = orders()
+    read = start_read(store, tenant, dataset, settings=ReadSettings(block_size=1))
+    read.add([an_order(1001, "10.00"), an_order(1001, "12.00")])
+    read.seal()
+
+    assert state_fingerprint(store, tenant, dataset, "1001") == fingerprint(an_order(1001, "12.00"))
+
+
+def test_an_earlier_copy_is_left_out_of_its_block(store: Store, tenant: Context):
+    dataset = orders()
+    read = start_read(store, tenant, dataset, settings=ReadSettings(block_size=1))
+    read.add([an_order(1001, "10.00"), an_order(1001, "12.00")])
+    [result] = read.seal()
+
+    assert [block.left_out_rows for block in blocks_of(store, tenant, result.version_id)] == [[0], []]
+
+
+def test_a_key_once_a_candidate_stays_one_when_a_later_copy_matches_its_state(store: Store, tenant: Context):
+    dataset = orders()
+    read_once(store, tenant, dataset, [an_order(1001, "10.00")])
+    read = start_read(store, tenant, dataset, settings=ReadSettings(block_size=1))
+    read.add([an_order(1001, "12.00"), an_order(1001, "10.00")])
+
+    read.seal()
+
+    assert state_fingerprint(store, tenant, dataset, "1001") == fingerprint(an_order(1001, "10.00"))
+
+
+def test_a_last_copy_that_state_matches_at_sealing_counts_unchanged(store: Store, tenant: Context):
+    dataset = orders()
+    read_once(store, tenant, dataset, [an_order(1001, "10.00")])
+    read = start_read(store, tenant, dataset, settings=ReadSettings(block_size=1))
+    read.add([an_order(1001, "12.00"), an_order(1001, "10.00")])
+
+    [result] = read.seal()
+
+    assert result.counts == Counts(records_read=2, unchanged=1)
+
+
+# -- fingerprints ----------------------------------------------------------------------------------
+
+
+def test_a_field_outside_the_declared_shape_changes_nothing(store: Store, tenant: Context):
+    dataset = Dataset(id=new_id(), key_field="order_id", scheme=BY_SHOP_AND_DAY, shape=("order_id", "amount"))
+    read_once(store, tenant, dataset, [an_order(1001)])
+
+    [result] = read_once(store, tenant, dataset, [{**an_order(1001), "note": "gift"}])
+
+    assert result.counts == Counts(records_read=1, unchanged=1)
+
+
+def test_a_record_read_back_beside_one_with_more_fields_keeps_its_fingerprint(store: Store, tenant: Context):
+    """Its block has a column for the other's field, so the record reads back with a null there."""
+    dataset = orders()
+    read_once(store, tenant, dataset, [an_order(1001), {**an_order(1002), "note": "gift"}])
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001)])
+
+    assert result.counts == Counts(records_read=1, unchanged=1)
+
+
+def test_a_decimal_read_back_from_its_block_keeps_its_fingerprint(store: Store, tenant: Context):
+    dataset = orders()
+    read_once(store, tenant, dataset, [{**an_order(1001), "amount": Decimal("12.50")}])
+
+    assert state_fingerprint(store, tenant, dataset, "1001") == fingerprint(
+        {**an_order(1001), "amount": Decimal("12.50")}
+    )
+
+
+# -- deletes ---------------------------------------------------------------------------------------
+
+
+def test_a_complete_read_deletes_the_records_it_no_longer_returns(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001), an_order(1002)], [SHOP_12_ON_18_OCT])
+
+    assert (result.kind, result.counts) == ("complete", Counts(records_read=2, deleted=1, unchanged=2))
+
+
+def test_a_deleted_record_is_removed_from_record_state(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    read_once(store, tenant, dataset, [an_order(1001), an_order(1002)], [SHOP_12_ON_18_OCT])
+
+    assert [(row.key, row.is_present) for row in record_states(store, tenant, dataset)] == [
+        ("1001", True),
+        ("1002", True),
+        ("1003", False),
+    ]
+
+
+def test_a_delete_is_kept_as_a_delete_record_in_the_version(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001), an_order(1002)], [SHOP_12_ON_18_OCT])
+
+    blocks = [block for block in blocks_of(store, tenant, result.version_id) if block.kind == "records"]
+    records = [record for block in blocks for record in decode_records(block.data)]
+    assert [(record.fields, record.is_deleted) for record in records] == [({"order_id": "1003"}, True)]
+
+
+def test_a_complete_read_keeps_the_list_of_keys_it_read(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001), an_order(1002)], [SHOP_12_ON_18_OCT])
+
+    assert [(block.kind, block.row_count) for block in blocks_of(store, tenant, result.version_id)] == [
+        ("keys", 2),
+        ("records", 1),
+    ]
+
+
+def test_a_changes_only_read_deletes_nothing(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1001, "12.00")])
+
+    assert result.counts == Counts(records_read=1, changed=1)
+
+
+def test_a_removed_record_read_again_is_added(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+    read_once(store, tenant, dataset, [an_order(1001), an_order(1002)], [SHOP_12_ON_18_OCT])
+
+    [result] = read_once(store, tenant, dataset, [an_order(1003)])
+
+    assert result.counts == Counts(records_read=1, added=1)
+
+
+def test_an_empty_complete_read_is_refused_naming_the_slice(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+    read = start_read(store, tenant, dataset, [SHOP_12_ON_18_OCT])
+
+    with pytest.raises(EmptySliceError) as refused:
+        read.seal()
+
+    assert refused.value.slice_name == "Shop 12 · 18 Oct 2026"
+
+
+def test_a_refused_empty_read_deletes_nothing(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+    read = start_read(store, tenant, dataset, [SHOP_12_ON_18_OCT])
+
+    with pytest.raises(EmptySliceError):
+        read.seal()
+
+    assert all(row.is_present for row in record_states(store, tenant, dataset))
+
+
+def test_a_dataset_that_allows_an_empty_slice_is_emptied(store: Store, tenant: Context):
+    dataset = orders(allows_empty=True)
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [], [SHOP_12_ON_18_OCT])
+
+    assert result.counts == Counts(deleted=3)
+
+
+def test_a_record_moved_between_two_slices_of_one_complete_read_is_not_deleted(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+    slices = [SHOP_12_ON_18_OCT, {"shop": 12, "day": "2026-10-19"}]
+    records = [an_order(1001), an_order(1002), an_order(1003, day="2026-10-19")]
+
+    results = read_once(store, tenant, dataset, records, slices)
+
+    assert sorted((result.name, result.counts) for result in results) == [
+        ("Shop 12 · 18 Oct 2026", Counts(records_read=2, unchanged=2)),
+        ("Shop 12 · 19 Oct 2026", Counts(records_read=1, changed=1)),
+    ]
+
+
+# -- positions -------------------------------------------------------------------------------------
+
+
+def test_a_seal_moves_the_dataset_position(store: Store, tenant: Context):
+    dataset = orders()
+    read = start_read(store, tenant, dataset)
+    read.add([an_order(1001)])
+
+    read.seal(position={"changed_since": "2026-10-18T10:00:00Z"})
+
+    assert progress(store, tenant, dataset) == Position({"changed_since": "2026-10-18T10:00:00Z"}, 1)
+
+
+def test_a_seal_that_changes_nothing_still_moves_the_position(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+    read = start_read(store, tenant, dataset)
+    read.add([an_order(1001)])
+
+    read.seal(position={"changed_since": "2026-10-18T11:00:00Z"})
+
+    assert progress(store, tenant, dataset) == Position({"changed_since": "2026-10-18T11:00:00Z"}, 1)
+
+
+def test_a_seal_without_a_position_takes_the_last_blocks(store: Store, tenant: Context):
+    dataset = orders()
+    read = start_read(store, tenant, dataset)
+    read.add_block([an_order(1001)], position={"changed_since": "2026-10-18T12:00:00Z"})
+
+    read.seal()
+
+    assert progress(store, tenant, dataset) == Position({"changed_since": "2026-10-18T12:00:00Z"}, 1)
+
+
+def test_a_read_with_nothing_open_seals_nothing(store: Store, tenant: Context):
+    assert start_read(store, tenant, orders()).seal() == []
+
+
+# -- a changes-only read seals as it goes (decision 6a) --------------------------------------------
+
+
+def test_a_changes_only_read_seals_each_time_its_candidates_reach_the_limit(store: Store, tenant: Context):
+    dataset = orders()
+    read = start_read(store, tenant, dataset, settings=ReadSettings(block_size=1, seal_every=2))
+    read.add([an_order(1001), an_order(1002), an_order(1003)])
+
+    results = read.seal()
+
+    assert [(result.number, result.commit_number, result.counts.added) for result in results] == [(1, 1, 2), (2, 2, 1)]
+
+
+def test_each_seal_of_a_changes_only_read_moves_its_position(store: Store, tenant: Context):
+    dataset = orders()
+    read = start_read(store, tenant, dataset, settings=ReadSettings(seal_every=2))
+    read.add_block([an_order(1001), an_order(1002)], position={"changed_since": "2026-10-18T10:00:00Z"})
+
+    assert progress(store, tenant, dataset) == Position({"changed_since": "2026-10-18T10:00:00Z"}, 1)
+
+
+def test_a_complete_read_is_never_cut(store: Store, tenant: Context):
+    dataset = orders()
+    read = start_read(store, tenant, dataset, [SHOP_12_ON_18_OCT], ReadSettings(block_size=1, seal_every=1))
+    read.add([an_order(1001), an_order(1002)])
+
+    assert [result.counts.added for result in read.seal()] == [2]
+
+
+# -- audit and log ---------------------------------------------------------------------------------
+
+
+def test_a_sealed_version_has_one_audit_record_of_its_seal(store: Store, tenant: Context):
+    [result] = read_once(store, tenant, orders(), [an_order(1001), an_order(1002)])
+
+    assert audit_count(store, tenant, "fcon.version", str(result.version_id), "sealed") == 1
+
+
+def test_record_state_is_written_with_no_audit_record(store: Store, tenant: Context):
+    read_once(store, tenant, orders(), [an_order(1001), an_order(1002)])
+
+    assert audit_count(store, tenant, "fcon.record_state") == 0
+
+
+def test_a_seal_is_logged_with_its_counts(store: Store, tenant: Context, caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.INFO, logger="fcon.data"):
+        read_once(store, tenant, orders(), [an_order(1001)])
+
+    assert "1 read, 1 added, 0 changed, 0 deleted, 0 unchanged" in caplog.records[-1].getMessage()
+
+
+def test_a_seal_log_line_never_names_a_record_key(store: Store, tenant: Context, caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.INFO, logger="fcon.data"):
+        read_once(store, tenant, orders(), [an_order(98765)])
+
+    assert "98765" not in caplog.records[-1].getMessage()
+
+
+def test_a_seal_over_ten_seconds_is_a_warning(
+    store: Store, tenant: Context, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    moments = iter([0.0, 10.5])
+    monkeypatch.setattr(sealing, "_timer", lambda: next(moments))
+    with caplog.at_level(logging.INFO, logger="fcon.data"):
+        read_once(store, tenant, orders(), [an_order(1001)])
+
+    assert caplog.records[-1].levelno == logging.WARNING
+
+
+# -- moves (decision 8) ----------------------------------------------------------------------------
+
+
+def first_read_of_three(store: Store, tenant: Context, dataset: Dataset) -> UUID:
+    [result] = read_once(store, tenant, dataset, [an_order(1001), an_order(1002), an_order(1003)])
+    return result.partition_id
+
+
+def test_a_record_read_in_another_slice_is_a_change_there(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1002, day="2026-10-19")])
+
+    assert (result.name, result.number, result.counts) == (
+        "Shop 12 · 19 Oct 2026",
+        1,
+        Counts(records_read=1, changed=1),
+    )
+
+
+def test_the_slice_a_record_left_gets_no_version(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    read_once(store, tenant, dataset, [an_order(1002, day="2026-10-19")])
+
+    assert versions_of_dataset(store, tenant, dataset) == 2
+
+
+def test_a_moved_records_state_is_in_its_new_slice(store: Store, tenant: Context):
+    dataset = orders()
+    three_orders(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1002, day="2026-10-19")])
+
+    assert [row.partition_id for row in record_states(store, tenant, dataset) if row.key == "1002"] == [
+        result.partition_id
+    ]
+
+
+def test_a_moved_record_says_the_slice_it_left_in_its_block(store: Store, tenant: Context):
+    dataset = orders()
+    old_slice = first_read_of_three(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1002, day="2026-10-19")])
+
+    [block] = blocks_of(store, tenant, result.version_id)
+    assert [record.moved_from for record in decode_records(block.data)] == [old_slice]
+
+
+@dataclass(frozen=True)
+class MovedFrom:
+    moved_from_partition_ids: list[UUID]
+
+
+def test_a_version_lists_the_slices_its_records_moved_from(store: Store, tenant: Context):
+    dataset = orders()
+    old_slice = first_read_of_three(store, tenant, dataset)
+
+    [result] = read_once(store, tenant, dataset, [an_order(1002, day="2026-10-19")])
+
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            MovedFrom,
+            "SELECT moved_from_partition_ids FROM fcon.version WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": result.version_id},
+        )
+    assert row is not None
+    assert row.moved_from_partition_ids == [old_slice]
+
+
+def test_a_record_new_to_the_dataset_moved_from_nowhere(store: Store, tenant: Context):
+    dataset = orders()
+
+    [result] = read_once(store, tenant, dataset, [an_order(1002)])
+
+    [block] = blocks_of(store, tenant, result.version_id)
+    assert [record.moved_from for record in decode_records(block.data)] == [None]

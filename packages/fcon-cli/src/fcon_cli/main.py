@@ -1,6 +1,8 @@
 """The `fcon` command.
 
-Every problem it stops for is said through the error helper (fcon_cli.problems) on stderr, with exit code 2.
+The operator commands (`server`, `db`, `users`, `catalog`, `settings`, `data`) say every problem they stop for
+through the error helper (fcon_cli.problems) on stderr, with exit code 2. The project commands (`new`, `check`, `run`,
+`test`, `build`, fcon_cli.project) print a report of findings, as text or `--json`, and end with 0, 1 or 2.
 """
 
 import argparse
@@ -11,11 +13,15 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
+from fcon_cli import catalog as catalog_commands
+from fcon_cli import data as data_commands
+from fcon_cli import operator_settings as settings_commands
 from fcon_cli import problems
 from fcon_cli import users as user_commands
 from fcon_cli.db import show_status, upgrade_database
 from fcon_cli.logs import configure_logging
 from fcon_cli.problems import ProblemError
+from fcon_cli.project import commands as project_commands
 from fcon_cli.server import run_server
 from fcon_cli.settings import Settings, load_database_settings, load_settings
 from fcon_server.store.clock import Clock, SystemClock
@@ -53,7 +59,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def _parser() -> argparse.ArgumentParser:
-    """The command line's parser: `server`, `db upgrade|status` and `users add|list|disable|enable|set-role`."""
+    """The command line's parser: the operator commands, each with its own commands, and the project commands."""
     parser = Parser(prog="fcon", description="Feather Connect's command line.")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     server = commands.add_parser("server", help="start the server")
@@ -83,7 +89,82 @@ def _parser() -> argparse.ArgumentParser:
     set_role = users_commands.add_parser("set-role", help="give a user another role, from their next page")
     set_role.add_argument("name", help="the user's name")
     set_role.add_argument("role", choices=[r.value for r in Role], help="the new role")
+    catalog = commands.add_parser("catalog", help="record what a package version declares, or list the catalog")
+    catalog_commands_parser = catalog.add_subparsers(dest="catalog_command", required=True, metavar="command")
+    record = catalog_commands_parser.add_parser(
+        "record", help="record the flows, datasets and routes a package version's definitions file declares"
+    )
+    record.add_argument("file", help="the definitions file: JSON in UTF-8, at most 1 MB")
+    catalog_commands_parser.add_parser("list", help="list every flow, dataset and route the code declares now")
+    _add_settings_parser(commands)
+    _add_data_commands(commands)
+    project_commands.add_parsers(commands)
     return parser
+
+
+def _add_settings_parser(commands: Any) -> None:
+    """`fcon settings`: show, set, clear and list the operator's settings of flows, datasets and routes."""
+    settings = commands.add_parser("settings", help="see and change the operator's settings of the catalog")
+    settings_parser = settings.add_subparsers(dest="settings_command", required=True, metavar="command")
+    show = settings_parser.add_parser("show", help="show every setting of a flow, dataset or route, and who set it")
+    show.add_argument("name", help="the flow's, dataset's or route's full name")
+    change = settings_parser.add_parser("set", help="set the operator's value of a setting")
+    change.add_argument("name", help="the flow's, dataset's or route's full name")
+    change.add_argument("setting", help="the setting's name, such as look-back")
+    change.add_argument("value", help="the value, such as 3d")
+    clear = settings_parser.add_parser(
+        "clear", help="clear the operator's value: the code's or the default is in force"
+    )
+    clear.add_argument("name", help="the flow's, dataset's or route's full name")
+    clear.add_argument("setting", help="the setting's name, such as look-back")
+    for each in (change, clear):
+        each.add_argument("--reason", help="why, for the audit log (needed when FCON_PROTECTED is on)")
+    settings_parser.add_parser("list", help="list every value operators have set, flagged when no longer in the code")
+
+
+def _add_data_commands(commands: Any) -> None:
+    """The `fcon data read|versions|record` commands (stored-versions, design decision 12)."""
+    data = commands.add_parser("data", help="read records into a dataset, list its versions, follow a record")
+    data_commands = data.add_subparsers(dest="data_command", required=True, metavar="command")
+    read = data_commands.add_parser("read", help="read a JSON-lines file into the dataset as one read")
+    read.add_argument("dataset", help="the dataset's full name in the catalog")
+    read.add_argument("file", type=Path, help="the records: one JSON object a line")
+    read.add_argument("--key", required=True, help="the field that identifies a record")
+    read.add_argument(
+        "--by", default="", help="the slices, in order: shop, day:ordered_at, month:ordered_at, bucket:32"
+    )
+    read.add_argument("--time-zone", default="UTC", help="the zone days and months are in (default UTC)")
+    read.add_argument("--fields", help="the fields a record's fingerprint covers, comma-separated (default all)")
+    read.add_argument("--complete", action="store_true", help="a complete read of the slices named by --slice")
+    read.add_argument(
+        "--slice", action="append", default=[], help="a slice read in full, such as shop=12,day=2026-10-18"
+    )
+    read.add_argument("--allow-empty", action="store_true", help="a complete read may empty a slice")
+    versions = data_commands.add_parser("versions", help="list the dataset's slices and their versions")
+    versions.add_argument("dataset", help="the dataset's full name in the catalog")
+    versions.add_argument("--records", action="store_true", help="each version's records, under it")
+    record = data_commands.add_parser("record", help="follow one record by its key")
+    record.add_argument("dataset", help="the dataset's full name in the catalog")
+    record.add_argument("key", help="the record's key")
+    record.add_argument("--as-of", type=int, metavar="N", help="the record as it was at commit N")
+
+
+def _data_command(args: argparse.Namespace) -> None:
+    """Run the `fcon data` command in `args` against the database the settings name."""
+    settings = load_database_settings(os.environ, Path.cwd())
+    data_commands.printable(sys.stdout)
+    if args.data_command == "versions":
+        data_commands.versions(settings, args.dataset, sys.stdout, with_records=args.records)
+        return
+    if args.data_command == "record":
+        data_commands.record(settings, args.dataset, args.key, sys.stdout, args.as_of)
+        return
+    fields = tuple(name.strip() for name in args.fields.split(",")) if args.fields else None
+    options = data_commands.ReadOptions(
+        args.dataset, args.file, args.key, args.by, args.time_zone, fields, tuple(args.slice), args.complete,
+        args.allow_empty,
+    )  # fmt: skip
+    data_commands.read(settings, options, sys.stdout)
 
 
 def _users_command(args: argparse.Namespace) -> None:
@@ -103,6 +184,33 @@ def _users_command(args: argparse.Namespace) -> None:
             user_commands.change_role(settings, args.name, Role(args.role), sys.stdout)
 
 
+def _catalog_command(args: argparse.Namespace) -> None:
+    """Run the `fcon catalog` command in `args` against the database the settings name.
+
+    The catalog's log lines (one per recording, a warning per flagged value) go to stderr.
+    """
+    settings = load_database_settings(os.environ, Path.cwd())
+    configure_logging("", sys.stderr)
+    if args.catalog_command == "record":
+        catalog_commands.record_file(settings, args.file, sys.stdout)
+    else:
+        catalog_commands.show_list(settings, sys.stdout)
+
+
+def _settings_command(args: argparse.Namespace) -> None:
+    """Run the `fcon settings` command in `args` against the database the settings name."""
+    settings = load_database_settings(os.environ, Path.cwd())
+    match args.settings_command:
+        case "show":
+            settings_commands.show(settings, args.name, sys.stdout)
+        case "set":
+            settings_commands.set_value(settings, (args.name, args.setting, args.value), args.reason, sys.stdout)
+        case "clear":
+            settings_commands.clear(settings, args.name, args.setting, args.reason, sys.stdout)
+        case _:
+            settings_commands.show_list(settings, sys.stdout)
+
+
 def _database_command(command: str, clock: Clock) -> None:
     """Run `fcon db upgrade`, or `fcon db status` for any other command, against the database the settings name."""
     settings = load_database_settings(os.environ, Path.cwd())
@@ -110,6 +218,24 @@ def _database_command(command: str, clock: Clock) -> None:
         upgrade_database(settings, clock, sys.stdout, sys.stderr)
     else:
         show_status(settings, sys.stdout)
+
+
+def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
+    """Runs `fcon db`, `users`, `data`, `catalog` or `settings`; False for `fcon server`, which `main` starts."""
+    match args.command:
+        case "db":
+            _database_command(args.db_command, clock or SystemClock())
+        case "users":
+            _users_command(args)
+        case "data":
+            _data_command(args)
+        case "catalog":
+            _catalog_command(args)
+        case "settings":
+            _settings_command(args)
+        case _:
+            return False
+    return True
 
 
 def main(
@@ -120,18 +246,23 @@ def main(
     0 when it succeeds, 2 for a problem a person can fix, 1 for a bug, said on stderr with its traceback. `serve`
     starts the server once the settings are read, and `clock` says when upgrades ran (a test gives its own of each).
     """
+    arguments = list(sys.argv[1:] if argv is None else argv)
     try:
-        args = _parser().parse_args(argv)
-        if args.command == "db":
-            _database_command(args.db_command, clock or SystemClock())
-            return 0
-        if args.command == "users":
-            _users_command(args)
+        parser = _parser()
+        args, rest = parser.parse_known_args(arguments)
+        if rest and args.command != "test":  # only `fcon test` passes what it does not know on, to pytest
+            parser.error(f"unrecognized arguments: {' '.join(rest)}")
+        if args.command in project_commands.COMMANDS:
+            return project_commands.run_command(args, rest, cwd=Path.cwd(), environ=os.environ, out=sys.stdout)
+        if _operator_command(args, clock):
             return 0
         settings = load_settings(os.environ, Path.cwd(), host=args.host, port=args.port)
         configure_logging(settings.log_format, sys.stderr)
         serve(settings)
     except ProblemError as err:
+        if "--json" in arguments:  # a project command used wrongly still answers in JSON
+            command = next((each for each in arguments if not each.startswith("-")), "")
+            return project_commands.usage_report(command, err.problem.what.rstrip("."), sys.stdout)
         print(err.problem.text(), file=sys.stderr)
         return PROBLEM_EXIT
     except Exception:  # noqa: BLE001 - any other failure is a bug, said as one

@@ -1,0 +1,241 @@
+"""A dataset's versions: their rows, their states, their blocks, shared by reading and sealing.
+
+Stored-versions design decisions 2 to 5 and § Tables. `reading` opens versions and writes their
+blocks; `sealing` seals them; `listing` shows them. Here: what a read knows of its dataset
+(`Dataset`), a version's row (`VersionRow`) and its counts, the state machine (open → sealed or
+cleaned up; sealed → lost or expired, and nothing else), writing blocks set-based (ADR 0022), the
+errors a command can show, and the check that marks a sealed version lost when one of its blocks is gone.
+"""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from fcon_sdk.core.partitions import Scheme
+from fcon_server.data.partitions import Partition
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.tables import VERSION
+from fcon_server.store.transaction import Store, Transaction
+
+type VersionKind = Literal["complete", "changes_only", "starting"]
+type VersionState = Literal["open", "sealed", "cleaned_up", "lost", "expired"]
+type BlockKind = Literal["records", "keys"]
+
+# The state machine of a version (design point 2): every other move is refused.
+_MOVES: dict[str, frozenset[str]] = {
+    "open": frozenset({"sealed", "cleaned_up"}),
+    "sealed": frozenset({"lost", "expired"}),
+}
+
+
+@dataclass(frozen=True)
+class Dataset:
+    """What a read needs to know of a dataset, from its definition in the catalog.
+
+    `key_field` names the field that identifies a record; `shape`, when declared, the fields its
+    fingerprint covers; `allows_empty`, whether a complete read may empty a slice (R3.9);
+    `package_version_id`, the package version whose code reads it, or None.
+    """
+
+    id: UUID
+    key_field: str
+    scheme: Scheme = field(default_factory=Scheme)
+    shape: tuple[str, ...] | None = None
+    allows_empty: bool = False
+    package_version_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class Counts:
+    """A version's counts: every record read, and how many were added, changed, deleted or unchanged."""
+
+    records_read: int = 0
+    added: int = 0
+    changed: int = 0
+    deleted: int = 0
+    unchanged: int = 0
+
+
+@dataclass(frozen=True)
+class VersionRow:
+    """The columns of a version's row that reading, sealing and listing use."""
+
+    id: UUID
+    partition_id: UUID
+    read_id: UUID
+    kind: VersionKind
+    state: VersionState
+    number: int | None
+    commit_number: int | None
+    records_read: int
+    added: int
+    changed: int
+    deleted: int
+    unchanged: int
+    read_cursor: object
+    position: object
+    block_count: int
+    row_version: int
+
+
+VERSION_COLUMNS = """
+    id, partition_id, read_id, kind, state, number, commit_number, records_read, added, changed, deleted,
+    unchanged, read_cursor, position, block_count, row_version
+"""
+
+
+@dataclass(frozen=True)
+class NewBlock:
+    """A block to write: its version, number in the read, kind, rows, and its Parquet bytes."""
+
+    version_id: UUID
+    number: int
+    kind: BlockKind
+    row_count: int
+    data: bytes
+
+
+class StateMoveError(Exception):
+    """A version asked to move between two states the state machine does not join."""
+
+
+class ReadInProgressError(Exception):
+    """A slice already has an open read; a second is refused at once (design decision 5)."""
+
+    def __init__(self, slice_name: str, version_id: UUID) -> None:
+        super().__init__(f'the slice "{slice_name}" is being read already: open version {version_id}')
+        self.slice_name = slice_name
+        self.version_id = version_id
+
+
+class EmptySliceError(Exception):
+    """A complete read returned nothing for a slice of a dataset that does not allow an empty one (R3.9)."""
+
+    def __init__(self, slice_name: str) -> None:
+        super().__init__(f'the read returned no records for the slice "{slice_name}" and would empty it')
+        self.slice_name = slice_name
+
+
+def move_state(tx: Transaction, version: VersionRow, to: VersionState, values: Mapping[str, object]) -> int:
+    """Moves the version to the state `to` with `values`, through `tx.update` and its audit record.
+
+    Gives the row's new version. Raises `StateMoveError` for a move the state machine does not
+    allow, such as sealed → open or lost → sealed.
+    """
+    if to not in _MOVES.get(version.state, frozenset()):
+        raise StateMoveError(f"a version cannot move from {version.state} to {to}")
+    return tx.update(VERSION, {"id": version.id}, {"state": to, **values}, version.row_version)
+
+
+_BLOCK_ROWS = """
+    CREATE TEMPORARY TABLE IF NOT EXISTS new_block (
+        tenant_id text NOT NULL, id uuid NOT NULL, version_id uuid NOT NULL, number integer NOT NULL,
+        kind text NOT NULL, row_count integer NOT NULL, data bytea NOT NULL
+    ) ON COMMIT DROP
+"""
+_WRITE_BLOCKS = """
+    INSERT INTO fcon.record_block (tenant_id, id, created_at, created_by, version_id, number, kind, row_count, data)
+    SELECT b.tenant_id, b.id, %(stamped_at)s, %(stamped_by)s, b.version_id, b.number, b.kind, b.row_count, b.data
+    FROM pg_temp.new_block b WHERE b.tenant_id = %(tenant_id)s
+"""
+
+
+def write_blocks(tx: Transaction, blocks: Sequence[NewBlock]) -> None:
+    """Writes the blocks set-based, stamped by the clock and the actor, with no audit record each (ADR 0022)."""
+    if not blocks:
+        return
+    tx.execute(_BLOCK_ROWS)
+    rows = [(new_id(), block.version_id, block.number, block.kind, block.row_count, block.data) for block in blocks]
+    tx.copy_rows("new_block", ["id", "version_id", "number", "kind", "row_count", "data"], rows)
+    tx.execute(_WRITE_BLOCKS, tx.stamp())
+    tx.execute("DELETE FROM pg_temp.new_block")
+
+
+@dataclass(frozen=True)
+class StoredBlock:
+    """A block as stored: its id and day, version, number in the read, kind, left-out rows and bytes."""
+
+    id: UUID
+    created_at: datetime
+    version_id: UUID
+    number: int
+    kind: BlockKind
+    left_out_rows: list[int]
+    data: bytes
+
+
+_READ_BLOCKS = """
+    SELECT id, created_at, version_id, number, kind, left_out_rows, data FROM fcon.record_block
+    WHERE tenant_id = %(tenant_id)s AND version_id = ANY(%(version_ids)s)
+    ORDER BY number, version_id, kind
+"""
+
+
+def stored_blocks(tx: Transaction, version_ids: Sequence[UUID]) -> list[StoredBlock]:
+    """The blocks of these versions, in the order the read wrote them."""
+    return tx.fetch_all(StoredBlock, _READ_BLOCKS, {"version_ids": list(version_ids)})
+
+
+def remove_blocks(tx: Transaction, version_ids: Sequence[UUID]) -> None:
+    """Removes every block of these versions: an open read cleaned up, or a version with no changes."""
+    tx.execute(
+        "DELETE FROM fcon.record_block WHERE tenant_id = %(tenant_id)s AND version_id = ANY(%(version_ids)s)",
+        {"version_ids": list(version_ids)},
+    )
+
+
+_OPEN_OF_READ = (
+    "SELECT"
+    + VERSION_COLUMNS
+    + """FROM fcon.version WHERE tenant_id = %(tenant_id)s AND read_id = %(read_id)s AND state = 'open'
+    ORDER BY partition_id"""
+)
+
+
+def open_versions(tx: Transaction, read_id: UUID) -> list[VersionRow]:
+    """The read's open versions, in partition id order."""
+    return tx.fetch_all(VersionRow, _OPEN_OF_READ, {"read_id": read_id})
+
+
+_PARTITIONS = """
+    SELECT id, dataset_id, "values", values_key, starts_at, ends_at, labels, last_version_number, row_version
+    FROM fcon.partition WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s)
+"""
+
+
+def partitions(tx: Transaction, partition_ids: Sequence[UUID]) -> list[Partition]:
+    """The partitions of these ids."""
+    return tx.fetch_all(Partition, _PARTITIONS, {"ids": list(partition_ids)})
+
+
+_FOR_CHECK = "SELECT" + VERSION_COLUMNS + "FROM fcon.version WHERE tenant_id = %(tenant_id)s AND id = %(id)s FOR UPDATE"
+_BLOCKS_THERE = """
+    SELECT count(*) AS count FROM fcon.record_block WHERE tenant_id = %(tenant_id)s AND version_id = %(id)s
+"""
+
+
+@dataclass(frozen=True)
+class _Count:
+    """How many rows a query found."""
+
+    count: int
+
+
+def check_version_blocks(store: Store, context: Context, version_id: UUID) -> bool:
+    """Whether every block of the version is there (its `block_count`); marks it lost when one is not.
+
+    Raises `LookupError` for a version that is not there, and `StateMoveError` when blocks are
+    missing from a version that is not sealed, since only a sealed version can be lost.
+    """
+    with store.transaction(context) as tx:
+        version = tx.fetch_one(VersionRow, _FOR_CHECK, {"id": version_id})
+        if version is None:
+            raise LookupError(f"no version {version_id}")
+        found = tx.fetch_one(_Count, _BLOCKS_THERE, {"id": version_id})
+        if found is not None and found.count == version.block_count:
+            return True
+        move_state(tx, version, "lost", {})
+    return False

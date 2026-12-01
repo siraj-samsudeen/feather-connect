@@ -5,13 +5,24 @@ description = "Feather Connect's flow library: flows that move data from one sou
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "tzdata>=2026.6",
+]
+
+[project.optional-dependencies]
+# The test kit's pytest fixtures (fcon_sdk.testing.plugin, ADR 0026); the engine needs nothing more.
+testing = ["pytest>=9.0"]
 
 [build-system]
-requires = ["uv_build>=0.13,<0.14"]
+requires = ["uv_build>=0.13.8,<0.14"]
 build-backend = "uv_build"
 
 [tool.deptry]
 # Run from this directory: uv run --directory packages/fcon-sdk deptry .
 known_first_party = ["fcon_sdk"]
 extend_exclude = ["tests"]
+
+[tool.deptry.per_rule_ignores]
+# The standard library's zoneinfo reads tzdata's time zones (a partition's days and months), so
+# they resolve on every platform, Windows included; our code never imports it.
+DEP002 = ["tzdata"]

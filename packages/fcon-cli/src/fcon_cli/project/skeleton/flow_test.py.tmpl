@@ -1,0 +1,21 @@
+"""The tests of the flow $flow, with the flow library's test kit: `fcon test` runs them."""
+
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+from $module.$flow_module import flow
+
+
+def test_every_record_reaches_the_destination(fcon_engine):
+    source = MemorySource([{"id": 1, "name": "first"}, {"id": 2, "name": "second"}], key="id")
+    destination = MemoryDestination("$destination")
+    result = fcon_engine.run(flow, sources={"$dataset": source}, destinations={"$destination": destination})
+    assert [change.key for change in result.received("$destination")] == ["1", "2"]
+
+
+def test_a_second_run_sends_only_what_changed(fcon_engine):
+    source = MemorySource([{"id": 1, "name": "first"}, {"id": 2, "name": "second"}], key="id")
+    destination = MemoryDestination("$destination")
+    fcon_engine.run(flow, sources={"$dataset": source}, destinations={"$destination": destination})
+    source.put({"id": 2, "name": "changed"})
+    result = fcon_engine.run(flow, sources={"$dataset": source}, destinations={"$destination": destination})
+    assert [change.key for change in result.received("$destination")] == ["2"]

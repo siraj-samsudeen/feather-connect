@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from fcon_server import database
+from fcon_server.catalog.known_settings import Kind, settings_of
 from fcon_server.database import ICU_COLLATION, DatabaseAddress, DatabaseCheck
 from fcon_server.store.migrate import MigrationStatus
 from fcon_server.users import rules
@@ -18,6 +19,7 @@ SET_THE_ADDRESS = "Set it to your Postgres 18 address: postgresql://user:passwor
 DEFAULT_PORT = 8080
 RUN_UPGRADE = "Run: fcon db upgrade"
 ENOUGH_MONTHS_AHEAD = 3  # fewer audit months after this one: a warning (design decision 4)
+ENOUGH_DAYS_AHEAD = 30  # fewer record-block days after today: a warning (stored-versions, decision 4)
 _NO_STATUS = MigrationStatus(applied=(), waiting=(), newer=(), changed=())
 
 
@@ -108,6 +110,15 @@ def prepare_unknown(text: str) -> Problem:
         Level.ERROR,
         f"FCON_DATABASE_PREPARE is not on or off: {text}.",
         ("Set it to off when a connection pooler sits in front of Postgres; leave it unset otherwise.",),
+    )
+
+
+def protected_unknown(text: str) -> Problem:
+    """The problem when FCON_PROTECTED is neither on nor off."""
+    return Problem(
+        Level.ERROR,
+        f"FCON_PROTECTED is not on or off: {text}.",
+        ("Set it to on where every change of a setting needs a reason; leave it unset otherwise.",),
     )
 
 
@@ -289,6 +300,8 @@ def _not_ready(check: DatabaseCheck) -> tuple[str, tuple[str, ...]]:
             return f"the database is {_upgrades(len(status.waiting))} behind this version.", (RUN_UPGRADE,)
         case database.Problem.AUDIT_MONTH_MISSING:
             return "the audit log has no partition for this month, so no change can be saved.", (RUN_UPGRADE,)
+        case database.Problem.RECORD_DAY_MISSING:
+            return "the record blocks have no partition for today, so no read can be stored.", (RUN_UPGRADE,)
         case _:
             return _unusable(check, "FCON_DATABASE_URL")
 
@@ -332,6 +345,14 @@ def database_notes(check: DatabaseCheck) -> tuple[Problem, ...]:
         months = f"{check.months_ahead} month{'' if check.months_ahead == 1 else 's'}"
         notes.append(
             Problem(Level.WARNING, f"the audit log has partitions for only {months} after this one.", (RUN_UPGRADE,))
+        )
+    if check.days_ahead < ENOUGH_DAYS_AHEAD:
+        notes.append(
+            Problem(
+                Level.WARNING,
+                f"the record blocks have partitions for only {check.days_ahead} days after today.",
+                (RUN_UPGRADE,),
+            )
         )
     return tuple(notes)
 
@@ -414,3 +435,202 @@ def only_administrator(reason: str) -> Problem:
     return Problem(
         Level.ERROR, reason, ("Make another user an administrator: fcon users set-role <name> administrator",)
     )
+
+
+# -- stored data (fcon data) ---------------------------------------------
+
+_JSON_LINES = "Give a JSON-lines file: one JSON object a line, in UTF-8."
+_READ_HELP = "For every option: fcon data read --help"
+
+
+def no_such_dataset(name: str) -> Problem:
+    """The problem when the catalog has no dataset of that full name."""
+    return Problem(Level.ERROR, f"the catalog has no dataset {name}.", ("Check the dataset's full name.",))
+
+
+def no_kept_scheme(name: str) -> Problem:
+    """The problem when no slice of the dataset keeps the key and scheme `fcon data read` keeps."""
+    return Problem(
+        Level.ERROR,
+        f"the dataset {name} keeps no key or scheme from fcon data read.",
+        ("Read it with fcon data read first: that keeps its --key, --by and --time-zone.",),
+    )
+
+
+def kept_scheme_unreadable(name: str, reason: str) -> Problem:
+    """The problem when the scheme kept in the dataset's slices cannot be read; `reason` names the part."""
+    return Problem(
+        Level.ERROR,
+        f"the scheme the dataset {name} keeps cannot be read: {reason}.",
+        ("Check the fcon:by and fcon:time_zone labels of its slices.",),
+    )
+
+
+def scheme_differs(name: str, kept: str, given: str) -> Problem:
+    """The problem when a read names another key or scheme than the one the dataset's slices keep."""
+    return Problem(
+        Level.ERROR,
+        f"the dataset {name} is read with {kept}, not {given}.",
+        ("Read it again with the options it keeps.",),
+    )
+
+
+def file_unreadable(path: str, reason: str) -> Problem:
+    """The problem when the records' file cannot be opened or is not UTF-8 text."""
+    return Problem(Level.ERROR, f"cannot read {path}: {reason}.", (_JSON_LINES,))
+
+
+def line_not_an_object(path: str, number: int) -> Problem:
+    """The problem when a line of the records' file is not one JSON object."""
+    return Problem(Level.ERROR, f"line {number} of {path} is not a JSON object.", (_JSON_LINES,))
+
+
+def record_not_readable(path: str, number: int, reason: str) -> Problem:
+    """The problem when the record on a line lacks its key or a field its slice comes from."""
+    return Problem(
+        Level.ERROR,
+        f"line {number} of {path} cannot be read into the dataset: {reason}.",
+        ("Check the record against --key and --by.",),
+    )
+
+
+def option_not_readable(message: str) -> Problem:
+    """The problem when `--by`, `--time-zone` or `--slice` cannot be read; `message` names the part."""
+    return Problem(Level.ERROR, f"{message}.", (_READ_HELP,))
+
+
+def complete_needs_slices() -> Problem:
+    """The problem when `--complete` names no slice."""
+    return Problem(
+        Level.ERROR,
+        "--complete needs the slices it reads in full.",
+        ("Name each with --slice, such as --slice shop=12,day=2026-10-18",),
+    )
+
+
+def slices_need_complete() -> Problem:
+    """The problem when `--slice` is given without `--complete`."""
+    return Problem(
+        Level.ERROR,
+        "--slice names a slice read in full, so it needs --complete.",
+        ("Add --complete, or leave out --slice for a read of changes only.",),
+    )
+
+
+def slice_read_already(slice_name: str, version_id: object) -> Problem:
+    """The problem when another read of the slice is open (stored-versions, decision 5)."""
+    return Problem(
+        Level.ERROR,
+        f'the slice "{slice_name}" is being read already (open version {version_id}); nothing was stored.',
+        ("Wait for that read to end, then run this one again.",),
+    )
+
+
+def slice_would_be_emptied(slice_name: str) -> Problem:
+    """The problem when a complete read returned nothing for a slice that may not be emptied (R3.9)."""
+    return Problem(
+        Level.ERROR,
+        f'the read returned no records for the slice "{slice_name}", which would empty it; nothing was stored.',
+        ("If the source really has none, read it again with --allow-empty; else check the source.",),
+    )
+
+
+def no_such_record(dataset: str, key: str) -> Problem:
+    """The problem when the dataset never had a record of that key."""
+    return Problem(
+        Level.ERROR,
+        f"the dataset {dataset} has no record {key}.",
+        ("Check the key: the value of the dataset's key field, such as 1002.",),
+    )
+
+
+def record_not_kept(key: str, commit: int, reason: str) -> Problem:
+    """The problem when a record cannot be shown exactly as of a commit; `reason` names what is not kept."""
+    return Problem(
+        Level.ERROR,
+        f"cannot show record {key} as of commit {commit}: {reason}.",
+        ("Pick a commit the dataset has reached and still keeps: fcon data versions <dataset> lists them.",),
+    )
+
+
+# -- the catalog and settings --------------------------------------------
+
+
+def not_definitions_file(file: str, what: str, expected: str) -> Problem:
+    """The problem when `file` is not a package version's definitions: `what` is wrong, `expected` is wanted."""
+    return Problem(Level.ERROR, f"{file} is not a definitions file: {what}.", (expected,))
+
+
+def definitions_file_unreadable(file: str) -> Problem:
+    """The problem when `file` cannot be read at all."""
+    return not_definitions_file(file, "it cannot be read", "Give the path of a definitions file, JSON in UTF-8.")
+
+
+def recorded_with_other_definitions(package: str, version: str) -> Problem:
+    """The problem when a package version is recorded already with other definitions."""
+    return Problem(
+        Level.ERROR,
+        f"{package} {version} is recorded already, with other definitions.",
+        ("A recorded version never changes: give the changed code a new version.",),
+    )
+
+
+def _settings_of(kind: Kind) -> str:
+    """Every setting of `kind`, in the list's order, as a line of what to do."""
+    return f"A {kind}'s settings: {', '.join(setting.name for setting in settings_of(kind))}"
+
+
+def decided_by_code(name: str, kind: Kind, setting: str) -> Problem:
+    """The problem when `setting` of the entry `name` is the code's to decide."""
+    return Problem(
+        Level.ERROR, f"the {setting} of {name} is decided by the code, not by a setting.", (_settings_of(kind),)
+    )
+
+
+def no_such_setting(kind: Kind, setting: str) -> Problem:
+    """The problem when a `kind` has no setting named `setting`."""
+    return Problem(Level.ERROR, f"a {kind} has no setting named {setting}.", (_settings_of(kind),))
+
+
+def bad_setting_value(value: str, setting: str, expected: str) -> Problem:
+    """The problem when `value` is not a value of `setting`; `expected` says what is."""
+    article = "an" if setting[0] in "aeiou" else "a"
+    return Problem(Level.ERROR, f'"{value}" is not {article} {setting}.', (expected,))
+
+
+def kind_changed(reason: str) -> Problem:
+    """The problem when a package version declares a known name as another kind; `reason` says which."""
+    return Problem(Level.ERROR, f"{reason}.", ("A name keeps its kind: give the new one a name of its own.",))
+
+
+def rename_across_kinds(reason: str) -> Problem:
+    """The problem when a package version renames an entry of one kind to a name of another."""
+    return Problem(
+        Level.ERROR,
+        f"{reason}.",
+        ("A rename keeps the kind: give the new one a name of its own, without renamed_from.",),
+    )
+
+
+def flagged_value(name: str, setting: str) -> Problem:
+    """The warning for an operator's value of `name`, which the code no longer has."""
+    return Problem(
+        Level.WARNING,
+        f"the operator's {setting} of {name} is for a name the code no longer has.",
+        (f"Clear it with: fcon settings clear {name} {setting}",),
+    )
+
+
+def no_such_entry(name: str) -> Problem:
+    """The problem when no flow, dataset or route has the name."""
+    return Problem(Level.ERROR, f"no flow, dataset or route is named {name}.", ("fcon catalog list shows the names.",))
+
+
+def not_in_code(reason: str) -> Problem:
+    """The problem when a value is set on an entry the code no longer has; `reason` names it."""
+    return Problem(Level.ERROR, f"{reason}.")
+
+
+def needs_a_reason(reason: str) -> Problem:
+    """The problem when a protected environment refuses a change without a reason; `reason` says which."""
+    return Problem(Level.ERROR, f"{reason}.", ("Say why with --reason.",))

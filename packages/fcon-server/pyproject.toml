@@ -6,6 +6,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
+    "fcon-sdk",
     "fastapi",
     "starlette",
     "psycopg[binary]",
@@ -14,10 +15,15 @@ dependencies = [
     "psycopg-pool>=3.3.3",
     "argon2-cffi>=25.1.0",
     "markupsafe>=3.0.4",
+    "pyarrow>=26.0.1",
+    "tzdata>=2026.6",
 ]
 
+[tool.uv.sources]
+fcon-sdk = { workspace = true }
+
 [build-system]
-requires = ["uv_build>=0.13,<0.14"]
+requires = ["uv_build>=0.13.8,<0.14"]
 build-backend = "uv_build"
 
 [tool.deptry]
@@ -27,7 +33,9 @@ extend_exclude = ["tests"]
 
 [tool.deptry.per_rule_ignores]
 # FastAPI reads form bodies with it; our code never imports it.
-DEP002 = ["python-multipart"]
+# The standard library's zoneinfo reads tzdata's time zones (a setting's time zone,
+# ADR 0019), so they resolve on every platform; our code never imports it.
+DEP002 = ["python-multipart", "tzdata"]
 
 [tool.mutmut]
 # The weekly mutation report (.github/workflows/mutation.yml), run from this

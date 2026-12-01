@@ -1,0 +1,161 @@
+"""Writing a package version's catalog: the definitions file, with each connector's settings schema (spec: flow-library; design decision 2)."""
+
+import json
+from collections.abc import Mapping, Sequence
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import fcon_sdk as fc
+
+
+def catalog(*flows: fc.Flow, datasets: Sequence[fc.Dataset] = ()) -> dict[str, Any]:
+    routes = tuple(route for flow in flows for route in flow.routes)
+    every = tuple(dict.fromkeys((*datasets, *(flow.dataset for flow in flows))))
+    return fc.catalog_definitions(fc.Declarations(flows, every, routes), package="shop-flows", version="1.0")
+
+
+def item(written: dict[str, Any], group: str, name: str) -> dict[str, Any]:
+    return next(each for each in written[group] if each["name"] == name)
+
+
+def test_the_catalog_names_everything_in_the_package(
+    orders: fc.Dataset, warehouse: fc.Destination, crm: fc.Destination
+):
+    written = catalog(fc.Flow("orders-sync", orders, to=[warehouse, crm], schedule="*/15 * * * *"))
+
+    assert (written["package"], written["version"]) == ("shop-flows", "1.0")
+    assert written["flows"] == [
+        {
+            "name": "shop-flows.orders-sync",
+            "dataset": "shop-flows.orders",
+            "routes": ["shop-flows.dw", "shop-flows.crm"],
+            "settings": {"schedule": "*/15 * * * *"},
+        }
+    ]
+    assert [each["name"] for each in written["datasets"]] == ["shop-flows.orders"]
+    assert [each["name"] for each in written["routes"]] == ["shop-flows.dw", "shop-flows.crm"]
+
+
+def test_a_dataset_item_holds_what_the_code_decides(orders: fc.Dataset, crm: fc.Destination):
+    source = type(orders.source)
+    dataset = item(catalog(fc.Flow("orders-sync", orders, to=[crm])), "datasets", "shop-flows.orders")
+
+    assert dataset["source"] == {
+        "class": f"{source.__module__}.ShopDatabase",
+        "described": {"table": "shop.orders"},
+        "settings_schema": None,
+        "implements": [],
+    }
+    assert dataset["key"] == "order_id"
+    assert dataset["partition"] == [{"name": "day", "kind": "day", "source": "created_at", "buckets": 0}]
+    assert dataset["time_zone"] == "UTC"
+    assert dataset["change"] == {"kind": "cursor", "field": "updated_at"}
+    assert dataset["settings"] == {}
+    assert (dataset["shape"], dataset["event_kind"], dataset["partition_labels"]) == (None, None, None)
+    assert "renamed_from" not in dataset
+
+
+def test_a_cursors_overlap_is_the_codes_look_back(shop: fc.Source, crm: fc.Destination):
+    orders = fc.Dataset("orders", shop, key="order_id", change=fc.Cursor("updated_at", overlap=timedelta(hours=1)))
+
+    assert item(catalog(fc.Flow("f", orders, to=[crm])), "datasets", "shop-flows.orders")["settings"] == {
+        "look-back": "1h"
+    }
+
+
+def test_a_route_item_holds_its_destination_with_its_settings_schema(orders: fc.Dataset, crm: fc.Destination):
+    route = item(catalog(fc.Flow("orders-sync", orders, to=[crm])), "routes", "shop-flows.crm")
+
+    destination = route["destination"]
+    assert destination["class"] == f"{type(crm).__module__}.Crm"
+    assert destination["repeat_safe"] == "idempotency_key"
+    assert (destination["deletes"], destination["key_memory"]) == ("apply", None)
+    properties = destination["settings_schema"]["properties"]
+    assert properties["batch_size"] == {"type": "integer", "default": 500}
+    assert properties["token"] == {"type": "string", "writeOnly": True, "x-fcon-secret": "crm_token"}
+    assert (route["flow"], route["dataset"], route["write_mode"]) == (
+        "shop-flows.orders-sync",
+        "shop-flows.orders",
+        "upsert",
+    )
+    assert (route["parent"], route["priority"], route["dedupe_key"], route["transforms"]) == (None, None, None, [])
+    assert "renamed_from" not in route
+
+
+class Remembering(fc.Destination):
+    """A destination that remembers an idempotency key for a day."""
+
+    repeat_safe = "idempotency_key"
+    key_memory = timedelta(days=1)
+
+    def write_each(self, ctx: fc.Context, change: fc.Change) -> fc.Outcome:
+        return fc.Outcome("applied")
+
+
+def label_shop(values: Mapping[str, object]) -> dict[str, str]:
+    """A slice's labels from its values."""
+    return {"shop": f"Shop {values.get('shop')}"}
+
+
+def to_api(change: fc.Change, ctx: fc.Context) -> fc.Change:
+    """A route transform that changes nothing."""
+    return change
+
+
+def test_renames_parents_transforms_and_a_key_memory_are_written(shop: fc.Source, warehouse: fc.Destination):
+    orders = fc.Dataset("sales", shop, key="order_id", change=fc.Full(), renamed_from="orders", shape={"order_id": int})
+    lines = fc.Dataset("lines", shop, key="line_id", change=fc.Full(), partition_labels=label_shop)
+    parent = fc.ParentRoute(orders, "dw", "order_id")
+    child = fc.Route(Remembering("api"), name="lines-api", parent=parent, priority=2, renamed_from="lines-crm")
+    child.transform(to_api)
+
+    written = catalog(fc.Flow("sales-sync", orders, to=[warehouse]), fc.Flow("lines-sync", lines, to=[child]))
+
+    sales = item(written, "datasets", "shop-flows.sales")
+    assert sales["renamed_from"] == "shop-flows.orders"
+    assert sales["shape"] == {"order_id": {"kind": "integer", "optional": False}}
+    assert item(written, "datasets", "shop-flows.lines")["partition_labels"] == f"{label_shop.__module__}.label_shop"
+    route = item(written, "routes", "shop-flows.lines-api")
+    assert route["renamed_from"] == "shop-flows.lines-crm"
+    assert route["parent"] == {"dataset": "shop-flows.sales", "route": "shop-flows.dw", "link_field": "order_id"}
+    assert route["priority"] == 2
+    assert route["destination"]["key_memory"] == "1d"
+    assert route["transforms"] == [f"{to_api.__module__}.to_api"]
+
+
+def test_a_pushed_dataset_says_whether_its_events_are_full_or_trigger(
+    shop: fc.Source, shop_api: fc.Source, crm: fc.Destination
+):
+    full = fc.Dataset("order-events", shop, key="order_id", change=fc.Events())
+    trigger = fc.Dataset("order-pings", shop_api, key="order_id", change=fc.Events())
+
+    written = catalog(fc.Flow("f", full, to=[crm]), datasets=[trigger])
+
+    assert item(written, "datasets", "shop-flows.order-events")["event_kind"] == "full"
+    assert item(written, "datasets", "shop-flows.order-pings")["event_kind"] == "trigger"
+    assert item(written, "datasets", "shop-flows.order-pings")["source"]["implements"] == ["fetch"]
+
+
+def test_a_flow_without_a_schedule_gives_no_settings(orders: fc.Dataset, crm: fc.Destination):
+    assert catalog(fc.Flow("f", orders, to=[crm]))["flows"][0]["settings"] == {}
+
+
+def test_a_package_name_the_catalog_cannot_take_is_refused():
+    with pytest.raises(fc.FlowCodeError) as caught:
+        fc.catalog_definitions(fc.Declarations((), (), ()), package="Shop Flows", version="1.0")
+
+    assert caught.value.code == "bad-package-name"
+
+
+def test_the_catalog_file_is_the_definitions_as_utf8_json(tmp_path: Path, orders: fc.Dataset, crm: fc.Destination):
+    flow = fc.Flow("orders-sync", orders, to=[crm])
+    declared = fc.Declarations((flow,), (orders,), flow.routes)
+    path = tmp_path / "shop-flows-1.0.json"
+
+    fc.write_catalog(path, declared, package="shop-flows", version="1.0")
+
+    expected = fc.catalog_definitions(declared, package="shop-flows", version="1.0")
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
