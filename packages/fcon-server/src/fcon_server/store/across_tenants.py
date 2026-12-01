@@ -11,21 +11,45 @@ from typing import Literal, LiteralString
 
 type AcrossTenants = Literal["claim"]
 
-# The engine's claim (`fcon_server.engine.claims`): one queued task, locked with SKIP LOCKED so
-# two claims never take the same one, set claimed with the caller's new token and a lease by the
-# database's clock (ADR 0026). Params: claim_token, lease, now, engine.
+# The engine's claim (`fcon_server.engine.claims`, design decision 6). Each (tenant, flow)'s
+# claimable tasks get their place in the flow: their rank, by priority then age, after the
+# flow's claimed tasks. Places past the cap are left out, and the rest are taken by priority,
+# then place, then age, so every flow's oldest task comes before any flow's second. The first
+# free one is locked with SKIP LOCKED, so two claims never take the same one; it is rechecked as
+# still queued once locked. It is set claimed with the caller's new token and a lease by the
+# database's clock (ADR 0026). Params: claim_token, lease, cap_per_flow, now, engine.
 _CLAIM = """
+    WITH claimed_per_flow AS (
+        SELECT tenant_id, flow_id, count(*) AS claimed
+        FROM fcon.task WHERE state = 'claimed'
+        GROUP BY tenant_id, flow_id
+    ),
+    claimable AS (
+        SELECT task.tenant_id, task.id, task.created_at,
+            CASE task.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END AS priority_rank,
+            coalesce(busy.claimed, 0) + row_number() OVER (
+                PARTITION BY task.tenant_id, task.flow_id
+                ORDER BY CASE task.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
+                    task.created_at, task.id
+            ) AS place_in_flow
+        FROM fcon.task AS task
+        LEFT JOIN claimed_per_flow AS busy ON busy.tenant_id = task.tenant_id AND busy.flow_id = task.flow_id
+        WHERE task.state = 'queued' AND task.not_before <= statement_timestamp()
+    ),
+    chosen AS (
+        SELECT task.tenant_id, task.id
+        FROM fcon.task AS task
+        JOIN claimable ON claimable.tenant_id = task.tenant_id AND claimable.id = task.id
+        WHERE task.state = 'queued' AND claimable.place_in_flow <= %(cap_per_flow)s
+        ORDER BY claimable.priority_rank, claimable.place_in_flow, claimable.created_at, claimable.id
+        LIMIT 1
+        FOR UPDATE OF task SKIP LOCKED
+    )
     UPDATE fcon.task AS task
     SET state = 'claimed', claim_token = %(claim_token)s, claim_count = task.claim_count + 1,
         lease_ends_at = statement_timestamp() + %(lease)s,
         updated_at = %(now)s, updated_by = %(engine)s, row_version = task.row_version + 1
-    FROM (
-        SELECT tenant_id, id FROM fcon.task
-        WHERE state = 'queued' AND not_before <= statement_timestamp()
-        ORDER BY created_at, id
-        LIMIT 1
-        FOR UPDATE SKIP LOCKED
-    ) AS chosen
+    FROM chosen
     WHERE task.tenant_id = chosen.tenant_id AND task.id = chosen.id
     RETURNING task.tenant_id, task.id, task.kind, task.run_id, task.flow_id, task.package_version,
         task.partition_id, task.delivery_id, task.interval_at, task.claim_token, task.claim_count,

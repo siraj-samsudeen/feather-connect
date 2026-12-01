@@ -35,8 +35,16 @@ class ClaimedTask:
 def claim(tx: Transaction, settings: Settings) -> ClaimedTask | None:
     """Claims the next task any tenant has to do, or gives None when there is none.
 
-    The claim gets a new token and a lease of `settings.lease` from the database's clock.
+    Fair between flows (design decision 6): each flow's oldest task in turn, high priority first,
+    none of a flow with `settings.cap_per_flow` tasks claimed. The claim gets a new token and a
+    lease of `settings.lease` from the database's clock.
     """
-    params = {"claim_token": new_id(), "lease": settings.lease, "now": tx.now(), "engine": ENGINE}
+    params = {
+        "claim_token": new_id(),
+        "lease": settings.lease,
+        "cap_per_flow": settings.cap_per_flow,
+        "now": tx.now(),
+        "engine": ENGINE,
+    }
     claimed = tx.fetch_across_tenants(ClaimedTask, "claim", params)
     return claimed[0] if claimed else None
