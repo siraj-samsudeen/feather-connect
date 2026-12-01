@@ -93,3 +93,13 @@ def test_a_renewal_in_another_tenants_context_raises(store: Store, new_tenant: C
 
     with pytest.raises(LeaseLostError), store.transaction(other) as tx:
         renew(tx, claimed, LONGER)
+
+
+def test_a_renewal_reports_a_cancel_asked_for(store: Store, tenant: Context, force_task: ForceTask):
+    claimed = claimed_task(store, tenant)
+    force_task(tenant, claimed.id, is_cancel_requested=True)
+
+    with store.transaction(tenant) as tx:
+        cancel_asked = renew(tx, claimed, SETTINGS)
+
+    assert cancel_asked is True
