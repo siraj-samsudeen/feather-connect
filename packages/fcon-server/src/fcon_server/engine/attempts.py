@@ -1,8 +1,9 @@
 """Ending an attempt (engine-core design decisions 1 and 3): the claim's last write, fenced by its token.
 
 Called by a worker's supervisor (#45) in the transaction that writes the task's effect, so the
-effect and the end commit together, or roll back together when the lease was lost. No audit
-record (ADR 0030).
+effect and the end commit together, or roll back together when the lease was lost. An attempt
+that ends with an outcome leaves one row in `fcon.task_attempt` and clears the claim count
+(#42 round 3 fix 4). No audit record (ADR 0030).
 """
 
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from uuid import UUID
 from fcon_server.engine import ENGINE
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.errors import LeaseLostError
+from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Transaction
 
 
@@ -18,22 +20,62 @@ from fcon_server.store.transaction import Transaction
 class _Ended:
     """The ended task's id, as the write gives it back."""
 
-    id: UUID
+    task_id: UUID
 
 
-_FINISH = """
-    UPDATE fcon.task
-    SET state = 'done', updated_at = %(now)s, updated_by = %(engine)s, row_version = row_version + 1
-    WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
-    RETURNING id
+# Every ending, in one statement: the fenced update sets the task's new state, clears its claim
+# count, spends `tries` tries and, given a `wait`, sets its "not before" that long after the
+# database's clock (ADR 0029); the attempt's row is written from the row it gives back, so none is
+# written when the token was stale. The attempt's outcome is the new state, `retried` for one back
+# in the queue; its number follows the task's earlier attempts.
+_END = """
+    WITH ended AS (
+        UPDATE fcon.task
+        SET state = %(state)s, claim_count = 0, tries_spent = tries_spent + %(tries)s,
+            not_before = coalesce(statement_timestamp() + %(wait)s::interval, not_before),
+            updated_at = %(now)s, updated_by = %(engine)s, row_version = row_version + 1
+        WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
+        RETURNING tenant_id, id, state
+    )
+    INSERT INTO fcon.task_attempt (tenant_id, id, task_id, claim_token, attempt, outcome, error_class,
+        error_message, started_at, ended_at, created_at, created_by)
+    SELECT ended.tenant_id, %(attempt_id)s, ended.id, %(claim_token)s,
+        (SELECT count(*) + 1 FROM fcon.task_attempt AS earlier
+            WHERE earlier.tenant_id = %(tenant_id)s AND earlier.task_id = ended.id),
+        CASE ended.state WHEN 'queued' THEN 'retried' ELSE ended.state END,
+        %(error_class)s, %(error_message)s, %(claimed_at)s, statement_timestamp(), %(now)s, %(engine)s
+    FROM ended WHERE ended.tenant_id = %(tenant_id)s
+    RETURNING task_id
 """
 
 
-def finish(tx: Transaction, claimed: ClaimedTask) -> None:
-    """Marks the claimed task done; raises `LeaseLostError` when the claim's token is no longer the task's.
+def _end(tx: Transaction, claimed: ClaimedTask, state: str, **changes: object) -> None:
+    """Ends the claimed task's attempt, moving the task to `state`; `changes` sets the tries spent, wait and error.
 
-    The raise rolls back the caller's transaction, and with it the effect written there.
+    Raises `LeaseLostError` when the claim's token is no longer the task's: nothing is written.
     """
-    params = {"id": claimed.id, "claim_token": claimed.claim_token, "now": tx.now(), "engine": ENGINE}
-    if tx.fetch_one(_Ended, _FINISH, params) is None:
+    params = {
+        "id": claimed.id,
+        "claim_token": claimed.claim_token,
+        "claimed_at": claimed.claimed_at,
+        "attempt_id": new_id(),
+        "state": state,
+        "tries": 0,
+        "wait": None,
+        "error_class": None,
+        "error_message": None,
+        "now": tx.now(),
+        "engine": ENGINE,
+        **changes,
+    }
+    if tx.fetch_one(_Ended, _END, params) is None:
         raise LeaseLostError
+
+
+def finish(tx: Transaction, claimed: ClaimedTask) -> None:
+    """Marks the claimed task done, with its attempt.
+
+    Raises `LeaseLostError` when the claim's token is no longer the task's. The raise rolls back
+    the caller's transaction, and with it the effect written there.
+    """
+    _end(tx, claimed, "done")

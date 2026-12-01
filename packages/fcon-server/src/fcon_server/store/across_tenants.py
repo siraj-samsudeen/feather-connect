@@ -62,7 +62,7 @@ _CLAIM = """
     WHERE task.tenant_id = chosen.tenant_id AND task.id = chosen.id
     RETURNING task.tenant_id, task.id, task.kind, task.run_id, task.flow_id, task.package_version,
         task.partition_id, task.delivery_id, task.interval_at, task.claim_token, task.claim_count,
-        task.lease_ends_at
+        task.tries_spent, task.lease_ends_at, statement_timestamp() AS claimed_at
 """
 
 STATEMENTS: Mapping[AcrossTenants, LiteralString] = {"claim": _CLAIM}

@@ -14,8 +14,8 @@ import pytest
 
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.tasks import NewTask, add_seal_task, add_task
-from fcon_server.store.context import Context
 from fcon_server.store.clock import FixedClock
+from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import ConnectionSource, Store
 

@@ -16,7 +16,11 @@ from fcon_server.store.transaction import Transaction
 
 @dataclass(frozen=True)
 class ClaimedTask:
-    """A task as its claim gives it: whose it is, what to do, and the token that fences each write of this claim."""
+    """A task as its claim gives it: whose it is, what to do, and the token that fences each write of this claim.
+
+    `tries_spent` is the tries its earlier attempts spent; `claimed_at`, by the database's clock,
+    is when this attempt started.
+    """
 
     tenant_id: str
     id: UUID
@@ -29,7 +33,9 @@ class ClaimedTask:
     interval_at: datetime | None
     claim_token: UUID
     claim_count: int
+    tries_spent: int
     lease_ends_at: datetime
+    claimed_at: datetime
 
 
 def claim(tx: Transaction, settings: Settings) -> ClaimedTask | None:
