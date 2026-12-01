@@ -36,7 +36,7 @@ from fcon_server.users.rights import Caller, NotAllowedError, Role
 pytestmark = pytest.mark.database
 
 ORDERS = "shop-flows.orders"
-AT = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
+AT = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)  # in a month the audit log has
 
 
 def shop(version: str = "1.0", **groups: list[dict[str, Any]]) -> PackageDefinitions:
