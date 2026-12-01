@@ -40,6 +40,11 @@ CREATE TABLE fcon.run (
 );
 
 CREATE INDEX run_flow_id ON fcon.run (tenant_id, flow_id);
+-- The run keys (#42 round 3): a start makes one run, whatever its state.
+CREATE UNIQUE INDEX run_scheduled ON fcon.run (tenant_id, flow_id, scheduled_at) WHERE started_by = 'schedule';
+CREATE UNIQUE INDEX run_day ON fcon.run (tenant_id, flow_id, day) WHERE started_by = 'day';
+CREATE UNIQUE INDEX run_start_key ON fcon.run (tenant_id, flow_id, started_by, start_key)
+    WHERE started_by IN ('readiness', 'hand');
 
 -- Rows change: one table for the four kinds of task (decision 4). A task
 -- goes queued -> claimed -> done, and back, waits or ends as #42 round 3's
@@ -100,6 +105,8 @@ CREATE UNIQUE INDEX task_delivery_open ON fcon.task (tenant_id, delivery_id)
 -- One open seal task per partition, over queued and waiting (#42 round 3).
 CREATE UNIQUE INDEX task_seal_open ON fcon.task (tenant_id, partition_id)
     WHERE kind = 'seal' AND state IN ('queued', 'waiting');
+-- Poll tasks inside a day's run, one per flow and interval time (#42 round 3).
+CREATE UNIQUE INDEX task_poll ON fcon.task (tenant_id, flow_id, interval_at) WHERE interval_at IS NOT NULL;
 CREATE INDEX task_waits_for_task_id ON fcon.task (tenant_id, waits_for_task_id);
 -- The claim's index, across tenants: the one index not led by the tenant
 -- (decision 6, ADR 0027).
