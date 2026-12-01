@@ -12,12 +12,13 @@ from typing import Literal, LiteralString
 type AcrossTenants = Literal["claim"]
 
 # The engine's claim (`fcon_server.engine.claims`, design decision 6). Each (tenant, flow)'s
-# claimable tasks get their place in the flow: their rank, by priority then age, after the
-# flow's claimed tasks. Places past the cap are left out, and the rest are taken by priority,
-# then place, then age, so every flow's oldest task comes before any flow's second. The first
-# free one is locked with SKIP LOCKED, so two claims never take the same one; it is rechecked as
-# still queued once locked. It is set claimed with the caller's new token and a lease by the
-# database's clock (ADR 0026). Params: claim_token, lease, cap_per_flow, now, engine.
+# claimable tasks (queued, "not before" passed, the task each waits for done) get their place in
+# the flow: their rank, by priority then age, after the flow's claimed tasks. Places past the cap
+# are left out, and the rest are taken by priority, then place, then age, so every flow's oldest
+# task comes before any flow's second. The first free one is locked with SKIP LOCKED, so two
+# claims never take the same one; it is rechecked as still queued once locked. It is set claimed
+# with the caller's new token and a lease by the database's clock (ADR 0026).
+# Params: claim_token, lease, cap_per_flow, now, engine.
 _CLAIM = """
     WITH claimed_per_flow AS (
         SELECT tenant_id, flow_id, count(*) AS claimed
@@ -35,6 +36,14 @@ _CLAIM = """
         FROM fcon.task AS task
         LEFT JOIN claimed_per_flow AS busy ON busy.tenant_id = task.tenant_id AND busy.flow_id = task.flow_id
         WHERE task.state = 'queued' AND task.not_before <= statement_timestamp()
+            AND (
+                task.waits_for_task_id IS NULL
+                OR EXISTS (
+                    SELECT FROM fcon.task AS predecessor
+                    WHERE predecessor.tenant_id = task.tenant_id AND predecessor.id = task.waits_for_task_id
+                        AND predecessor.state = 'done'
+                )
+            )
     ),
     chosen AS (
         SELECT task.tenant_id, task.id
