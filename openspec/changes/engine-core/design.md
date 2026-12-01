@@ -86,6 +86,9 @@ SQL in the engine's store module, with no audit record. They still set `updated_
 (`system:engine`) and the row version, so an operator's edit read at an older version is refused
 (convention 13). Their record is the task's attempts (decision 4), its states and times, and the
 log lines. An operator's cancel or retry goes through the store's helpers with its audit record.
+The engine's own creation of work (scheduled runs, poll tasks, a plan's reads and seal task,
+deliver tasks) is unaudited too, through a store insert that fills the who-and-when columns and
+writes no audit record; a run a person or an agent starts by hand is audited.
 
 Rejected: auditing every move (a lease renewal every 10 s per running task fills the audit log
 with records no one reads); auditing all but renewals (two to four records per task, repeating the
@@ -208,6 +211,5 @@ roles of ADR 0014 apply as for every table: the app role reads and writes them.
   (proposal).
 - The owner, at the ADR step: decisions 2, 3 and 6's exceptions to conventions 11 and 14 recorded
   together in one ADR (0030), beside 0028 (the engine) and 0029 (the database's clock).
-- The developer, before group 4: whether the engine's own creation of tasks and runs (a poll every
-  few seconds) writes audit records; as built in groups 1 to 3 it does, through the store's
-  `insert_if_absent`.
+- Settled by the developer, 01-Dec-2026: the engine's own creation of runs and tasks writes no
+  audit record (decision 3, ADR 0030); a run started by hand is audited.
