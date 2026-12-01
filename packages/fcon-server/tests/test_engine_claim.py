@@ -15,7 +15,7 @@ import psycopg
 import pytest
 
 from fcon_server.engine.claims import ClaimedTask, claim
-from fcon_server.engine.settings import Settings
+from fcon_server.engine.settings import Settings, default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
@@ -26,7 +26,7 @@ pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
 type ForceTask = Callable[..., None]  # the `force_task` fixture
 
-SETTINGS = Settings(lease=timedelta(seconds=30), cap_per_flow=10)
+SETTINGS = default_settings()
 
 
 @dataclass(frozen=True)
@@ -225,7 +225,7 @@ def test_claims_take_each_flows_oldest_task_in_turn(
 def test_a_flow_at_its_cap_is_skipped(store: Store, tenant: Context, flow_id: UUID):
     add(store, tenant, flow_id)
     add(store, tenant, flow_id)
-    capped = Settings(lease=SETTINGS.lease, cap_per_flow=1)
+    capped = replace(SETTINGS, cap_per_flow=1)
     claim_one(store, tenant, capped)
 
     assert claim_one(store, tenant, capped) is None
@@ -247,7 +247,7 @@ def test_a_waiting_task_holds_no_slot_under_the_cap(
     force_task(tenant, waiting, state="waiting", waiting_reason="budget")
     queued = add(store, tenant, flow_id)
 
-    claimed = claim_one(store, tenant, Settings(lease=SETTINGS.lease, cap_per_flow=1))
+    claimed = claim_one(store, tenant, replace(SETTINGS, cap_per_flow=1))
 
     assert claimed is not None and claimed.id == queued
 

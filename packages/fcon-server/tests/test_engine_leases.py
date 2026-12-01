@@ -16,7 +16,7 @@ from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.leases import renew
-from fcon_server.engine.settings import Settings
+from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
@@ -26,8 +26,8 @@ pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
 type ForceTask = Callable[..., None]  # the `force_task` fixture
 
-SETTINGS = Settings(lease=timedelta(seconds=30), cap_per_flow=10)
-LONGER = Settings(lease=timedelta(hours=1), cap_per_flow=10)
+SETTINGS = default_settings()
+LONGER = replace(SETTINGS, lease=timedelta(hours=1))
 
 
 @dataclass(frozen=True)

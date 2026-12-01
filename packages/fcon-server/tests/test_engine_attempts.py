@@ -7,14 +7,14 @@ is fenced by the claim's token. Every test starts with no other tenant's task qu
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from uuid import UUID
 
 import pytest
 
 from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
-from fcon_server.engine.settings import Settings
+from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
@@ -24,7 +24,7 @@ pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
 type ForceTask = Callable[..., None]  # the `force_task` fixture
 
-SETTINGS = Settings(lease=timedelta(seconds=30), cap_per_flow=10)
+SETTINGS = default_settings()
 
 
 @dataclass(frozen=True)
