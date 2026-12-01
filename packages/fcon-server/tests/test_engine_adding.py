@@ -11,6 +11,7 @@ from uuid import UUID
 import psycopg
 import pytest
 
+from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.tasks import NewTask, add_seal_task, add_task
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
@@ -110,3 +111,57 @@ def test_a_seal_task_for_a_partition_whose_seal_task_is_not_queued_or_waiting_go
         second = add_seal_task(tx, task)
 
     assert second != first
+
+
+def add_twice[T](store: Store, tenant: Context, add: Callable[..., T], new: object) -> tuple[T, T]:
+    with store.transaction(tenant) as tx:
+        first = add(tx, new)
+    with store.transaction(tenant) as tx:
+        return first, add(tx, new)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        {"started_by": "schedule", "scheduled_at": LATER},
+        {"started_by": "day", "day": LATER.date(), "time_zone": "Europe/Paris"},
+        {"started_by": "readiness", "start_key": "2026-11-30"},
+        {"started_by": "hand", "start_key": "request-1"},
+    ],
+    ids=lambda start: start["started_by"],
+)
+def test_a_second_run_with_the_same_start_creates_nothing(store: Store, tenant: Context, start: dict[str, object]):
+    first, second = add_twice(store, tenant, add_run, NewRun(flow_id=new_id(), **start))  # pyright: ignore[reportArgumentType]
+
+    assert first is not None and second is None
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        {"started_by": "schedule", "scheduled_at": LATER + timedelta(hours=1)},
+        {"started_by": "day", "day": LATER.date() + timedelta(days=1), "time_zone": "Europe/Paris"},
+        {"started_by": "readiness", "start_key": "request-1"},
+        {"started_by": "hand", "start_key": "2026-11-30"},
+        {"started_by": "backfill"},
+    ],
+    ids=lambda start: start["started_by"],
+)
+def test_a_run_with_another_start_goes_in(store: Store, tenant: Context, start: dict[str, object]):
+    flow_id = new_id()
+    with store.transaction(tenant) as tx:
+        add_run(tx, NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=LATER))
+        add_run(tx, NewRun(flow_id=flow_id, started_by="day", day=LATER.date(), time_zone="Europe/Paris"))
+        add_run(tx, NewRun(flow_id=flow_id, started_by="readiness", start_key="2026-11-30"))
+        add_run(tx, NewRun(flow_id=flow_id, started_by="hand", start_key="request-1"))
+        add_run(tx, NewRun(flow_id=flow_id, started_by="backfill"))
+
+        assert add_run(tx, NewRun(flow_id=flow_id, **start)) is not None  # pyright: ignore[reportArgumentType]
+
+
+def test_a_second_poll_task_for_a_flow_and_interval_creates_nothing(store: Store, tenant: Context, run_id: UUID):
+    poll = NewTask(kind="read", flow_id=new_id(), package_version="1.0.0", run_id=run_id, interval_at=LATER)
+
+    first, second = add_twice(store, tenant, add_task, poll)
+
+    assert first is not None and second is None
