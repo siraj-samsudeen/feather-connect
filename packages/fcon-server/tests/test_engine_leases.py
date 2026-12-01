@@ -1,7 +1,8 @@
 """Renewing a claim's lease, and the token that fences every write of a claim (engine-core tasks 3.1 to 3.3).
 
 A renewal moves the lease's end by the database's clock and reports a cancel asked for; a stale
-token raises and changes nothing. Every test starts with no other tenant's task queued.
+token raises and changes nothing. A zombie's `finish` raises, so its effect rolls back. Every
+test starts with no other tenant's task queued.
 """
 
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from uuid import UUID
 
 import pytest
 
+from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.leases import renew
@@ -112,3 +114,46 @@ def test_a_renewal_without_a_cancel_asked_for_reports_none(store: Store, tenant:
         cancel_asked = renew(tx, claimed, SETTINGS)
 
     assert cancel_asked is False
+
+
+@dataclass(frozen=True)
+class State:
+    state: str
+
+
+STATE = "SELECT state FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+def state(store: Store, tenant: Context, task_id: UUID) -> str | None:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(State, STATE, {"id": task_id})
+    return None if row is None else row.state
+
+
+def deliver_task() -> NewTask:
+    return NewTask(kind="deliver", flow_id=new_id(), package_version="1.0.0", delivery_id=new_id())
+
+
+def test_a_finish_with_the_current_token_marks_the_task_done(store: Store, tenant: Context):
+    claimed = claimed_task(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert state(store, tenant, claimed.id) == "done"
+
+
+def test_a_zombies_finish_after_its_task_was_claimed_again_rolls_its_effect_back(
+    store: Store, tenant: Context, force_task: ForceTask
+):
+    """The zombie's transaction stays open while, on other connections, the task is reclaimed and claimed again."""
+    zombie = claimed_task(store, tenant)
+
+    with pytest.raises(LeaseLostError), store.transaction(tenant) as late:
+        effect = add_task(late, deliver_task())
+        force_task(tenant, zombie.id, state="queued")  # the sweeper's reclaim (task 8.1)
+        with store.transaction(tenant) as other:
+            assert claim(other, SETTINGS) is not None
+        finish(late, zombie)
+
+    assert effect is not None and state(store, tenant, effect) is None
