@@ -195,3 +195,34 @@ def test_two_claims_at_once_take_different_tasks(database_url: str, tenant: Cont
         one, other = claim(first, SETTINGS), claim(second, SETTINGS)
 
     assert one is not None and other is not None and one.id != other.id
+
+
+def test_claims_take_each_flows_oldest_task_in_turn(store: Store, tenant: Context):
+    busy_flow, quiet_flow = new_id(), new_id()
+    for _ in range(3):
+        add(store, tenant, flow_id=busy_flow)
+    quiet_task = add(store, tenant, flow_id=quiet_flow)
+
+    first, second = claim_one(store, tenant), claim_one(store, tenant)
+
+    assert first is not None and second is not None
+    assert (first.flow_id, second.id) == (busy_flow, quiet_task)
+
+
+def test_a_flow_at_its_cap_is_skipped(store: Store, tenant: Context):
+    flow_id = new_id()
+    add(store, tenant, flow_id=flow_id)
+    add(store, tenant, flow_id=flow_id)
+    capped = Settings(lease=SETTINGS.lease, cap_per_flow=1)
+    claim_one(store, tenant, capped)
+
+    assert claim_one(store, tenant, capped) is None
+
+
+def test_a_high_priority_task_is_claimed_first(store: Store, tenant: Context):
+    add(store, tenant)
+    urgent = add(store, tenant, priority="high")
+
+    claimed = claim_one(store, tenant)
+
+    assert claimed is not None and claimed.id == urgent
