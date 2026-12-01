@@ -21,7 +21,7 @@ _CLAIM = """
         updated_at = %(now)s, updated_by = %(engine)s, row_version = task.row_version + 1
     FROM (
         SELECT tenant_id, id FROM fcon.task
-        WHERE state = 'queued'
+        WHERE state = 'queued' AND not_before <= statement_timestamp()
         ORDER BY created_at, id
         LIMIT 1
         FOR UPDATE SKIP LOCKED
