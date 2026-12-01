@@ -26,6 +26,7 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, LiteralString, Protocol
 
 import psycopg
@@ -34,7 +35,7 @@ from psycopg import sql
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
-from fcon_server.store.across_tenants import STATEMENTS
+from fcon_server.store.across_tenants import STATEMENTS, AcrossTenants
 from fcon_server.store.clock import Clock
 from fcon_server.store.context import Context
 from fcon_server.store.errors import (
@@ -183,7 +184,11 @@ class Transaction:
         self._run(cursor, query, self._scoped(query, params))
         return cursor.fetchall()
 
-    def fetch_across_tenants[R](self, row: type[R], statement: str, params: Params | None = None) -> list[R]:
+    def now(self) -> datetime:
+        """The store's clock time, for the who-and-when columns a plain-SQL write fills itself (ADR 0027)."""
+        return self._clock.now()
+
+    def fetch_across_tenants[R](self, row: type[R], statement: AcrossTenants, params: Params | None = None) -> list[R]:
         """Runs the statement named `statement` in `across_tenants`, over every tenant, and gives its rows.
 
         The one way across tenants (ADR 0027): raises `UnscopedQueryError` for any name not there.

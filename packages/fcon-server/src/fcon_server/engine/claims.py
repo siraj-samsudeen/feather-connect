@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
+from fcon_server.engine import ENGINE
 from fcon_server.engine.settings import Settings
+from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Transaction
 
 
@@ -31,5 +33,10 @@ class ClaimedTask:
 
 
 def claim(tx: Transaction, settings: Settings) -> ClaimedTask | None:
-    """Claims the next task any tenant has to do, or gives None when there is none."""
-    raise NotImplementedError
+    """Claims the next task any tenant has to do, or gives None when there is none.
+
+    The claim gets a new token and a lease of `settings.lease` from the database's clock.
+    """
+    params = {"claim_token": new_id(), "lease": settings.lease, "now": tx.now(), "engine": ENGINE}
+    claimed = tx.fetch_across_tenants(ClaimedTask, "claim", params)
+    return claimed[0] if claimed else None
