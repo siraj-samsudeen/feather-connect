@@ -7,7 +7,7 @@ starts with no other tenant's task queued (`empty_queue`).
 
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -52,9 +52,8 @@ class DatabaseTime:
 
 
 def add(store: Store, tenant: Context, **values: object) -> UUID:
-    task = NewTask(
-        **{"kind": "deliver", "flow_id": new_id(), "package_version": "1.0.0", "delivery_id": new_id(), **values}
-    )  # pyright: ignore[reportArgumentType]
+    """Adds a deliver task of a flow of its own, changed by `values`, and gives its id."""
+    task = replace(NewTask(kind="deliver", flow_id=new_id(), package_version="1.0.0", delivery_id=new_id()), **values)
     with store.transaction(tenant) as tx:
         task_id = add_task(tx, task)
     assert task_id is not None
