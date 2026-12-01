@@ -22,7 +22,7 @@ the unique indexes and the claim count first.
 ## 3. Renewing and fencing
 
 - [x] 3.1 Renew with the current token moves the lease's end; with a stale token it raises, and changes nothing
-- [ ] 3.2 Renew reports a cancel flag set on the task, so the supervisor can stop at a block boundary
+- [x] 3.2 Renew reports a cancel flag set on the task, so the supervisor can stop at a block boundary
 - [ ] 3.3 Race: a zombie's `finish` after the task was reclaimed and claimed again raises, and an effect written in the same transaction is rolled back
 
 ## 4. Ending an attempt
