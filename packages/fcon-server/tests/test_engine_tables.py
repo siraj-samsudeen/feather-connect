@@ -159,6 +159,21 @@ def test_a_task_of_a_run_that_is_not_there_is_refused(add_task: Insert):
         add_task(run_id=new_id())
 
 
+def test_a_run_of_a_flow_that_is_not_there_is_refused(add_run: Insert):
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        add_run(flow_id=new_id())
+
+
+def test_a_task_of_a_flow_that_is_not_there_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        add_task(flow_id=new_id())
+
+
+def test_a_task_of_a_partition_that_is_not_there_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        add_task(kind="seal", partition_id=new_id())
+
+
 def test_a_run_started_in_an_unknown_way_is_refused(add_run: Insert):
     with pytest.raises(psycopg.errors.CheckViolation):
         add_run(started_by="whim")
