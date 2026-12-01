@@ -107,8 +107,10 @@ attempts).
   attempt number, the outcome, the error's class (passing or lasting) and message, when it started
   and ended. A lost lease writes no attempt and spends no try (#42 round 3).
 
-References to flows, partitions and deliveries carry the tenant and are indexed, with no foreign
-key yet (proposal); each of #34, #35 and #36 adds its own.
+References to flows, partitions and deliveries carry the tenant and are indexed. The catalog (#34)
+and the stored data (#35) merged while this change was planned, so a second migration gives the
+flow references a foreign key to the catalog's entries and the partition reference one to the
+partitions; the delivery reference waits for #36 (changed 01-Dec-2026, after merging main).
 
 Rejected: a table per kind (claiming and fairness split over four queries, each operation four
 times); references in a JSON column (no later foreign key; the unique indexes become expression
@@ -133,7 +135,10 @@ One statement: among (tenant, flow)s under their cap, take each one's oldest cla
 (queued, "not before" passed, its predecessor done); order those by priority, then age; lock the
 first free one with `FOR UPDATE SKIP LOCKED LIMIT 1`, and set it claimed with a new token, claim
 count plus one and the lease's end. Two workers racing for one head: one locks it, the other takes
-the next flow's. The cap is soft: concurrent claims can pass it by the number of workers claiming
+the next flow's. As built, the ranking goes past the head: every claimable task of a flow is
+ranked by priority then age, offset by the flow's claimed tasks, and those past the cap are left
+out; so when a head is locked, or one flow is alone, the claim takes that flow's next task rather
+than nothing, and the heads still go first. The cap is soft: concurrent claims can pass it by the number of workers claiming
 at that instant. The claim's index covers queued tasks across tenants (priority, "not before"),
 the one index not led by the tenant (convention 14), recorded with decision 2's exception.
 
@@ -187,12 +192,13 @@ Tenant isolation and fencing are the security-relevant parts (`security-baseline
   the busiest kind, don't take it.
 - [The cap per flow is soft] → Passed by at most the workers claiming at one instant; budgets
   (#46) are the exact limit that protects other systems.
-- [References with no foreign key until #34, #35, #36] → Only the engine's tests write them before
-  then; each of those builds owes its key, named in its issue.
+- [The delivery reference has no foreign key until #36] → Only the engine's tests write it before
+  then; #36 owes the key, named on its issue.
 
 ## Migration Plan
 
-One migration that only adds: the three tables and their indexes (convention 15). Nothing calls
+Two migrations that only add: the three tables and their indexes, then the foreign keys to the
+catalog's entries and the partitions (convention 15). Nothing calls
 them on a live server until #44 and #45, so undoing this change is leaving them unused. The two
 roles of ADR 0014 apply as for every table: the app role reads and writes them.
 
@@ -202,3 +208,6 @@ roles of ADR 0014 apply as for every table: the app role reads and writes them.
   (proposal).
 - The owner, at the ADR step: decisions 2, 3 and 6's exceptions to conventions 11 and 14 recorded
   together in one ADR (0030), beside 0028 (the engine) and 0029 (the database's clock).
+- The developer, before group 4: whether the engine's own creation of tasks and runs (a poll every
+  few seconds) writes audit records; as built in groups 1 to 3 it does, through the store's
+  `insert_if_absent`.
