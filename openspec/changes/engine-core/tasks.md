@@ -1,0 +1,69 @@
+No scenarios in this change (proposal, Capabilities): every task below is pinned by inner tests,
+pytest against a real Postgres, marked as needing the database (convention 8), each in a tenant
+of its own. A race is a test with two connections. Ordered as #42 round 3's build order says:
+the unique indexes and the claim count first.
+
+## 1. Tables and the unique indexes
+
+- [ ] 1.1 One migration that only adds `fcon.run`, `fcon.task` and `fcon.task_attempt` (design decision 4): kinds and states as text with a `CHECK`; a `CHECK` per kind on which reference columns are set; references carry the tenant, are indexed, and have no foreign key; the table descriptions in `store/tables.py`, checked against the database
+- [ ] 1.2 One open task per delivery: a second queued, claimed or waiting task for a delivery is refused; one after the first is done, failed or cancelled goes in
+- [ ] 1.3 One open seal task per partition, over queued and waiting: asking for a second returns the open one (`ON CONFLICT DO NOTHING`)
+- [ ] 1.4 The run keys: a second scheduled run for one flow and time, or a second day's run for one flow and day, creates nothing; readiness and hand-started runs have their own keys; poll tasks are unique by flow and interval time
+
+## 2. Claiming
+
+- [ ] 2.1 The store's cross-tenant method accepts only the engine's claim and the sweeper's scans, and refuses any other statement (design decision 2)
+- [ ] 2.2 Claim a queued task whose "not before" has passed: claimed, a new token, claim count plus one, the lease's end by the database's clock (decision 7); returns the task with its tenant
+- [ ] 2.3 A task whose "not before" lies ahead, a waiting task and a claimed task are never claimed; the claim never takes over a claimed row
+- [ ] 2.4 Race: two connections claim at once, each gets a different task, never the same
+- [ ] 2.5 Fair claiming (decision 6): with flow A holding many old tasks and flow B one newer task, two claims take one of each; a flow at its cap is skipped; high priority is taken first; a waiting task holds no slot
+- [ ] 2.6 A task waiting for its predecessor is not claimable until the predecessor is done
+
+## 3. Renewing and fencing
+
+- [ ] 3.1 Renew with the current token moves the lease's end; with a stale token it raises, and changes nothing
+- [ ] 3.2 Renew reports a cancel flag set on the task, so the supervisor can stop at a block boundary
+- [ ] 3.3 Race: a zombie's `finish` after the task was reclaimed and claimed again raises, and an effect written in the same transaction is rolled back
+
+## 4. Ending an attempt
+
+- [ ] 4.1 `finish` in the caller's transaction: the task done, an attempt row with its outcome, the claim count cleared
+- [ ] 4.2 `retry` for a passing error: back to queued, one try spent, "not before" from the growing, randomised wait, a "retry after" honoured up to its cap; at the last try the task fails instead
+- [ ] 4.3 `fail` for a lasting error, or a host crash counted against the task the third time: failed, with its attempt row
+- [ ] 4.4 `wait` with a reason (and the task waited for, if any): waiting, no try spent, no attempt row; `wake` moves it to queued, and does nothing to a task no longer waiting
+- [ ] 4.5 Every move refuses a state the table of #42 round 3 doesn't allow (for example done to queued) with the store's error
+- [ ] 4.6 The settings value with #42's defaults (6 tries over about 30 minutes, a 30 s lease renewed every 10 s); every operation takes it from its caller
+
+## 5. Cancelling and an operator's retry
+
+- [ ] 5.1 Cancel a queued or waiting task at once; a claimed task gets its flag and is cancelled by the worker's `finish` as cancelled
+- [ ] 5.2 An operator's retry requeues a failed deliver task, or a failed seal task of a day's run still open, and is refused for any other; both cancel and retry go through the store's helpers with their audit record (decision 3)
+
+## 6. Runs
+
+- [ ] 6.1 Create a run: queued, or skipped with its reason and no tasks; a day's run created running
+- [ ] 6.2 A run goes queued to running at its first plan claim
+- [ ] 6.3 The run finishes in the transaction that makes its last plan, read or seal task terminal: succeeded, or failed if one failed; a failed run is final; deliver tasks don't hold it open
+- [ ] 6.4 Race (decision 5): two last reads end at once in two connections, and the run is finished exactly once
+- [ ] 6.5 Overlap queue: a run waiting behind another has its plan task waiting; finishing the earlier run wakes it
+- [ ] 6.6 Cancel a run: its plan, read and seal tasks cancelled, its deliver tasks untouched; never a readiness, hand-started or day's run by overlap
+- [ ] 6.7 A day's run: a failed task inside it doesn't end it; it closes after its day ends in the flow's time zone and its seal tasks are done, failed if any task failed
+
+## 7. The seal task's barrier
+
+- [ ] 7.1 A seal task becomes claimable only when every read of its run is terminal
+- [ ] 7.2 It is told which reads are done and whether any failed, so the sealing interface (#35) seals the done ones and decides deletes only if none failed
+
+## 8. The sweeper
+
+- [ ] 8.1 Reclaim an expired lease: back to queued, the claim count kept, one log line; at three claims with no recorded outcome the task fails
+- [ ] 8.2 Catch a missed wake: a task whose predecessor is done, a queued run whose predecessor finished
+- [ ] 8.3 Close the day's runs whose day has ended and whose seal tasks are done
+- [ ] 8.4 Every job is safe to run twice, and runs across tenants; its log lines name the tenant, run, task and kind, never a token
+
+## 9. Docs
+
+- [ ] 9.1 `docs/architecture.md`: the engine and its three tables
+- [ ] 9.2 `docs/requirements.md`: D-03 settled by ADR 0025
+- [ ] 9.3 `AGENTS.md` § Project: conventions 11, 12 and 14 point at their exceptions (ADRs 0026, 0027)
+- [ ] 9.4 Each of #34, #35 and #36 told, on its issue, the foreign key it owes the engine's tables
