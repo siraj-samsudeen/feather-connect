@@ -14,7 +14,7 @@ the unique indexes and the claim count first.
 
 - [x] 2.1 The store's cross-tenant method accepts only the engine's claim and the sweeper's scans, and refuses any other statement (design decision 2)
 - [x] 2.2 Claim a queued task whose "not before" has passed: claimed, a new token, claim count plus one, the lease's end by the database's clock (decision 7); returns the task with its tenant
-- [ ] 2.3 A task whose "not before" lies ahead, a waiting task and a claimed task are never claimed; the claim never takes over a claimed row
+- [x] 2.3 A task whose "not before" lies ahead, a waiting task and a claimed task are never claimed; the claim never takes over a claimed row
 - [ ] 2.4 Race: two connections claim at once, each gets a different task, never the same
 - [ ] 2.5 Fair claiming (decision 6): with flow A holding many old tasks and flow B one newer task, two claims take one of each; a flow at its cap is skipped; high priority is taken first; a waiting task holds no slot
 - [ ] 2.6 A task waiting for its predecessor is not claimable until the predecessor is done

@@ -154,3 +154,19 @@ def test_a_task_whose_not_before_lies_ahead_is_not_claimed(store: Store, tenant:
     force_task(tenant, task_id, not_before=datetime.now(UTC) + timedelta(hours=1))
 
     assert claim_one(store, tenant) is None
+
+
+def test_a_waiting_task_is_not_claimed(store: Store, tenant: Context, force_task: ForceTask):
+    task_id = add(store, tenant)
+    force_task(tenant, task_id, state="waiting", waiting_reason="budget")
+
+    assert claim_one(store, tenant) is None
+
+
+def test_a_claimed_task_whose_lease_ended_is_not_claimed_again(store: Store, tenant: Context, force_task: ForceTask):
+    """Only the sweeper's reclaim (#42 round 3 fix 3) puts it back; the claim never takes over a claimed row."""
+    task_id = add(store, tenant)
+    claim_one(store, tenant)
+    force_task(tenant, task_id, lease_ends_at=datetime.now(UTC) - timedelta(hours=1))
+
+    assert claim_one(store, tenant) is None
