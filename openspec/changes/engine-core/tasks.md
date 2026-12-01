@@ -9,7 +9,7 @@ the unique indexes and the claim count first.
 - [x] 1.2 One open task per delivery: a second queued, claimed or waiting task for a delivery is refused; one after the first is done, failed or cancelled goes in
 - [x] 1.3 One open seal task per partition, over queued and waiting: asking for a second returns the open one (`ON CONFLICT DO NOTHING`)
 - [x] 1.4 The run keys: a second scheduled run for one flow and time, or a second day's run for one flow and day, creates nothing; readiness and hand-started runs have their own keys; poll tasks are unique by flow and interval time
-- [ ] 1.5 (added) Foreign keys now that main has them: fcon.run.flow_id and fcon.task.flow_id to fcon.catalog_entry, fcon.task.partition_id to fcon.partition, each (tenant_id, …); the delivery key stays with #36
+- [x] 1.5 (added) Foreign keys now that main has them: fcon.run.flow_id and fcon.task.flow_id to fcon.catalog_entry, fcon.task.partition_id to fcon.partition, each (tenant_id, …); the delivery key stays with #36
 
 ## 2. Claiming
 

@@ -43,10 +43,9 @@ LEASE = """
 """
 
 
-def claimed_task(store: Store, tenant: Context) -> ClaimedTask:
-    task = NewTask(kind="deliver", flow_id=new_id(), package_version="1.0.0", delivery_id=new_id())
+def claimed_task(store: Store, tenant: Context, flow_id: UUID) -> ClaimedTask:
     with store.transaction(tenant) as tx:
-        add_task(tx, task)
+        add_task(tx, deliver_task(flow_id))
     with store.transaction(tenant) as tx:
         claimed = claim(tx, SETTINGS)
     assert claimed is not None
@@ -60,8 +59,8 @@ def lease(store: Store, tenant: Context, task_id: UUID) -> Lease:
     return row
 
 
-def test_a_renewal_with_the_current_token_moves_the_leases_end(store: Store, tenant: Context):
-    claimed = claimed_task(store, tenant)
+def test_a_renewal_with_the_current_token_moves_the_leases_end(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
     before = lease(store, tenant, claimed.id).at
 
     with store.transaction(tenant) as tx:
@@ -70,15 +69,15 @@ def test_a_renewal_with_the_current_token_moves_the_leases_end(store: Store, ten
     assert lease(store, tenant, claimed.id).lease_ends_at >= before + LONGER.lease
 
 
-def test_a_renewal_with_a_stale_token_raises(store: Store, tenant: Context):
-    claimed = claimed_task(store, tenant)
+def test_a_renewal_with_a_stale_token_raises(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
 
     with pytest.raises(LeaseLostError), store.transaction(tenant) as tx:
         renew(tx, replace(claimed, claim_token=new_id()), LONGER)
 
 
-def test_a_renewal_with_a_stale_token_changes_nothing(store: Store, tenant: Context):
-    claimed = claimed_task(store, tenant)
+def test_a_renewal_with_a_stale_token_changes_nothing(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
     was = lease(store, tenant, claimed.id)
 
     with pytest.raises(LeaseLostError), store.transaction(tenant) as tx:
@@ -88,17 +87,19 @@ def test_a_renewal_with_a_stale_token_changes_nothing(store: Store, tenant: Cont
     assert (now.lease_ends_at, now.row_version) == (was.lease_ends_at, was.row_version)
 
 
-def test_a_renewal_in_another_tenants_context_raises(store: Store, new_tenant: Callable[[], Context]):
+def test_a_renewal_in_another_tenants_context_raises(
+    store: Store, new_tenant: Callable[[], Context], new_flow: Callable[[Context], UUID]
+):
     """The claim gives the task's tenant; every later statement runs in a context built from it (decision 2)."""
     owner, other = new_tenant(), new_tenant()
-    claimed = claimed_task(store, owner)
+    claimed = claimed_task(store, owner, new_flow(owner))
 
     with pytest.raises(LeaseLostError), store.transaction(other) as tx:
         renew(tx, claimed, LONGER)
 
 
-def test_a_renewal_reports_a_cancel_asked_for(store: Store, tenant: Context, force_task: ForceTask):
-    claimed = claimed_task(store, tenant)
+def test_a_renewal_reports_a_cancel_asked_for(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
+    claimed = claimed_task(store, tenant, flow_id)
     force_task(tenant, claimed.id, is_cancel_requested=True)
 
     with store.transaction(tenant) as tx:
@@ -107,8 +108,8 @@ def test_a_renewal_reports_a_cancel_asked_for(store: Store, tenant: Context, for
     assert cancel_asked is True
 
 
-def test_a_renewal_without_a_cancel_asked_for_reports_none(store: Store, tenant: Context):
-    claimed = claimed_task(store, tenant)
+def test_a_renewal_without_a_cancel_asked_for_reports_none(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
 
     with store.transaction(tenant) as tx:
         cancel_asked = renew(tx, claimed, SETTINGS)
@@ -130,12 +131,12 @@ def state(store: Store, tenant: Context, task_id: UUID) -> str | None:
     return None if row is None else row.state
 
 
-def deliver_task() -> NewTask:
-    return NewTask(kind="deliver", flow_id=new_id(), package_version="1.0.0", delivery_id=new_id())
+def deliver_task(flow_id: UUID) -> NewTask:
+    return NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
 
 
-def test_a_finish_with_the_current_token_marks_the_task_done(store: Store, tenant: Context):
-    claimed = claimed_task(store, tenant)
+def test_a_finish_with_the_current_token_marks_the_task_done(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
 
     with store.transaction(tenant) as tx:
         finish(tx, claimed)
@@ -144,14 +145,14 @@ def test_a_finish_with_the_current_token_marks_the_task_done(store: Store, tenan
 
 
 def test_a_zombies_finish_after_its_task_was_claimed_again_rolls_its_effect_back(
-    store: Store, tenant: Context, force_task: ForceTask
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
 ):
     """The zombie's transaction stays open while, on other connections, the task is reclaimed and claimed again."""
-    zombie = claimed_task(store, tenant)
+    zombie = claimed_task(store, tenant, flow_id)
     effect: UUID | None = None
 
     with pytest.raises(LeaseLostError), store.transaction(tenant) as late:
-        effect = add_task(late, deliver_task())
+        effect = add_task(late, deliver_task(flow_id))
         force_task(tenant, zombie.id, state="queued")  # the sweeper's reclaim (task 8.1)
         with store.transaction(tenant) as other:
             assert claim(other, SETTINGS) is not None

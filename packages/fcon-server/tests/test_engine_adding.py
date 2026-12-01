@@ -28,15 +28,15 @@ OPEN = {
 }
 
 
-def deliver_task() -> NewTask:
-    return NewTask(kind="deliver", flow_id=new_id(), package_version="1.0.0", delivery_id=new_id())
+def deliver_task(flow_id: UUID) -> NewTask:
+    return NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
 
 
 @pytest.mark.parametrize("state", OPEN)
 def test_a_second_open_task_for_a_delivery_goes_in_no_more(
-    store: Store, tenant: Context, force_task: ForceTask, state: str
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, state: str
 ):
-    task = deliver_task()
+    task = deliver_task(flow_id)
     with store.transaction(tenant) as tx:
         first = add_task(tx, task)
     assert first is not None
@@ -50,9 +50,9 @@ def test_a_second_open_task_for_a_delivery_goes_in_no_more(
 
 @pytest.mark.parametrize("state", ["done", "failed", "cancelled"])
 def test_a_task_for_a_delivery_whose_task_ended_goes_in(
-    store: Store, tenant: Context, force_task: ForceTask, state: str
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, state: str
 ):
-    task = deliver_task()
+    task = deliver_task(flow_id)
     with store.transaction(tenant) as tx:
         first = add_task(tx, task)
     assert first is not None
@@ -65,23 +65,29 @@ def test_a_task_for_a_delivery_whose_task_ended_goes_in(
 
 
 @pytest.fixture
-def run_id(store: Store, tenant: Context) -> UUID:
-    """A queued scheduled run of the test's tenant."""
+def run_id(store: Store, tenant: Context, flow_id: UUID) -> UUID:
+    """A queued scheduled run of the test's flow."""
     with store.transaction(tenant) as tx:
-        added = add_run(tx, NewRun(flow_id=new_id(), started_by="schedule", scheduled_at=LATER))
+        added = add_run(tx, NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=LATER))
     assert added is not None
     return added
 
 
-def seal_task(run_id: UUID) -> NewTask:
-    return NewTask(kind="seal", flow_id=new_id(), package_version="1.0.0", run_id=run_id, partition_id=new_id())
+def seal_task(run_id: UUID, flow_id: UUID, partition_id: UUID) -> NewTask:
+    return NewTask(kind="seal", flow_id=flow_id, package_version="1.0.0", run_id=run_id, partition_id=partition_id)
 
 
 @pytest.mark.parametrize("state", ["queued", "waiting"])
 def test_asking_for_a_second_seal_task_for_a_partition_gives_the_open_one(
-    store: Store, tenant: Context, force_task: ForceTask, run_id: UUID, state: str
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    run_id: UUID,
+    state: str,
+    new_partition: Callable[[Context], UUID],
 ):
-    task = seal_task(run_id)
+    task = seal_task(run_id, flow_id, new_partition(tenant))
     with store.transaction(tenant) as tx:
         first = add_seal_task(tx, task)
     force_task(tenant, first, state=state, **OPEN[state])
@@ -94,9 +100,15 @@ def test_asking_for_a_second_seal_task_for_a_partition_gives_the_open_one(
 
 @pytest.mark.parametrize("state", ["claimed", "done", "failed", "cancelled"])
 def test_a_seal_task_for_a_partition_whose_seal_task_is_not_queued_or_waiting_goes_in(
-    store: Store, tenant: Context, force_task: ForceTask, run_id: UUID, state: str
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    run_id: UUID,
+    state: str,
+    new_partition: Callable[[Context], UUID],
 ):
-    task = seal_task(run_id)
+    task = seal_task(run_id, flow_id, new_partition(tenant))
     with store.transaction(tenant) as tx:
         first = add_seal_task(tx, task)
     force_task(tenant, first, state=state, **OPEN.get(state, {}))
@@ -124,8 +136,10 @@ def add_twice[T](store: Store, tenant: Context, add: Callable[..., T], new: obje
     ],
     ids=lambda start: start["started_by"],
 )
-def test_a_second_run_with_the_same_start_creates_nothing(store: Store, tenant: Context, start: dict[str, object]):
-    first, second = add_twice(store, tenant, add_run, NewRun(flow_id=new_id(), **start))  # pyright: ignore[reportArgumentType]
+def test_a_second_run_with_the_same_start_creates_nothing(
+    store: Store, tenant: Context, flow_id: UUID, start: dict[str, object]
+):
+    first, second = add_twice(store, tenant, add_run, NewRun(flow_id=flow_id, **start))  # pyright: ignore[reportArgumentType]
 
     assert first is not None and second is None
 
@@ -141,8 +155,7 @@ def test_a_second_run_with_the_same_start_creates_nothing(store: Store, tenant: 
     ],
     ids=lambda start: start["started_by"],
 )
-def test_a_run_with_another_start_goes_in(store: Store, tenant: Context, start: dict[str, object]):
-    flow_id = new_id()
+def test_a_run_with_another_start_goes_in(store: Store, tenant: Context, flow_id: UUID, start: dict[str, object]):
     with store.transaction(tenant) as tx:
         add_run(tx, NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=LATER))
         add_run(tx, NewRun(flow_id=flow_id, started_by="day", day=LATER.date(), time_zone="Europe/Paris"))
@@ -153,8 +166,10 @@ def test_a_run_with_another_start_goes_in(store: Store, tenant: Context, start: 
         assert add_run(tx, NewRun(flow_id=flow_id, **start)) is not None  # pyright: ignore[reportArgumentType]
 
 
-def test_a_second_poll_task_for_a_flow_and_interval_creates_nothing(store: Store, tenant: Context, run_id: UUID):
-    poll = NewTask(kind="read", flow_id=new_id(), package_version="1.0.0", run_id=run_id, interval_at=LATER)
+def test_a_second_poll_task_for_a_flow_and_interval_creates_nothing(
+    store: Store, tenant: Context, flow_id: UUID, run_id: UUID
+):
+    poll = NewTask(kind="read", flow_id=flow_id, package_version="1.0.0", run_id=run_id, interval_at=LATER)
 
     first, second = add_twice(store, tenant, add_task, poll)
 

@@ -2,7 +2,8 @@
 
 `fcon.run`, `fcon.task` and `fcon.task_attempt`: kinds and states as text with a `CHECK`, a
 `CHECK` per kind on which references are set, and references to flows, partitions and deliveries
-indexed with no foreign key yet. Each test writes raw rows in a transaction it rolls back.
+indexed; flows and partitions have their foreign key (task 1.5), deliveries none yet (#36). Each
+test writes raw rows in a transaction it rolls back, naming a flow and partitions made for it.
 """
 
 from collections.abc import Callable, Iterator
@@ -24,6 +25,7 @@ type Insert = Callable[..., UUID]
 AT = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 WHO = {"created_at": AT, "created_by": "system:test"}
 CHANGES = {**WHO, "updated_at": AT, "updated_by": "system:test", "row_version": 1}
+A_PARTITION = "a partition of the test's tenant"  # `add_task` puts a real partition's id in its place
 
 
 @pytest.fixture
@@ -45,12 +47,12 @@ def insert(connection: Connection, table: str, values: dict[str, object]) -> Non
 
 
 @pytest.fixture
-def add_run(connection: Connection, tenant: Context) -> Insert:
+def add_run(connection: Connection, tenant: Context, flow_id: UUID) -> Insert:
     def add(**values: object) -> UUID:
         row: dict[str, object] = {
             "tenant_id": tenant.tenant_id,
             "id": new_id(),
-            "flow_id": new_id(),
+            "flow_id": flow_id,
             "started_by": "schedule",
             "state": "queued",
             "scheduled_at": AT,
@@ -64,15 +66,23 @@ def add_run(connection: Connection, tenant: Context) -> Insert:
 
 
 @pytest.fixture
-def add_task(connection: Connection, tenant: Context, add_run: Insert) -> Insert:
+def add_task(
+    connection: Connection,
+    tenant: Context,
+    add_run: Insert,
+    flow_id: UUID,
+    new_partition: Callable[[Context], UUID],
+) -> Insert:
     def add(**values: object) -> UUID:
+        if values.get("partition_id") == A_PARTITION:
+            values["partition_id"] = new_partition(tenant)
         row: dict[str, object] = {
             "tenant_id": tenant.tenant_id,
             "id": new_id(),
             "kind": "plan",
             "state": "queued",
             "run_id": add_run(),
-            "flow_id": new_id(),
+            "flow_id": flow_id,
             "package_version": "1.0.0",
             "priority": "normal",
             "not_before": AT,
@@ -105,10 +115,10 @@ def test_a_task_of_an_unknown_priority_is_refused(add_task: Insert):
     [
         {"kind": "plan"},
         {"kind": "read"},
-        {"kind": "read", "partition_id": new_id(), "interval_at": AT},
-        {"kind": "seal", "partition_id": new_id()},
+        {"kind": "read", "partition_id": A_PARTITION, "interval_at": AT},
+        {"kind": "seal", "partition_id": A_PARTITION},
         {"kind": "deliver", "delivery_id": new_id()},
-        {"kind": "deliver", "delivery_id": new_id(), "partition_id": new_id(), "run_id": None},
+        {"kind": "deliver", "delivery_id": new_id(), "partition_id": A_PARTITION, "run_id": None},
     ],
     ids=repr,
 )
@@ -119,11 +129,11 @@ def test_a_task_with_the_references_its_kind_takes_goes_in(add_task: Insert, ref
 @pytest.mark.parametrize(
     "references",
     [
-        {"kind": "plan", "partition_id": new_id()},
+        {"kind": "plan", "partition_id": A_PARTITION},
         {"kind": "plan", "run_id": None},
         {"kind": "read", "delivery_id": new_id()},
         {"kind": "seal"},
-        {"kind": "seal", "partition_id": new_id(), "interval_at": AT},
+        {"kind": "seal", "partition_id": A_PARTITION, "interval_at": AT},
         {"kind": "deliver"},
         {"kind": "deliver", "delivery_id": new_id(), "interval_at": AT},
     ],
