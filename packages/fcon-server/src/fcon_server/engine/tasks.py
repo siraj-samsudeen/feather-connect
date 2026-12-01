@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from fcon_server.store.errors import StoreError
 from fcon_server.store.tables import TASK
 from fcon_server.store.transaction import Transaction
 
@@ -34,6 +35,20 @@ class NewTask:
     priority: Priority = "normal"
 
 
+@dataclass(frozen=True)
+class _TaskId:
+    """A task's id, as a query gives it."""
+
+    id: UUID
+
+
+_OPEN_SEAL_TASK = """
+    SELECT id FROM fcon.task
+    WHERE tenant_id = %(tenant_id)s AND kind = 'seal' AND partition_id = %(partition_id)s
+        AND state IN ('queued', 'waiting')
+"""
+
+
 def add_task(tx: Transaction, task: NewTask) -> UUID | None:
     """Adds `task`, queued; gives its id, or None when a unique rule finds one like it there already.
 
@@ -45,4 +60,10 @@ def add_task(tx: Transaction, task: NewTask) -> UUID | None:
 
 def add_seal_task(tx: Transaction, task: NewTask) -> UUID:
     """Adds the seal task `task` unless its partition has one queued or waiting; gives the id of the open one."""
-    raise NotImplementedError
+    added = add_task(tx, task)
+    if added is not None:
+        return added
+    open_task = tx.fetch_one(_TaskId, _OPEN_SEAL_TASK, {"partition_id": task.partition_id})
+    if open_task is None:  # pragma: no cover - the open one ended between the insert and this read
+        raise StoreError("the partition's open seal task ended while another was asked for; ask again")
+    return open_task.id

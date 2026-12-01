@@ -97,6 +97,9 @@ CREATE INDEX task_delivery_id ON fcon.task (tenant_id, delivery_id);
 -- One open task per delivery (#42 round 3).
 CREATE UNIQUE INDEX task_delivery_open ON fcon.task (tenant_id, delivery_id)
     WHERE state IN ('queued', 'claimed', 'waiting');
+-- One open seal task per partition, over queued and waiting (#42 round 3).
+CREATE UNIQUE INDEX task_seal_open ON fcon.task (tenant_id, partition_id)
+    WHERE kind = 'seal' AND state IN ('queued', 'waiting');
 CREATE INDEX task_waits_for_task_id ON fcon.task (tenant_id, waits_for_task_id);
 -- The claim's index, across tenants: the one index not led by the tenant
 -- (decision 6, ADR 0027).
