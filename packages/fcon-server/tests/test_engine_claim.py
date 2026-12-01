@@ -5,11 +5,13 @@ flows, and gives it a new claim token and a lease that ends by the database's cl
 starts with no other tenant's task queued (`empty_queue`).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import psycopg
 import pytest
 
 from fcon_server.engine.claims import ClaimedTask, claim
@@ -170,3 +172,26 @@ def test_a_claimed_task_whose_lease_ended_is_not_claimed_again(store: Store, ten
     force_task(tenant, task_id, lease_ends_at=datetime.now(UTC) - timedelta(hours=1))
 
     assert claim_one(store, tenant) is None
+
+
+class _ImpatientConnect:
+    """New connections that give up waiting for a lock after two seconds, so a claim that waits fails, not hangs."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    @contextmanager
+    def connection(self) -> Generator[psycopg.Connection[tuple[object, ...]]]:
+        with psycopg.connect(self.url, options="-c lock_timeout=2000") as connection:
+            yield connection
+
+
+def test_two_claims_at_once_take_different_tasks(database_url: str, tenant: Context):
+    impatient = Store(_ImpatientConnect(database_url), FixedClock(datetime.now(UTC)), new_id)
+    add(impatient, tenant)
+    add(impatient, tenant)
+
+    with impatient.transaction(tenant) as first, impatient.transaction(tenant) as second:
+        one, other = claim(first, SETTINGS), claim(second, SETTINGS)
+
+    assert one is not None and other is not None and one.id != other.id
