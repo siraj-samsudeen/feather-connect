@@ -262,12 +262,16 @@ def test_every_reference_has_an_index_led_by_the_tenant(connection: Connection):
     references = {(str(table), str(column)) for table, column in connection.execute(REFERENCES).fetchall()}
     indexed = {reference for reference in references if connection.execute(LED_BY, list(reference)).fetchall()}
 
-    assert indexed == references == {
-        ("run", "flow_id"),
-        ("task", "run_id"),
-        ("task", "flow_id"),
-        ("task", "partition_id"),
-        ("task", "delivery_id"),
-        ("task", "waits_for_task_id"),
-        ("task_attempt", "task_id"),
-    }
+    assert (
+        indexed
+        == references
+        == {
+            ("run", "flow_id"),
+            ("task", "run_id"),
+            ("task", "flow_id"),
+            ("task", "partition_id"),
+            ("task", "delivery_id"),
+            ("task", "waits_for_task_id"),
+            ("task_attempt", "task_id"),
+        }
+    )
