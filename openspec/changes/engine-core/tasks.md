@@ -17,7 +17,7 @@ the unique indexes and the claim count first.
 - [x] 2.3 A task whose "not before" lies ahead, a waiting task and a claimed task are never claimed; the claim never takes over a claimed row
 - [x] 2.4 Race: two connections claim at once, each gets a different task, never the same
 - [x] 2.5 Fair claiming (decision 6): with flow A holding many old tasks and flow B one newer task, two claims take one of each; a flow at its cap is skipped; high priority is taken first; a waiting task holds no slot
-- [ ] 2.6 A task waiting for its predecessor is not claimable until the predecessor is done
+- [x] 2.6 A task waiting for its predecessor is not claimable until the predecessor is done
 
 ## 3. Renewing and fencing
 

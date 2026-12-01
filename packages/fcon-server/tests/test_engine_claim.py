@@ -247,3 +247,15 @@ def test_a_task_whose_predecessor_is_not_done_is_not_claimed(store: Store, tenan
     force_task(tenant, successor, waits_for_task_id=predecessor)
 
     assert claim_one(store, tenant) is None
+
+
+def test_a_task_whose_predecessor_is_done_is_claimed(store: Store, tenant: Context, force_task: ForceTask):
+    predecessor = add(store, tenant)
+    claim_one(store, tenant)
+    force_task(tenant, predecessor, state="done")
+    successor = add(store, tenant)
+    force_task(tenant, successor, waits_for_task_id=predecessor)
+
+    claimed = claim_one(store, tenant)
+
+    assert claimed is not None and claimed.id == successor
