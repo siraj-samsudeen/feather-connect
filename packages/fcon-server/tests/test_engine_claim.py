@@ -1,0 +1,149 @@
+"""Claiming a task (engine-core tasks 2.2 to 2.6, design decisions 2, 6 and 7).
+
+A claim takes one queued task whose "not before" has passed, across tenants, fairly between
+flows, and gives it a new claim token and a lease that ends by the database's clock. Every test
+starts with no other tenant's task queued (`empty_queue`).
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import pytest
+
+from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.settings import Settings
+from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.store.clock import FixedClock
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import ConnectionSource, Store
+
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
+
+type ForceTask = Callable[..., None]  # the `force_task` fixture
+
+SETTINGS = Settings(lease=timedelta(seconds=30), cap_per_flow=10)
+
+
+@dataclass(frozen=True)
+class TaskRow:
+    state: str
+    claim_token: UUID | None
+    claim_count: int
+    lease_ends_at: datetime | None
+    updated_at: datetime
+    updated_by: str
+    row_version: int
+
+
+TASK_ROW = """
+    SELECT state, claim_token, claim_count, lease_ends_at, updated_at, updated_by, row_version
+    FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s
+"""
+
+
+@dataclass(frozen=True)
+class DatabaseTime:
+    at: datetime
+
+
+def add(store: Store, tenant: Context, **values: object) -> UUID:
+    task = NewTask(**{"kind": "deliver", "flow_id": new_id(), "package_version": "1.0.0", "delivery_id": new_id(), **values})  # pyright: ignore[reportArgumentType]
+    with store.transaction(tenant) as tx:
+        task_id = add_task(tx, task)
+    assert task_id is not None
+    return task_id
+
+
+def claim_one(store: Store, tenant: Context, settings: Settings = SETTINGS) -> ClaimedTask | None:
+    with store.transaction(tenant) as tx:
+        return claim(tx, settings)
+
+
+def read(store: Store, tenant: Context, task_id: UUID) -> TaskRow:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(TaskRow, TASK_ROW, {"id": task_id})
+    assert row is not None
+    return row
+
+
+def database_time(store: Store, tenant: Context) -> datetime:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(DatabaseTime, "SELECT statement_timestamp() AS at")
+    assert row is not None
+    return row.at
+
+
+def test_a_claim_takes_a_queued_task_whose_not_before_has_passed(store: Store, tenant: Context):
+    task_id = add(store, tenant)
+
+    claimed = claim_one(store, tenant)
+
+    assert claimed is not None and claimed.id == task_id and read(store, tenant, task_id).state == "claimed"
+
+
+def test_a_claim_gives_the_task_with_its_tenant(store: Store, new_tenant: Callable[[], Context]):
+    other, mine = new_tenant(), new_tenant()
+    add(store, other)
+
+    claimed = claim_one(store, mine)
+
+    assert claimed is not None and claimed.tenant_id == other.tenant_id
+
+
+def test_with_no_task_to_claim_a_claim_gives_none(store: Store, tenant: Context):
+    assert claim_one(store, tenant) is None
+
+
+def test_a_claim_records_its_token_on_the_task(store: Store, tenant: Context):
+    task_id = add(store, tenant)
+
+    claimed = claim_one(store, tenant)
+
+    assert claimed is not None and read(store, tenant, task_id).claim_token == claimed.claim_token
+
+
+def test_each_claim_gets_a_new_token(store: Store, tenant: Context, force_task: ForceTask):
+    task_id = add(store, tenant)
+    first = claim_one(store, tenant)
+    force_task(tenant, task_id, state="queued")
+
+    second = claim_one(store, tenant)
+
+    assert first is not None and second is not None and first.claim_token != second.claim_token
+
+
+def test_each_claim_adds_one_to_the_claim_count(store: Store, tenant: Context, force_task: ForceTask):
+    task_id = add(store, tenant)
+    claim_one(store, tenant)
+    force_task(tenant, task_id, state="queued")
+
+    claimed = claim_one(store, tenant)
+
+    assert claimed is not None and claimed.claim_count == read(store, tenant, task_id).claim_count == 2
+
+
+def test_the_lease_ends_a_lease_after_the_databases_clock(store_source: ConnectionSource, tenant: Context):
+    """The store's clock is a year ahead: the lease's end follows the database's, not it."""
+    ahead = Store(store_source, FixedClock(datetime.now(UTC) + timedelta(days=365)), new_id)
+    task_id = add(ahead, tenant)
+    before = database_time(ahead, tenant)
+
+    claim_one(ahead, tenant)
+
+    after = database_time(ahead, tenant)
+    lease_ends_at = read(ahead, tenant, task_id).lease_ends_at
+    assert lease_ends_at is not None and before + SETTINGS.lease <= lease_ends_at <= after + SETTINGS.lease
+
+
+def test_a_claim_is_an_update_by_the_engine_at_the_stores_time(store_source: ConnectionSource, tenant: Context):
+    at = datetime.now(UTC).replace(microsecond=0)
+    fixed = Store(store_source, FixedClock(at), new_id)
+    task_id = add(fixed, tenant)
+
+    claim_one(fixed, tenant)
+
+    row = read(fixed, tenant, task_id)
+    assert (row.updated_at, row.updated_by, row.row_version) == (at, "system:engine", 2)

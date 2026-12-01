@@ -30,3 +30,13 @@ def force_task(database_url: str) -> Callable[..., None]:
             )
 
     return force
+
+
+@pytest.fixture
+def empty_queue(database_url: str) -> None:
+    """Cancels every queued task of every tenant, so a claim, which reads across tenants, sees only the test's own.
+
+    Earlier tests leave their tasks queued; none of them looks at its tasks again.
+    """
+    with psycopg.connect(database_url) as connection:
+        connection.execute("UPDATE fcon.task SET state = 'cancelled' WHERE state = 'queued'")
