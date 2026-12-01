@@ -1,0 +1,95 @@
+"""Renewing a claim's lease, and the token that fences every write of a claim (engine-core tasks 3.1 to 3.3).
+
+A renewal moves the lease's end by the database's clock and reports a cancel asked for; a stale
+token raises and changes nothing. Every test starts with no other tenant's task queued.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from uuid import UUID
+
+import pytest
+
+from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.errors import LeaseLostError
+from fcon_server.engine.leases import renew
+from fcon_server.engine.settings import Settings
+from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import Store
+
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
+
+type ForceTask = Callable[..., None]  # the `force_task` fixture
+
+SETTINGS = Settings(lease=timedelta(seconds=30), cap_per_flow=10)
+LONGER = Settings(lease=timedelta(hours=1), cap_per_flow=10)
+
+
+@dataclass(frozen=True)
+class Lease:
+    lease_ends_at: datetime
+    row_version: int
+    at: datetime
+
+
+LEASE = """
+    SELECT lease_ends_at, row_version, statement_timestamp() AS at
+    FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s
+"""
+
+
+def claimed_task(store: Store, tenant: Context) -> ClaimedTask:
+    task = NewTask(kind="deliver", flow_id=new_id(), package_version="1.0.0", delivery_id=new_id())
+    with store.transaction(tenant) as tx:
+        add_task(tx, task)
+    with store.transaction(tenant) as tx:
+        claimed = claim(tx, SETTINGS)
+    assert claimed is not None
+    return claimed
+
+
+def lease(store: Store, tenant: Context, task_id: UUID) -> Lease:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(Lease, LEASE, {"id": task_id})
+    assert row is not None
+    return row
+
+
+def test_a_renewal_with_the_current_token_moves_the_leases_end(store: Store, tenant: Context):
+    claimed = claimed_task(store, tenant)
+    before = lease(store, tenant, claimed.id).at
+
+    with store.transaction(tenant) as tx:
+        renew(tx, claimed, LONGER)
+
+    assert lease(store, tenant, claimed.id).lease_ends_at >= before + LONGER.lease
+
+
+def test_a_renewal_with_a_stale_token_raises(store: Store, tenant: Context):
+    claimed = claimed_task(store, tenant)
+
+    with pytest.raises(LeaseLostError), store.transaction(tenant) as tx:
+        renew(tx, replace(claimed, claim_token=new_id()), LONGER)
+
+
+def test_a_renewal_with_a_stale_token_changes_nothing(store: Store, tenant: Context):
+    claimed = claimed_task(store, tenant)
+    was = lease(store, tenant, claimed.id)
+
+    with pytest.raises(LeaseLostError), store.transaction(tenant) as tx:
+        renew(tx, replace(claimed, claim_token=new_id()), LONGER)
+
+    now = lease(store, tenant, claimed.id)
+    assert (now.lease_ends_at, now.row_version) == (was.lease_ends_at, was.row_version)
+
+
+def test_a_renewal_in_another_tenants_context_raises(store: Store, new_tenant: Callable[[], Context]):
+    """The claim gives the task's tenant; every later statement runs in a context built from it (decision 2)."""
+    owner, other = new_tenant(), new_tenant()
+    claimed = claimed_task(store, owner)
+
+    with pytest.raises(LeaseLostError), store.transaction(other) as tx:
+        renew(tx, claimed, LONGER)
