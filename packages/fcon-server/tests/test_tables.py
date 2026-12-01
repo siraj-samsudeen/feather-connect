@@ -13,6 +13,7 @@ pytestmark = pytest.mark.database
 WHO_AND_WHEN = {"tenant_id", "created_at", "created_by"}
 CHANGES = {"updated_at", "updated_by", "row_version"}
 NOT_DESCRIBED = {"fcon.migration", "fcon.audit"}  # written by the runner and by the store itself
+NOT_LED_BY_TENANT = {"task_claim"}  # the claim's index, across tenants (ADR 0027)
 
 
 def query(url: str, text: bytes, params: list[object]) -> list[tuple[object, ...]]:
@@ -76,8 +77,8 @@ def test_every_index_starts_with_the_tenant(database_url: str, table: Table):
     rows = query(
         database_url,
         b"SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]"
-        b" WHERE i.indrelid = %s::regclass",
-        [table.name],
+        b" WHERE i.indrelid = %s::regclass AND i.indexrelid::regclass::text <> ALL(%s)",
+        [table.name, [f"fcon.{name}" for name in NOT_LED_BY_TENANT]],
     )
 
     assert rows and {str(column) for (column,) in rows} == {"tenant_id"}

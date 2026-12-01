@@ -1,0 +1,273 @@
+"""The engine's three tables, as the migration makes them (engine-core design decision 4).
+
+`fcon.run`, `fcon.task` and `fcon.task_attempt`: kinds and states as text with a `CHECK`, a
+`CHECK` per kind on which references are set, and references to flows, partitions and deliveries
+indexed with no foreign key yet. Each test writes raw rows in a transaction it rolls back.
+"""
+
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+from uuid import UUID
+
+import psycopg
+import pytest
+from psycopg import sql
+
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+
+pytestmark = pytest.mark.database
+
+type Connection = psycopg.Connection[tuple[object, ...]]
+type Insert = Callable[..., UUID]
+
+AT = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+WHO = {"created_at": AT, "created_by": "system:test"}
+CHANGES = {**WHO, "updated_at": AT, "updated_by": "system:test", "row_version": 1}
+
+
+@pytest.fixture
+def connection(database_url: str) -> Iterator[Connection]:
+    with psycopg.connect(database_url) as connection:
+        yield connection
+        connection.rollback()
+
+
+def insert(connection: Connection, table: str, values: dict[str, object]) -> None:
+    connection.execute(
+        sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
+            sql.Identifier("fcon", table),
+            sql.SQL(", ").join(sql.Identifier(column) for column in values),
+            sql.SQL(", ").join(sql.Placeholder(column) for column in values),
+        ),
+        values,
+    )
+
+
+@pytest.fixture
+def add_run(connection: Connection, tenant: Context) -> Insert:
+    def add(**values: object) -> UUID:
+        row: dict[str, object] = {
+            "tenant_id": tenant.tenant_id,
+            "id": new_id(),
+            "flow_id": new_id(),
+            "started_by": "schedule",
+            "state": "queued",
+            "scheduled_at": AT,
+            **CHANGES,
+            **values,
+        }
+        insert(connection, "run", row)
+        return UUID(str(row["id"]))
+
+    return add
+
+
+@pytest.fixture
+def add_task(connection: Connection, tenant: Context, add_run: Insert) -> Insert:
+    def add(**values: object) -> UUID:
+        row: dict[str, object] = {
+            "tenant_id": tenant.tenant_id,
+            "id": new_id(),
+            "kind": "plan",
+            "state": "queued",
+            "run_id": add_run(),
+            "flow_id": new_id(),
+            "package_version": "1.0.0",
+            "priority": "normal",
+            "not_before": AT,
+            **CHANGES,
+            **values,
+        }
+        insert(connection, "task", row)
+        return UUID(str(row["id"]))
+
+    return add
+
+
+def test_a_task_of_an_unknown_kind_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_task(kind="fetch")
+
+
+def test_a_task_in_an_unknown_state_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_task(state="running")
+
+
+def test_a_task_of_an_unknown_priority_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_task(priority="urgent")
+
+
+@pytest.mark.parametrize(
+    "references",
+    [
+        {"kind": "plan"},
+        {"kind": "read"},
+        {"kind": "read", "partition_id": new_id(), "interval_at": AT},
+        {"kind": "seal", "partition_id": new_id()},
+        {"kind": "deliver", "delivery_id": new_id()},
+        {"kind": "deliver", "delivery_id": new_id(), "partition_id": new_id(), "run_id": None},
+    ],
+    ids=repr,
+)
+def test_a_task_with_the_references_its_kind_takes_goes_in(add_task: Insert, references: dict[str, object]):
+    add_task(**references)
+
+
+@pytest.mark.parametrize(
+    "references",
+    [
+        {"kind": "plan", "partition_id": new_id()},
+        {"kind": "plan", "run_id": None},
+        {"kind": "read", "delivery_id": new_id()},
+        {"kind": "seal"},
+        {"kind": "seal", "partition_id": new_id(), "interval_at": AT},
+        {"kind": "deliver"},
+        {"kind": "deliver", "delivery_id": new_id(), "interval_at": AT},
+    ],
+    ids=repr,
+)
+def test_a_task_with_references_its_kind_does_not_take_is_refused(add_task: Insert, references: dict[str, object]):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_task(**references)
+
+
+def test_a_waiting_task_without_its_reason_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_task(state="waiting")
+
+
+def test_a_waiting_task_of_an_unknown_reason_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_task(state="waiting", waiting_reason="tired")
+
+
+def test_a_claimed_task_without_its_token_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_task(state="claimed", lease_ends_at=AT)
+
+
+def test_a_task_waiting_for_a_task_that_is_not_there_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        add_task(state="waiting", waiting_reason="predecessor", waits_for_task_id=new_id())
+
+
+def test_a_task_of_a_run_that_is_not_there_is_refused(add_task: Insert):
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        add_task(run_id=new_id())
+
+
+def test_a_run_started_in_an_unknown_way_is_refused(add_run: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_run(started_by="whim")
+
+
+def test_a_run_in_an_unknown_state_is_refused(add_run: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_run(state="paused")
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        {"started_by": "schedule", "scheduled_at": AT},
+        {"started_by": "day", "scheduled_at": None, "day": AT.date(), "time_zone": "Europe/Paris"},
+        {"started_by": "readiness", "scheduled_at": None, "start_key": "2026-11-30"},
+        {"started_by": "hand", "scheduled_at": None, "start_key": "request-1"},
+        {"started_by": "backfill", "scheduled_at": None},
+    ],
+    ids=repr,
+)
+def test_a_run_with_the_start_key_its_kind_takes_goes_in(add_run: Insert, start: dict[str, object]):
+    add_run(**start)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        {"started_by": "schedule", "scheduled_at": None},
+        {"started_by": "schedule", "start_key": "request-1"},
+        {"started_by": "day", "scheduled_at": None, "day": AT.date()},
+        {"started_by": "readiness", "scheduled_at": None},
+        {"started_by": "hand", "start_key": "request-1"},
+        {"started_by": "backfill"},
+    ],
+    ids=repr,
+)
+def test_a_run_with_a_start_key_its_kind_does_not_take_is_refused(add_run: Insert, start: dict[str, object]):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_run(**start)
+
+
+def test_a_skipped_run_without_its_reason_is_refused(add_run: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_run(state="skipped")
+
+
+def test_a_run_with_a_reason_that_is_not_skipped_is_refused(add_run: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        add_run(skip_reason="previous run still going")
+
+
+def attempt(tenant: Context, task_id: UUID, **values: object) -> dict[str, object]:
+    return {
+        "tenant_id": tenant.tenant_id,
+        "id": new_id(),
+        "task_id": task_id,
+        "claim_token": new_id(),
+        "attempt": 1,
+        "outcome": "done",
+        "started_at": AT,
+        "ended_at": AT,
+        **WHO,
+        **values,
+    }
+
+
+def test_an_attempt_of_a_task_goes_in(connection: Connection, tenant: Context, add_task: Insert):
+    insert(connection, "task_attempt", attempt(tenant, add_task(), outcome="retried", error_class="passing"))
+
+
+def test_an_attempt_with_an_unknown_outcome_is_refused(connection: Connection, tenant: Context, add_task: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        insert(connection, "task_attempt", attempt(tenant, add_task(), outcome="lost"))
+
+
+def test_an_attempt_with_an_unknown_error_class_is_refused(connection: Connection, tenant: Context, add_task: Insert):
+    with pytest.raises(psycopg.errors.CheckViolation):
+        insert(connection, "task_attempt", attempt(tenant, add_task(), outcome="failed", error_class="fatal"))
+
+
+def test_an_attempt_of_a_task_that_is_not_there_is_refused(connection: Connection, tenant: Context):
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        insert(connection, "task_attempt", attempt(tenant, new_id()))
+
+
+REFERENCES = """
+    SELECT c.relname, a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relnamespace = 'fcon'::regnamespace AND c.relname IN ('run', 'task', 'task_attempt')
+        AND a.attname LIKE '%%\\_id' AND a.attname NOT IN ('tenant_id', 'id') AND NOT a.attisdropped
+"""
+LED_BY = """
+    SELECT 1 FROM pg_index i
+    WHERE i.indrelid = ('fcon.' || %s)::regclass AND i.indpred IS NULL
+        AND i.indkey[0] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = 'tenant_id')
+        AND i.indkey[1] = (SELECT attnum FROM pg_attribute WHERE attrelid = i.indrelid AND attname = %s)
+"""
+
+
+def test_every_reference_has_an_index_led_by_the_tenant(connection: Connection):
+    references = {(str(table), str(column)) for table, column in connection.execute(REFERENCES).fetchall()}
+    indexed = {reference for reference in references if connection.execute(LED_BY, list(reference)).fetchall()}
+
+    assert indexed == references == {
+        ("run", "flow_id"),
+        ("task", "run_id"),
+        ("task", "flow_id"),
+        ("task", "partition_id"),
+        ("task", "delivery_id"),
+        ("task", "waits_for_task_id"),
+        ("task_attempt", "task_id"),
+    }
