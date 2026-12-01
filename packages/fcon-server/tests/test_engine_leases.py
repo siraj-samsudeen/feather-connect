@@ -103,3 +103,12 @@ def test_a_renewal_reports_a_cancel_asked_for(store: Store, tenant: Context, for
         cancel_asked = renew(tx, claimed, SETTINGS)
 
     assert cancel_asked is True
+
+
+def test_a_renewal_without_a_cancel_asked_for_reports_none(store: Store, tenant: Context):
+    claimed = claimed_task(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        cancel_asked = renew(tx, claimed, SETTINGS)
+
+    assert cancel_asked is False
