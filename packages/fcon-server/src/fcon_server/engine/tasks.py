@@ -4,7 +4,7 @@ A task is added queued, its "not before" the database's clock (ADR 0026). Called
 scheduler (#44), by a plan or a seal task's effect, and by the ledger (#36).
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -54,7 +54,18 @@ def add_task(tx: Transaction, task: NewTask) -> UUID | None:
 
     Its "not before" is left to the column's default, the database's clock (ADR 0026).
     """
-    key = tx.insert_if_absent(TASK, {**asdict(task), "state": "queued"})
+    values = {
+        "kind": task.kind,
+        "state": "queued",
+        "flow_id": task.flow_id,
+        "package_version": task.package_version,
+        "run_id": task.run_id,
+        "partition_id": task.partition_id,
+        "delivery_id": task.delivery_id,
+        "interval_at": task.interval_at,
+        "priority": task.priority,
+    }
+    key = tx.insert_if_absent(TASK, values)
     return None if key is None else UUID(str(key["id"]))
 
 

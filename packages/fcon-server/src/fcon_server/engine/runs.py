@@ -5,7 +5,7 @@ firing and a run by hand by a key of their own; a backfill has none. Called by t
 (#44) and by a person starting a run.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
@@ -34,5 +34,14 @@ class NewRun:
 
 def add_run(tx: Transaction, run: NewRun) -> UUID | None:
     """Adds `run`, queued; gives its id, or None when its start has a run already."""
-    key = tx.insert_if_absent(RUN, {**asdict(run), "state": "queued"})
+    values = {
+        "flow_id": run.flow_id,
+        "started_by": run.started_by,
+        "state": "queued",
+        "scheduled_at": run.scheduled_at,
+        "start_key": run.start_key,
+        "day": run.day,
+        "time_zone": run.time_zone,
+    }
+    key = tx.insert_if_absent(RUN, values)
     return None if key is None else UUID(str(key["id"]))
