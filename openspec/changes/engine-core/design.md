@@ -84,7 +84,9 @@ idle tenant costs a query per round, and fairness across tenants becomes a secon
 The engine's own moves (claim, renew, finish, retry, wait, wake, reclaim, close) are fenced plain
 SQL in the engine's store module, with no audit record. They still set `updated_at`, `updated_by`
 (`system:engine`) and the row version, so an operator's edit read at an older version is refused
-(convention 13). Their record is the task's attempts (decision 4), its states and times, and the
+(convention 13). A renewal is the exception: it moves only the lease's end, since an operator
+would otherwise nearly always find a running task changed by someone else (changed 02-Dec-2026,
+review round 1). Their record is the task's attempts (decision 4), its states and times, and the
 log lines. An operator's cancel or retry goes through the store's helpers with its audit record.
 The engine's own creation of work (scheduled runs, poll tasks, a plan's reads and seal task,
 deliver tasks) is unaudited too, through a store insert that fills the who-and-when columns and
