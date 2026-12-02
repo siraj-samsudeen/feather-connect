@@ -24,6 +24,7 @@ from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.sweeper import catch_missed_wakes, reclaim_expired_leases
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
+from fcon_server.engine.waits import wake
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
@@ -298,3 +299,25 @@ def test_a_read_finished_while_the_sweeper_waits_for_its_run_stays_done(
     sweeper.join(timeout=10)
 
     assert read_task(store, tenant, claimed.id).state == "done"
+
+
+def test_a_task_woken_while_the_sweeper_waits_for_it_is_woken_once(
+    database_url: str, tenant: Context, flow_id: UUID, force_task: ForceTask, caplog: pytest.LogCaptureFixture
+):
+    """The predecessor's transaction wakes it after the sweeper's scan saw it waiting; the sweeper's wake finds it queued."""
+    store = Store(_OwnConnections(database_url), FixedClock(datetime.now(UTC)), new_id)
+    predecessor = add(store, tenant, flow_id)
+    force_task(tenant, predecessor, state="done")
+    successor = successor_of(store, tenant, flow_id, force_task, predecessor)
+    before = read_task(store, tenant, successor)
+    sweeper = threading.Thread(target=catch_missed_wakes, args=(store, tenant))
+
+    with caplog.at_level("INFO", logger="fcon.engine"):
+        with store.transaction(tenant) as tx:
+            wake(tx, successor)
+            sweeper.start()
+            wait_until_the_sweeper_waits(database_url, "%UPDATE fcon.task AS task%")
+        sweeper.join(timeout=10)
+
+    caught = [record for record in caplog.records if str(successor) in record.getMessage()]
+    assert (read_task(store, tenant, successor).row_version, caught) == (before.row_version + 1, [])
