@@ -50,7 +50,7 @@ the unique indexes and the claim count first.
 - [x] 6.4 Race (decision 5): two last reads end at once in two connections, and the run is finished exactly once
 - [x] 6.5 Overlap queue: a run waiting behind another has its plan task waiting; finishing the earlier run wakes it
 - [x] 6.6 Cancel a run: its plan, read and seal tasks cancelled, its deliver tasks untouched; never a readiness, hand-started or day's run by overlap
-- [ ] 6.7 A day's run: a failed task inside it doesn't end it; it closes after its day ends in the flow's time zone and its seal tasks are done, failed if any task failed
+- [x] 6.7 A day's run: a failed task inside it doesn't end it; it closes after its day ends in the flow's time zone and its seal tasks are done, failed if any task failed
 
 ## 7. The seal task's barrier
 

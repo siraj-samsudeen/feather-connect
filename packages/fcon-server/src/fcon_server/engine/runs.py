@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fcon_server.engine import ENGINE
 from fcon_server.engine.errors import StateMoveError
@@ -75,6 +76,28 @@ _OPEN_TASKS = """
         AND state IN ('queued', 'waiting', 'claimed')
     ORDER BY id
     FOR UPDATE
+"""
+
+_LOCKED_DAY_RUN = """
+    SELECT day, time_zone FROM fcon.run
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND started_by = 'day' AND state = 'running'
+    FOR UPDATE
+"""
+
+# A day's run whose seal tasks are all done closes: failed if any of its tasks failed.
+_CLOSE = """
+    WITH tasks AS (
+        SELECT count(*) FILTER (WHERE kind = 'seal' AND state <> 'done') AS seals_not_done,
+            count(*) FILTER (WHERE state = 'failed') AS failed
+        FROM fcon.task
+        WHERE tenant_id = %(tenant_id)s AND run_id = %(id)s
+    )
+    UPDATE fcon.run AS run
+    SET state = CASE WHEN tasks.failed > 0 THEN 'failed' ELSE 'succeeded' END,
+        updated_at = %(now)s, updated_by = %(engine)s, row_version = run.row_version + 1
+    FROM tasks
+    WHERE run.tenant_id = %(tenant_id)s AND run.id = %(id)s AND tasks.seals_not_done = 0
+    RETURNING run.tenant_id, run.id, run.flow_id, run.state
 """
 
 _START = """
@@ -146,6 +169,14 @@ class _LockedRun:
 
 
 @dataclass(frozen=True)
+class _DayRun:
+    """A running day's run, as closing reads it: its day, in its flow's time zone."""
+
+    day: date
+    time_zone: str
+
+
+@dataclass(frozen=True)
 class _OpenTask:
     """One of a run's open tasks, at the version it is cancelled at."""
 
@@ -173,8 +204,13 @@ def finish_run(tx: Transaction, run_id: UUID) -> None:
     finished = tx.fetch_one(_Finished, _FINISH, {"id": run_id, "now": tx.now(), "engine": ENGINE})
     if finished is None:
         return
-    logger.info("tenant %s: run %s of flow %s %s", finished.tenant_id, finished.id, finished.flow_id, finished.state)
+    _log_finished(finished)
     _wake_next_run(tx, finished.flow_id)
+
+
+def _log_finished(run: _Finished) -> None:
+    """Logs the run that finished: its tenant, id, flow and state (design, supporting choices: logs)."""
+    logger.info("tenant %s: run %s of flow %s %s", run.tenant_id, run.id, run.flow_id, run.state)
 
 
 def _wake_next_run(tx: Transaction, flow_id: UUID) -> None:
@@ -229,4 +265,16 @@ def cancel_run(tx: Transaction, run_id: UUID, row_version: int, *, by_overlap: b
 
 
 def close_day_run(tx: Transaction, run_id: UUID) -> None:
-    """Stub."""
+    """Closes the day's run `run_id` once its day has ended in its time zone and its seal tasks are done.
+
+    It closes failed if any of its tasks failed, succeeded otherwise (#42 round 3 fix 1); the
+    application's clock decides the day (design decision 7). A run that isn't a running day's
+    run, or isn't due, is left as it is, so the sweeper (8.3) may call it again. The engine's own
+    move: no audit record (ADR 0030).
+    """
+    run = tx.fetch_one(_DayRun, _LOCKED_DAY_RUN, {"id": run_id})
+    if run is None or tx.now().astimezone(ZoneInfo(run.time_zone)).date() <= run.day:
+        return
+    closed = tx.fetch_one(_Finished, _CLOSE, {"id": run_id, "now": tx.now(), "engine": ENGINE})
+    if closed is not None:
+        _log_finished(closed)
