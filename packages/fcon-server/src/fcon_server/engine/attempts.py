@@ -16,6 +16,7 @@ from uuid import UUID
 from fcon_server.engine import ENGINE
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.errors import LeaseLostError
+from fcon_server.engine.runs import finish_run, lock_run, run_held_open
 from fcon_server.engine.settings import Settings
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Transaction
@@ -79,8 +80,13 @@ _END = """
 def _end(tx: Transaction, claimed: ClaimedTask, state: str, **changes: object) -> None:
     """Ends the claimed task's attempt, moving the task to `state`; `changes` sets the tries spent, wait and error.
 
-    Raises `LeaseLostError` when the claim's token is no longer the task's: nothing is written.
+    A plan, read or seal task's run is locked first and finished afterwards if this was its last
+    open task (design decision 5). Raises `LeaseLostError` when the claim's token is no longer
+    the task's: nothing is written.
     """
+    run_id = run_held_open(claimed.kind, claimed.run_id)
+    if run_id is not None:
+        lock_run(tx, run_id)
     params = {
         "id": claimed.id,
         "claim_token": claimed.claim_token,
@@ -97,6 +103,8 @@ def _end(tx: Transaction, claimed: ClaimedTask, state: str, **changes: object) -
     }
     if tx.fetch_one(_Ended, _END, params) is None:
         raise LeaseLostError
+    if run_id is not None:
+        finish_run(tx, run_id)
 
 
 def finish(tx: Transaction, claimed: ClaimedTask) -> None:

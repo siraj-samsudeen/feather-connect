@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from uuid import UUID
 
 from fcon_server.engine.errors import StateMoveError
+from fcon_server.engine.runs import finish_run, lock_run, run_held_open
 from fcon_server.store.errors import NotFoundError
 from fcon_server.store.tables import TASK
 from fcon_server.store.transaction import Transaction
@@ -45,7 +46,7 @@ def cancel_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
     """Cancels the task `task_id` if queued or waiting; flags it, for its worker to stop, if claimed.
 
     A claimed task's worker sees the flag at its next renewal and ends the task as cancelled
-    (`finish_cancelled`). Raises `StateMoveError` for a task that has ended, `NotFoundError` for
+    (`finish_cancelled`). Cancelling a run's last open plan, read or seal task finishes the run. Raises `StateMoveError` for a task that has ended, `NotFoundError` for
     none, and `ChangedBySomeoneElseError` when it is no longer at `row_version`.
     """
     task = _read_task(tx, task_id)
@@ -54,7 +55,12 @@ def cancel_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
         return
     if task.state not in ("queued", "waiting"):
         raise StateMoveError(f"a {task.state} task cannot be cancelled")
+    run_id = run_held_open(task.kind, task.run_id)
+    if run_id is not None:
+        lock_run(tx, run_id)
     tx.update(TASK, {"id": task_id}, {"state": "cancelled", "waiting_reason": None}, row_version)
+    if run_id is not None:
+        finish_run(tx, run_id)
 
 
 def retry_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
