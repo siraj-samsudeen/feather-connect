@@ -41,6 +41,24 @@ _FINISH = """
     RETURNING run.tenant_id, run.id, run.flow_id, run.state
 """
 
+# The plan task, waiting for its predecessor, of the oldest run of the flow queued behind the one
+# that finished (#42 round 3, the overlap queue).
+_WAKE_NEXT_RUN = """
+    UPDATE fcon.task AS task
+    SET state = 'queued', waiting_reason = NULL,
+        updated_at = %(now)s, updated_by = %(engine)s, row_version = task.row_version + 1
+    WHERE task.tenant_id = %(tenant_id)s AND task.id = (
+        SELECT plan.id
+        FROM fcon.task AS plan
+        JOIN fcon.run AS run ON run.tenant_id = plan.tenant_id AND run.id = plan.run_id
+        WHERE plan.tenant_id = %(tenant_id)s AND run.tenant_id = %(tenant_id)s AND run.flow_id = %(flow_id)s
+            AND run.state = 'queued' AND plan.kind = 'plan' AND plan.state = 'waiting'
+            AND plan.waiting_reason = 'predecessor'
+        ORDER BY run.created_at, run.id
+        LIMIT 1
+    )
+"""
+
 _START = """
     UPDATE fcon.run SET state = 'running', updated_at = %(now)s, updated_by = %(engine)s, row_version = row_version + 1
     WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'queued'
@@ -114,12 +132,13 @@ def finish_run(tx: Transaction, run_id: UUID) -> None:
     """Finishes the run `run_id` if its plan, read and seal tasks have all ended, and logs it.
 
     Called, with the run locked by `lock_run`, in the transaction that ends one of those tasks.
+    A run that finishes wakes the next run of its flow queued behind it.
     """
     finished = tx.fetch_one(_Finished, _FINISH, {"id": run_id, "now": tx.now(), "engine": ENGINE})
-    if finished is not None:
-        logger.info(
-            "tenant %s: run %s of flow %s %s", finished.tenant_id, finished.id, finished.flow_id, finished.state
-        )
+    if finished is None:
+        return
+    logger.info("tenant %s: run %s of flow %s %s", finished.tenant_id, finished.id, finished.flow_id, finished.state)
+    tx.execute(_WAKE_NEXT_RUN, {"flow_id": finished.flow_id, "now": tx.now(), "engine": ENGINE})
 
 
 def _first_state(run: NewRun) -> str:

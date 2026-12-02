@@ -48,7 +48,7 @@ the unique indexes and the claim count first.
 - [x] 6.2 A run goes queued to running at its first plan claim
 - [x] 6.3 The run finishes in the transaction that makes its last plan, read or seal task terminal: succeeded, or failed if one failed; a failed run is final; deliver tasks don't hold it open
 - [x] 6.4 Race (decision 5): two last reads end at once in two connections, and the run is finished exactly once
-- [ ] 6.5 Overlap queue: a run waiting behind another has its plan task waiting; finishing the earlier run wakes it
+- [x] 6.5 Overlap queue: a run waiting behind another has its plan task waiting; finishing the earlier run wakes it
 - [ ] 6.6 Cancel a run: its plan, read and seal tasks cancelled, its deliver tasks untouched; never a readiness, hand-started or day's run by overlap
 - [ ] 6.7 A day's run: a failed task inside it doesn't end it; it closes after its day ends in the flow's time zone and its seal tasks are done, failed if any task failed
 

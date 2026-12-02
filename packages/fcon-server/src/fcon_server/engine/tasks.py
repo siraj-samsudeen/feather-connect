@@ -52,14 +52,18 @@ _OPEN_SEAL_TASK = """
 
 
 def add_task(tx: Transaction, task: NewTask) -> UUID | None:
-    """Adds `task`, queued; gives its id, or None when a unique rule finds one like it there already.
+    """Adds `task`, queued, or waiting when it has a waiting reason; gives its id, or None when a unique rule finds one like it.
+
+    A run queued behind another (overlap) has its plan task added waiting for its predecessor,
+    and woken when the earlier run finishes.
 
     Its "not before" is left to the column's default, the database's clock (ADR 0029). The
     engine's own work: no audit record (ADR 0030).
     """
     values = {
         "kind": task.kind,
-        "state": "queued",
+        "state": "queued" if task.waiting_reason is None else "waiting",
+        "waiting_reason": task.waiting_reason,
         "flow_id": task.flow_id,
         "package_version": task.package_version,
         "run_id": task.run_id,
