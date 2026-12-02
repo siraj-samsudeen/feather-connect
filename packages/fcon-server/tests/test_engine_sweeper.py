@@ -7,18 +7,24 @@ tests' rows too, so each test looks only at its own tenant's. Every test starts 
 tenant's task queued.
 """
 
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import psycopg
 import pytest
 
+from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.sweeper import reclaim_expired_leases
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
+from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
@@ -164,3 +170,54 @@ def test_a_read_failed_by_the_reclaim_fails_its_run(
     reclaim_expired_leases(store, tenant)
 
     assert read_run(store, tenant, run_id).state == "failed"
+
+
+class _OwnConnections:
+    """A new connection per transaction, so two threads hold two transactions; a lock waited on over 10 s fails."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    @contextmanager
+    def connection(self) -> Generator[psycopg.Connection[tuple[object, ...]]]:
+        with psycopg.connect(self.url, options="-c lock_timeout=10000") as connection:
+            yield connection
+
+
+WAITING_FOR_THE_RUN = """
+    SELECT count(*) FROM pg_stat_activity
+    WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%%FROM fcon.run%%FOR UPDATE%%'
+"""
+
+
+def wait_until_a_transaction_waits_for_a_run(database_url: str) -> None:
+    """Returns once another connection is waiting for a run's lock; fails after 10 s."""
+    deadline = time.monotonic() + 10
+    with psycopg.connect(database_url, autocommit=True) as connection:
+        while time.monotonic() < deadline:
+            row = connection.execute(WAITING_FOR_THE_RUN).fetchone()
+            if row is not None and row[0] > 0:
+                return
+            time.sleep(0.01)
+    pytest.fail("the sweeper never waited for the run's lock")
+
+
+def test_a_read_finished_while_the_sweeper_waits_for_its_run_stays_done(
+    database_url: str, tenant: Context, flow_id: UUID, force_task: ForceTask, force_run: ForceTask
+):
+    """The worker finishes just after its lease ended; the sweeper's scan saw it claimed, and its reclaim finds it done."""
+    store = Store(_OwnConnections(database_url), FixedClock(datetime.now(UTC)), new_id)
+    run_id = a_run(store, tenant, flow_id)
+    force_run(tenant, run_id, state="running")
+    add(store, tenant, flow_id, kind="read", run_id=run_id)
+    claimed = claim_one(store, tenant)
+    force_task(tenant, claimed.id, lease_ends_at=EXPIRED)
+    sweeper = threading.Thread(target=reclaim_expired_leases, args=(store, tenant))
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+        sweeper.start()
+        wait_until_a_transaction_waits_for_a_run(database_url)
+    sweeper.join(timeout=10)
+
+    assert read_task(store, tenant, claimed.id).state == "done"
