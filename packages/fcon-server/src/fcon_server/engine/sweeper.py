@@ -12,7 +12,7 @@ token.
 import logging
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import LiteralString
 from uuid import UUID
 from zoneinfo import ZoneInfoNotFoundError
@@ -42,7 +42,7 @@ class _ExpiredLease:
     id: UUID
     kind: str
     run_id: UUID | None
-    claim_token: UUID
+    claim_token: UUID = field(repr=False)  # never in a log line (design § Threats)
 
 
 @dataclass(frozen=True)
