@@ -44,7 +44,7 @@ the unique indexes and the claim count first.
 
 ## 6. Runs
 
-- [ ] 6.1 Create a run: queued, or skipped with its reason and no tasks; a day's run created running
+- [x] 6.1 Create a run: queued, or skipped with its reason and no tasks; a day's run created running
 - [ ] 6.2 A run goes queued to running at its first plan claim
 - [ ] 6.3 The run finishes in the transaction that makes its last plan, read or seal task terminal: succeeded, or failed if one failed; a failed run is final; deliver tasks don't hold it open
 - [ ] 6.4 Race (decision 5): two last reads end at once in two connections, and the run is finished exactly once
