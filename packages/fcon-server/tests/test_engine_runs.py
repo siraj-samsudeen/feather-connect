@@ -538,6 +538,27 @@ def test_cancelling_a_running_run_wakes_the_run_queued_behind_it(
     assert task_state(store, tenant, plan).state == "queued"
 
 
+@dataclass(frozen=True)
+class RunIdOf:
+    run_id: UUID
+
+
+def test_cancelling_a_queued_run_wakes_no_run_behind_it(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    running_run(store, tenant, flow_id, force_run)
+    queued_plan = queued_behind(store, tenant, flow_id, SCHEDULED.replace(hour=7))
+    later_plan = queued_behind(store, tenant, flow_id, SCHEDULED.replace(hour=8))
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            RunIdOf, "SELECT run_id FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": queued_plan}
+        )
+    assert row is not None
+    cancel_the_run(store, tenant, row.run_id)
+
+    assert task_state(store, tenant, later_plan).state == "waiting"
+
+
 def test_cancelling_a_run_that_is_not_there_is_refused(store: Store, tenant: Context):
     with pytest.raises(NotFoundError), store.transaction(tenant) as tx:
         cancel_run(tx, new_id(), 1)
