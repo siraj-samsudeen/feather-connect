@@ -3,8 +3,10 @@
 The scheduler's leader (#44) runs each job now and then. A job scans every tenant through the
 store's one way across tenants (`across_tenants`, ADR 0030), then writes each row it found in a
 transaction of that row's tenant, so the tenant comes from the job (convention 11). Every write
-rechecks what the scan saw, so a job is safe to run twice, or beside a worker. The engine's own
-moves: `system:engine`, no audit record; one log line under `fcon.engine` per action, never a token.
+rechecks what the scan saw, so a job is safe to run twice, or beside a worker. A row whose write
+fails is logged and left for the next sweep, so it never holds up the rows after it. The engine's
+own moves: `system:engine`, no audit record; one log line under `fcon.engine` per action, never a
+token.
 """
 
 import logging
@@ -13,16 +15,23 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import LiteralString
 from uuid import UUID
+from zoneinfo import ZoneInfoNotFoundError
 
 from fcon_server.engine import ENGINE
 from fcon_server.engine.runs import close_day_run, finish_run, lock_run, run_held_open
 from fcon_server.store.across_tenants import AcrossTenants
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store, Transaction
 
 logger = logging.getLogger("fcon.engine")
 
 CLAIMS_BEFORE_FAILING = 3  # claims with no recorded end before a task fails (#42 round 3 fix 4)
+
+# What one row's write can fail with: the store's errors, which every database error becomes, and
+# a day's run's time zone the database takes but Python doesn't know (a bad one raises ValueError).
+# Anything else is a bug, and stops the sweep.
+_ROW_ERRORS = (StoreError, ValueError, ZoneInfoNotFoundError)
 
 
 @dataclass(frozen=True)
@@ -126,6 +135,19 @@ def _in_tenant(store: Store, sweeper: Context, tenant_id: str) -> Generator[Tran
         yield tx
 
 
+@contextmanager
+def _logged_and_skipped(row: str) -> Generator[None]:
+    """Logs a warning naming `row` (its tenant, run, task and kind) when its write fails, and lets the sweep go on.
+
+    Wraps the row's whole transaction, which has rolled back by then; the row is tried again at
+    the next sweep. The error's own message names no token: the store's never do.
+    """
+    try:
+        yield
+    except _ROW_ERRORS as err:
+        logger.warning("%s: not swept, tried again next time: %s: %s", row, type(err).__name__, err)
+
+
 def _scan[R](store: Store, sweeper: Context, row: type[R], statement: AcrossTenants) -> list[R]:
     """The rows the cross-tenant scan `statement` finds, read in a transaction of the sweep's context.
 
@@ -149,7 +171,8 @@ def reclaim_expired_leases(store: Store, sweeper: Context) -> None:
     task's tenant. A lost lease spends no try and writes no attempt (#42 round 3).
     """
     for lease in _scan(store, sweeper, _ExpiredLease, "expired_leases"):
-        with _in_tenant(store, sweeper, lease.tenant_id) as tx:
+        row = f"tenant {lease.tenant_id}: {lease.kind} task {lease.id} of run {lease.run_id}"
+        with _logged_and_skipped(row), _in_tenant(store, sweeper, lease.tenant_id) as tx:
             _reclaim(tx, lease)
 
 
@@ -186,25 +209,24 @@ def catch_missed_wakes(store: Store, sweeper: Context) -> None:
     """
     for statement, wake in _WAKES:
         for missed in _scan(store, sweeper, _MissedWake, statement):
-            with _in_tenant(store, sweeper, missed.tenant_id) as tx:
+            row = f"tenant {missed.tenant_id}: {missed.kind} task {missed.id} of run {missed.run_id}"
+            woken = None
+            with _logged_and_skipped(row), _in_tenant(store, sweeper, missed.tenant_id) as tx:
                 woken = _engine_move(tx, wake, id=missed.id)
             if woken is not None:
-                logger.info(
-                    "tenant %s: %s task %s of run %s: missed wake caught, queued again",
-                    missed.tenant_id,
-                    missed.kind,
-                    missed.id,
-                    missed.run_id,
-                )
+                logger.info("%s: missed wake caught, queued again", row)
 
 
 def close_ended_day_runs(store: Store, sweeper: Context) -> None:
-    """Closes every day's run whose day has ended in its flow's time zone and whose seal tasks are done.
+    """Closes every day's run whose day has ended in its flow's time zone and whose seal tasks are done or cancelled.
 
     `close_day_run` closes each, failed if any of its tasks failed, and logs it; one whose seal
     tasks are still open is left running for a later sweep. `sweeper` is the sweep's context, as
     for the reclaim.
     """
     for run in _scan(store, sweeper, _DayRun, "ended_day_runs"):
-        with _in_tenant(store, sweeper, run.tenant_id) as tx:
+        with (
+            _logged_and_skipped(f"tenant {run.tenant_id}: day's run {run.id}"),
+            _in_tenant(store, sweeper, run.tenant_id) as tx,
+        ):
             close_day_run(tx, run.id)
