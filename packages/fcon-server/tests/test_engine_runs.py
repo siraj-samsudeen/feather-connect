@@ -711,6 +711,24 @@ def test_a_days_run_stays_open_while_a_seal_task_is_not_done(
     assert read_run(store, tenant, run_id).state == "running"
 
 
+def test_a_days_run_closes_with_a_cancelled_seal_task(
+    store: Store,
+    store_source: ConnectionSource,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    new_partition: Callable[[Context], UUID],
+):
+    """A cancelled seal task has ended: it no longer holds the day's run open."""
+    run_id = days_run(store, tenant, flow_id)
+    seal_task_of(store, tenant, run_id, flow_id, new_partition(tenant), force_task, "done")
+    seal_task_of(store, tenant, run_id, flow_id, new_partition(tenant), force_task, "cancelled")
+
+    close_at(store_source, tenant, run_id, AFTER_THE_DAY)
+
+    assert read_run(store, tenant, run_id).state == "succeeded"
+
+
 def test_a_days_run_closes_failed_when_one_of_its_tasks_failed(
     store: Store,
     store_source: ConnectionSource,
