@@ -156,3 +156,8 @@ def start_run(tx: Transaction, run_id: UUID) -> None:
     the task's (design decision 5). The engine's own move: no audit record (ADR 0030).
     """
     tx.execute(_START, {"id": run_id, "now": tx.now(), "engine": ENGINE})
+
+
+def cancel_run(tx: Transaction, run_id: UUID, row_version: int, *, by_overlap: bool = False) -> None:
+    """Stub."""
+    raise NotImplementedError
