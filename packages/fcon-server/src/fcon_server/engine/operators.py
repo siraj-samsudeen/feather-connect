@@ -16,12 +16,29 @@ from fcon_server.store.transaction import Transaction
 
 @dataclass(frozen=True)
 class _Task:
-    """A task's state, as an operator's action reads it."""
+    """A task's state, kind and run, as an operator's action reads it."""
 
+    state: str
+    kind: str
+    run_id: UUID | None
+
+
+_TASK = "SELECT state, kind, run_id FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+@dataclass(frozen=True)
+class _Run:
+    """How a run started, and its state."""
+
+    started_by: str
     state: str
 
 
-_TASK = "SELECT state FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+# Locked, so a day's run can't close while its seal task is requeued (design decision 5: the run
+# before the task).
+_LOCKED_RUN = """
+    SELECT started_by, state FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s FOR UPDATE
+"""
 
 
 def cancel_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
@@ -31,9 +48,7 @@ def cancel_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
     (`finish_cancelled`). Raises `StateMoveError` for a task that has ended, `NotFoundError` for
     none, and `ChangedBySomeoneElseError` when it is no longer at `row_version`.
     """
-    task = tx.fetch_one(_Task, _TASK, {"id": task_id})
-    if task is None:
-        raise NotFoundError
+    task = _read_task(tx, task_id)
     if task.state == "claimed":
         tx.update(TASK, {"id": task_id}, {"is_cancel_requested": True}, row_version)
         return
@@ -43,5 +58,34 @@ def cancel_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
 
 
 def retry_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
-    """Stub."""
-    raise NotImplementedError
+    """Requeues the failed task `task_id`: a deliver task, or a seal task of a day's run still open.
+
+    A failed run is final (#42 round 3 fix 5): its plan, read and seal tasks are retried by a new
+    run started by hand. Raises `StateMoveError` for any other task, `NotFoundError` for none, and
+    `ChangedBySomeoneElseError` when it is no longer at `row_version`.
+    """
+    task = _read_task(tx, task_id)
+    if task.state != "failed" or not _is_retried_by_hand(tx, task):
+        raise StateMoveError(
+            f"only a failed deliver task, or a failed seal task of a day's run still open, is retried: "
+            f"this is a {task.state} {task.kind} task"
+        )
+    tx.update(TASK, {"id": task_id}, {"state": "queued"}, row_version)
+
+
+def _read_task(tx: Transaction, task_id: UUID) -> _Task:
+    """The task `task_id`'s state, kind and run; raises `NotFoundError` when there is none."""
+    task = tx.fetch_one(_Task, _TASK, {"id": task_id})
+    if task is None:
+        raise NotFoundError
+    return task
+
+
+def _is_retried_by_hand(tx: Transaction, task: _Task) -> bool:
+    """Whether a failed task of `task`'s kind and run is one an operator may requeue; locks its run first."""
+    if task.kind == "deliver":
+        return True
+    if task.kind != "seal":
+        return False
+    run = tx.fetch_one(_Run, _LOCKED_RUN, {"id": task.run_id})
+    return run is not None and run.started_by == "day" and run.state == "running"

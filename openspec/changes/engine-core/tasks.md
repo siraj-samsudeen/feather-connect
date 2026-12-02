@@ -40,7 +40,7 @@ the unique indexes and the claim count first.
 ## 5. Cancelling and an operator's retry
 
 - [x] 5.1 Cancel a queued or waiting task at once; a claimed task gets its flag and is cancelled by the worker's `finish` as cancelled
-- [ ] 5.2 An operator's retry requeues a failed deliver task, or a failed seal task of a day's run still open, and is refused for any other; both cancel and retry go through the store's helpers with their audit record (decision 3)
+- [x] 5.2 An operator's retry requeues a failed deliver task, or a failed seal task of a day's run still open, and is refused for any other; both cancel and retry go through the store's helpers with their audit record (decision 3)
 
 ## 6. Runs
 
