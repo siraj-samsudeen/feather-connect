@@ -47,12 +47,14 @@ _FINISH = """
 """
 
 # The plan task, waiting for its predecessor, of the oldest run of the flow queued behind the one
-# that finished (#42 round 3, the overlap queue).
+# that finished (#42 round 3, the overlap queue). The subquery picks it once, before its row is
+# locked, so the update checks again that it still waits: one cancelled or claimed meanwhile stays.
 _WAKE_NEXT_RUN = """
     UPDATE fcon.task AS task
     SET state = 'queued', waiting_reason = NULL,
         updated_at = %(now)s, updated_by = %(engine)s, row_version = task.row_version + 1
-    WHERE task.tenant_id = %(tenant_id)s AND task.id = (
+    WHERE task.tenant_id = %(tenant_id)s AND task.state = 'waiting' AND task.waiting_reason = 'predecessor'
+        AND task.id = (
         SELECT plan.id
         FROM fcon.task AS plan
         JOIN fcon.run AS run ON run.tenant_id = plan.tenant_id AND run.id = plan.run_id
