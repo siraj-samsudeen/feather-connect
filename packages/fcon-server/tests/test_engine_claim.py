@@ -110,6 +110,15 @@ def test_a_claim_records_its_token_on_the_task(store: Store, tenant: Context, fl
     assert claimed is not None and read(store, tenant, task_id).claim_token == claimed.claim_token
 
 
+def test_a_claimed_tasks_repr_never_shows_its_token(store: Store, tenant: Context, flow_id: UUID):
+    """So a log line or an error message that prints the claimed task never names the token (design § Threats)."""
+    add(store, tenant, flow_id)
+    claimed = claim_one(store, tenant)
+    assert claimed is not None
+
+    assert str(claimed.claim_token) not in repr(claimed)
+
+
 def test_each_claim_gets_a_new_token(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
     task_id = add(store, tenant, flow_id)
     first = claim_one(store, tenant)
