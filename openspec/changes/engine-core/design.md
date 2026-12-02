@@ -209,8 +209,10 @@ Tenant isolation and fencing are the security-relevant parts (`security-baseline
 
 ## Migration Plan
 
-Two migrations that only add: the three tables and their indexes, then the foreign keys to the
-catalog's entries and the partitions (convention 15). Nothing calls
+Three migrations that only add: the three tables and their indexes; the foreign keys to the
+catalog's entries and the partitions; and a partial index per sweeper scan (claimed tasks, tasks
+waiting for a predecessor, running day's runs), each led by the tenant, so the claim's index stays
+the one that isn't (convention 15; changed 02-Dec-2026, review round 1). Nothing calls
 them on a live server until #44 and #45, so undoing this change is leaving them unused. The two
 roles of ADR 0014 apply as for every table: the app role reads and writes them.
 
