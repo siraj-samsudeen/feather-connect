@@ -318,3 +318,72 @@ def test_two_last_tasks_ending_at_once_finish_the_run_exactly_once(
 
     finished = [record for record in caplog.records if record.name == "fcon.engine"]
     assert (read_run(store, tenant, run_id).state, len(finished)) == ("succeeded", 1)
+
+
+# -- the overlap queue (task 6.5) ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TaskState:
+    state: str
+    waiting_reason: str | None
+
+
+TASK_STATE = "SELECT state, waiting_reason FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+def task_state(store: Store, tenant: Context, task_id: UUID) -> TaskState:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(TaskState, TASK_STATE, {"id": task_id})
+    assert row is not None
+    return row
+
+
+def queued_behind(store: Store, tenant: Context, flow_id: UUID, at: datetime) -> UUID:
+    """Adds a scheduled run of the flow at `at`, queued behind a run still going, and gives its plan task's id."""
+    run_id = added(store, tenant, NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=at))
+    plan = NewTask(kind="plan", flow_id=flow_id, package_version="1.0.0", run_id=run_id, waiting_reason="predecessor")
+    with store.transaction(tenant) as tx:
+        task_id = add_task(tx, plan)
+    assert task_id is not None
+    return task_id
+
+
+def test_a_run_queued_behind_another_has_its_plan_task_waiting(store: Store, tenant: Context, flow_id: UUID):
+    plan = queued_behind(store, tenant, flow_id, SCHEDULED)
+
+    assert task_state(store, tenant, plan) == TaskState("waiting", "predecessor")
+
+
+def test_finishing_a_run_wakes_the_plan_task_of_the_run_queued_behind_it(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    earlier = added(store, tenant, NewRun(flow_id=flow_id, started_by="backfill"))
+    force_run(tenant, earlier, state="running")
+    task_of(store, tenant, earlier, flow_id, "read")
+    claimed = claim_one(store, tenant)
+    plan = queued_behind(store, tenant, flow_id, SCHEDULED)
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert task_state(store, tenant, plan) == TaskState("queued", None)
+
+
+def test_finishing_a_run_wakes_only_the_oldest_run_queued_behind_it(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    earlier = added(store, tenant, NewRun(flow_id=flow_id, started_by="backfill"))
+    force_run(tenant, earlier, state="running")
+    task_of(store, tenant, earlier, flow_id, "read")
+    claimed = claim_one(store, tenant)
+    next_plan = queued_behind(store, tenant, flow_id, SCHEDULED)
+    later_plan = queued_behind(store, tenant, flow_id, SCHEDULED.replace(hour=7))
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert (task_state(store, tenant, next_plan).state, task_state(store, tenant, later_plan).state) == (
+        "queued",
+        "waiting",
+    )
