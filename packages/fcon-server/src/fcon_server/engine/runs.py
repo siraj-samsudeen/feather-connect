@@ -88,10 +88,11 @@ _LOCKED_DAY_RUN = """
     FOR UPDATE
 """
 
-# A day's run whose seal tasks are all done closes: failed if any of its tasks failed.
+# A day's run whose seal tasks are all done or cancelled closes: failed if any of its tasks failed.
+# A failed seal task holds it open, for an operator to retry (#42 round 3).
 _CLOSE = """
     WITH tasks AS (
-        SELECT count(*) FILTER (WHERE kind = 'seal' AND state <> 'done') AS seals_not_done,
+        SELECT count(*) FILTER (WHERE kind = 'seal' AND state NOT IN ('done', 'cancelled')) AS seals_not_done,
             count(*) FILTER (WHERE state = 'failed') AS failed
         FROM fcon.task
         WHERE tenant_id = %(tenant_id)s AND run_id = %(id)s
@@ -269,7 +270,7 @@ def cancel_run(tx: Transaction, run_id: UUID, row_version: int, *, by_overlap: b
 
 
 def close_day_run(tx: Transaction, run_id: UUID) -> None:
-    """Closes the day's run `run_id` once its day has ended in its time zone and its seal tasks are done.
+    """Closes the day's run `run_id` once its day has ended in its time zone and its seal tasks are done or cancelled.
 
     It closes failed if any of its tasks failed, succeeded otherwise (#42 round 3 fix 1); the
     application's clock decides the day (design decision 7). A run that isn't a running day's
