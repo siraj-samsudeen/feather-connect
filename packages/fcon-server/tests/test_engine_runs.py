@@ -279,22 +279,23 @@ class _OwnConnections:
             yield connection
 
 
-WAITING_FOR_THE_RUN = """
+WAITING_FOR_A_LOCK = """
     SELECT count(*) FROM pg_stat_activity
-    WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%%FROM fcon.run%%FOR UPDATE%%'
+    WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE %(statement)s
 """
+FOR_A_RUN = "%FROM fcon.run%FOR UPDATE%"  # the run locked before its task (design decision 5)
 
 
-def wait_until_a_transaction_waits_for_a_run(database_url: str) -> None:
-    """Returns once another connection is waiting for a run's lock; fails after 10 s."""
+def wait_until_a_transaction_waits(database_url: str, statement: str = FOR_A_RUN) -> None:
+    """Returns once another connection waits for a lock in a statement `LIKE statement`; fails after 10 s."""
     deadline = time.monotonic() + 10
     with psycopg.connect(database_url, autocommit=True) as connection:
         while time.monotonic() < deadline:
-            row = connection.execute(WAITING_FOR_THE_RUN).fetchone()
+            row = connection.execute(WAITING_FOR_A_LOCK, {"statement": statement}).fetchone()
             if row is not None and row[0] > 0:
                 return
             time.sleep(0.01)
-    pytest.fail("the second ending never waited for the run's lock")
+    pytest.fail(f"no transaction ever waited for a lock in {statement}")
 
 
 def test_two_last_tasks_ending_at_once_finish_the_run_exactly_once(
@@ -315,7 +316,7 @@ def test_two_last_tasks_ending_at_once_finish_the_run_exactly_once(
         with store.transaction(tenant) as tx:
             finish(tx, first)
             other.start()
-            wait_until_a_transaction_waits_for_a_run(database_url)
+            wait_until_a_transaction_waits(database_url)
         other.join(timeout=10)
 
     finished = [record for record in caplog.records if record.name == "fcon.engine"]
@@ -389,6 +390,34 @@ def test_finishing_a_run_wakes_only_the_oldest_run_queued_behind_it(
         "queued",
         "waiting",
     )
+
+
+def test_a_plan_task_cancelled_while_its_wake_waits_for_it_stays_cancelled(
+    database_url: str, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    """The earlier run's end picked the plan task while it waited; an operator's cancel held its row, and commits first."""
+    store = Store(_OwnConnections(database_url), FixedClock(datetime.now(UTC)), new_id)
+    earlier = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, earlier, flow_id, "read")
+    claimed = claim_one(store, tenant)
+    plan = queued_behind(store, tenant, flow_id, SCHEDULED.replace(hour=7))
+
+    def finish_the_earlier_run() -> None:
+        with store.transaction(tenant) as tx:
+            finish(tx, claimed)
+
+    ending = threading.Thread(target=finish_the_earlier_run)
+    with store.transaction(tenant) as tx:
+        version = tx.fetch_one(
+            Version, "SELECT row_version FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": plan}
+        )
+        assert version is not None
+        cancel_task(tx, plan, version.row_version)
+        ending.start()
+        wait_until_a_transaction_waits(database_url, "%UPDATE fcon.task AS task%run.flow_id%")
+    ending.join(timeout=10)
+
+    assert task_state(store, tenant, plan).state == "cancelled"
 
 
 # -- cancelling a run (task 6.6) -----------------------------------------------------

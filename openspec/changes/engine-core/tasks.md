@@ -71,3 +71,7 @@ the unique indexes and the claim count first.
 - [x] 9.2 `docs/requirements.md`: D-03 settled by ADR 0028
 - [x] 9.3 `AGENTS.md` § Project: conventions 11, 12 and 14 point at their exceptions (ADRs 0029, 0030)
 - [ ] 9.4 Each of #34, #35 and #36 told, on its issue, the foreign key it owes the engine's tables
+
+## R1. Review round 1
+
+- [ ] R1.1 (added, review round 1) A run's end wakes the plan task queued behind it only while that task still waits: one cancelled or claimed meanwhile is left as it is
