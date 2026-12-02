@@ -25,6 +25,7 @@ from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
+from fcon_server.store.errors import NotFoundError
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 
@@ -535,3 +536,8 @@ def test_cancelling_a_running_run_wakes_the_run_queued_behind_it(
     cancel_the_run(store, tenant, run_id)
 
     assert task_state(store, tenant, plan).state == "queued"
+
+
+def test_cancelling_a_run_that_is_not_there_is_refused(store: Store, tenant: Context):
+    with pytest.raises(NotFoundError), store.transaction(tenant) as tx:
+        cancel_run(tx, new_id(), 1)
