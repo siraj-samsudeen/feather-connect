@@ -8,11 +8,15 @@ moves: `system:engine`, no audit record; one log line under `fcon.engine` per ac
 """
 
 import logging
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from typing import LiteralString
 from uuid import UUID
 
 from fcon_server.engine import ENGINE
 from fcon_server.engine.runs import finish_run, lock_run, run_held_open
+from fcon_server.store.across_tenants import AcrossTenants
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store, Transaction
 
@@ -33,8 +37,18 @@ class _ExpiredLease:
 
 
 @dataclass(frozen=True)
-class _Reclaimed:
-    """The task's state after the reclaim."""
+class _MissedWake:
+    """A waiting task whose condition is met, as the scan found it."""
+
+    tenant_id: str
+    id: UUID
+    kind: str
+    run_id: UUID | None
+
+
+@dataclass(frozen=True)
+class _Moved:
+    """The task's state after the sweeper's move."""
 
     state: str
 
@@ -51,6 +65,64 @@ _RECLAIM = """
     RETURNING state
 """
 
+# The missed wakes, each rechecking its scan's condition (`across_tenants`) in the task's tenant,
+# so a task woken, or waiting for something else, since the scan is left as it is.
+_WAKE_TASK = """
+    UPDATE fcon.task AS task
+    SET state = 'queued', waiting_reason = NULL,
+        updated_at = %(now)s, updated_by = %(engine)s, row_version = task.row_version + 1
+    WHERE task.tenant_id = %(tenant_id)s AND task.id = %(id)s AND task.state = 'waiting'
+        AND task.waiting_reason = 'predecessor'
+        AND EXISTS (
+            SELECT FROM fcon.task AS predecessor
+            WHERE predecessor.tenant_id = %(tenant_id)s AND predecessor.id = task.waits_for_task_id
+                AND predecessor.state = 'done'
+        )
+    RETURNING task.state
+"""
+
+_WAKE_RUN = """
+    UPDATE fcon.task AS plan
+    SET state = 'queued', waiting_reason = NULL,
+        updated_at = %(now)s, updated_by = %(engine)s, row_version = plan.row_version + 1
+    WHERE plan.tenant_id = %(tenant_id)s AND plan.id = %(id)s AND plan.state = 'waiting'
+        AND plan.waiting_reason = 'predecessor'
+        AND EXISTS (
+            SELECT FROM fcon.run AS run
+            WHERE run.tenant_id = %(tenant_id)s AND run.id = plan.run_id AND run.state = 'queued'
+                AND NOT EXISTS (
+                    SELECT FROM fcon.run AS earlier
+                    WHERE earlier.tenant_id = %(tenant_id)s AND earlier.flow_id = run.flow_id
+                        AND (earlier.state = 'running'
+                            OR (earlier.state = 'queued' AND (earlier.created_at, earlier.id) < (run.created_at, run.id)))
+                )
+        )
+    RETURNING plan.state
+"""
+
+_WAKES: tuple[tuple[AcrossTenants, LiteralString], ...] = (
+    ("missed_task_wakes", _WAKE_TASK),
+    ("missed_run_wakes", _WAKE_RUN),
+)
+
+
+@contextmanager
+def _in_tenant(store: Store, sweeper: Context, tenant_id: str) -> Generator[Transaction]:
+    """A transaction of the sweep's context with the found row's tenant: the tenant comes from the job."""
+    with store.transaction(replace(sweeper, tenant_id=tenant_id)) as tx:
+        yield tx
+
+
+def _scan[R](store: Store, sweeper: Context, row: type[R], statement: AcrossTenants) -> list[R]:
+    """The rows the cross-tenant scan `statement` finds, read in a transaction of the sweep's context."""
+    with store.transaction(sweeper) as tx:
+        return tx.fetch_across_tenants(row, statement)
+
+
+def _engine_move(tx: Transaction, statement: LiteralString, **params: object) -> _Moved | None:
+    """Runs one of the sweeper's fenced moves by the engine at the store's time; gives the task's new state, or None."""
+    return tx.fetch_one(_Moved, statement, {**params, "now": tx.now(), "engine": ENGINE})
+
 
 def reclaim_expired_leases(store: Store, sweeper: Context) -> None:
     """Puts every claimed task whose lease has ended back in the queue, or fails it at its third claim with no end.
@@ -58,10 +130,8 @@ def reclaim_expired_leases(store: Store, sweeper: Context) -> None:
     `sweeper` is the sweep's context: the scan runs in it, and each task's reclaim in it with the
     task's tenant. A lost lease spends no try and writes no attempt (#42 round 3).
     """
-    with store.transaction(sweeper) as tx:
-        leases = tx.fetch_across_tenants(_ExpiredLease, "expired_leases")
-    for lease in leases:
-        with store.transaction(replace(sweeper, tenant_id=lease.tenant_id)) as tx:
+    for lease in _scan(store, sweeper, _ExpiredLease, "expired_leases"):
+        with _in_tenant(store, sweeper, lease.tenant_id) as tx:
             _reclaim(tx, lease)
 
 
@@ -70,32 +140,38 @@ def _reclaim(tx: Transaction, lease: _ExpiredLease) -> None:
     run_id = run_held_open(lease.kind, lease.run_id)
     if run_id is not None:
         lock_run(tx, run_id)
-    params = {
-        "id": lease.id,
-        "claim_token": lease.claim_token,
-        "claims_before_failing": CLAIMS_BEFORE_FAILING,
-        "now": tx.now(),
-        "engine": ENGINE,
-    }
-    reclaimed = tx.fetch_one(_Reclaimed, _RECLAIM, params)
+    params = {"id": lease.id, "claim_token": lease.claim_token, "claims_before_failing": CLAIMS_BEFORE_FAILING}
+    reclaimed = _engine_move(tx, _RECLAIM, **params)
     if reclaimed is None:
         return
+    named = (lease.tenant_id, lease.kind, lease.id, lease.run_id)
     if reclaimed.state == "queued":
-        logger.info("tenant %s: %s task %s of run %s: lease expired, queued again", *_named(lease))
+        logger.info("tenant %s: %s task %s of run %s: lease expired, queued again", *named)
         return
     logger.warning(
         "tenant %s: %s task %s of run %s: lease expired, failed after %d claims with no recorded end",
-        *_named(lease),
+        *named,
         CLAIMS_BEFORE_FAILING,
     )
     if run_id is not None:
         finish_run(tx, run_id)
 
 
-def _named(lease: _ExpiredLease) -> tuple[object, ...]:
-    """What a log line names of the task: its tenant, kind, id and run; never its token."""
-    return (lease.tenant_id, lease.kind, lease.id, lease.run_id)
-
-
 def catch_missed_wakes(store: Store, sweeper: Context) -> None:
-    """Stub."""
+    """Wakes every task waiting for a predecessor that is done, and each flow's oldest queued run with none before it.
+
+    The transaction that satisfies a wait wakes its task; this is the backstop for one that
+    missed it (design decision 5). `sweeper` is the sweep's context, as for the reclaim.
+    """
+    for statement, wake in _WAKES:
+        for missed in _scan(store, sweeper, _MissedWake, statement):
+            with _in_tenant(store, sweeper, missed.tenant_id) as tx:
+                woken = _engine_move(tx, wake, id=missed.id)
+            if woken is not None:
+                logger.info(
+                    "tenant %s: %s task %s of run %s: missed wake caught, queued again",
+                    missed.tenant_id,
+                    missed.kind,
+                    missed.id,
+                    missed.run_id,
+                )

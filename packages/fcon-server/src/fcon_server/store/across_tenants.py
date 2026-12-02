@@ -9,7 +9,7 @@ Their callers are in `fcon_server.engine`.
 from collections.abc import Mapping
 from typing import Literal, LiteralString
 
-type AcrossTenants = Literal["claim", "expired_leases"]
+type AcrossTenants = Literal["claim", "expired_leases", "missed_task_wakes", "missed_run_wakes"]
 
 # The engine's claim (`fcon_server.engine.claims`, design decision 6). Each (tenant, flow)'s
 # claimable tasks (queued, "not before" passed, the task each waits for done, and for a seal task
@@ -83,4 +83,39 @@ _EXPIRED_LEASES = """
     WHERE state = 'claimed' AND lease_ends_at < statement_timestamp()
 """
 
-STATEMENTS: Mapping[AcrossTenants, LiteralString] = {"claim": _CLAIM, "expired_leases": _EXPIRED_LEASES}
+# The sweeper's scan for tasks still waiting for a predecessor that is done: the transaction that
+# finished the predecessor missed waking them. Params: none.
+_MISSED_TASK_WAKES = """
+    SELECT task.tenant_id, task.id, task.kind, task.run_id
+    FROM fcon.task AS task
+    WHERE task.state = 'waiting' AND task.waiting_reason = 'predecessor'
+        AND EXISTS (
+            SELECT FROM fcon.task AS predecessor
+            WHERE predecessor.tenant_id = task.tenant_id AND predecessor.id = task.waits_for_task_id
+                AND predecessor.state = 'done'
+        )
+"""
+
+# The sweeper's scan for the plan task of each flow's oldest queued run still waiting for its
+# predecessor run (the overlap queue), when no run of its flow is running or queued before it:
+# the earlier run's end missed waking it. Params: none.
+_MISSED_RUN_WAKES = """
+    SELECT plan.tenant_id, plan.id, plan.kind, plan.run_id
+    FROM fcon.task AS plan
+    JOIN fcon.run AS run ON run.tenant_id = plan.tenant_id AND run.id = plan.run_id
+    WHERE plan.kind = 'plan' AND plan.state = 'waiting' AND plan.waiting_reason = 'predecessor'
+        AND plan.waits_for_task_id IS NULL AND run.state = 'queued'
+        AND NOT EXISTS (
+            SELECT FROM fcon.run AS earlier
+            WHERE earlier.tenant_id = run.tenant_id AND earlier.flow_id = run.flow_id
+                AND (earlier.state = 'running'
+                    OR (earlier.state = 'queued' AND (earlier.created_at, earlier.id) < (run.created_at, run.id)))
+        )
+"""
+
+STATEMENTS: Mapping[AcrossTenants, LiteralString] = {
+    "claim": _CLAIM,
+    "expired_leases": _EXPIRED_LEASES,
+    "missed_task_wakes": _MISSED_TASK_WAKES,
+    "missed_run_wakes": _MISSED_RUN_WAKES,
+}
