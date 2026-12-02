@@ -11,3 +11,7 @@ class LeaseLostError(StoreError):
 
     def __init__(self) -> None:
         super().__init__("the task's lease was lost: stop working on it")
+
+
+class StateMoveError(StoreError):
+    """A run or task asked to move between two states #42 round 3's state machines do not join, such as done to queued."""

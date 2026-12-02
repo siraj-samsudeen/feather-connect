@@ -150,3 +150,8 @@ def fail(tx: Transaction, claimed: ClaimedTask, error: LastingError) -> None:
     Raises `LeaseLostError` when the claim's token is no longer the task's.
     """
     _end(tx, claimed, "failed", error_class="lasting", error_message=error.message)
+
+
+def finish_cancelled(tx: Transaction, claimed: ClaimedTask) -> None:
+    """Stub."""
+    raise NotImplementedError
