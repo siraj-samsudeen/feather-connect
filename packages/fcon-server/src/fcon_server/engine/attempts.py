@@ -33,6 +33,17 @@ class PassingError:
 
 
 @dataclass(frozen=True)
+class LastingError:
+    """An error that trying again won't change (a refused sign-in, an invalid record, a 4xx), as the connector classed it.
+
+    The supervisor (#45) also ends a task with one when its package host crashed for the third
+    time on it (#42 point 8): it counts the crashes.
+    """
+
+    message: str
+
+
+@dataclass(frozen=True)
 class _Ended:
     """The ended task's id, as the write gives it back."""
 
@@ -131,3 +142,8 @@ def retry(
         return "failed"
     _end(tx, claimed, "queued", wait=retry_wait(settings, try_number, jitter(), error.retry_after), **recorded)
     return "queued"
+
+
+def fail(tx: Transaction, claimed: ClaimedTask, error: LastingError) -> None:
+    """Stub."""
+    raise NotImplementedError
