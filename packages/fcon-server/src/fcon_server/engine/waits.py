@@ -24,11 +24,12 @@ class _Parked:
     id: UUID
 
 
-# Fenced by the claim's token, as renew and the endings are. The claim count is left as it is:
-# a wait is not an attempt with an outcome (#42 round 3 fix 4).
+# Fenced by the claim's token, as renew and the endings are. The claim count is cleared: it
+# counts claims with no recorded end (#42 round 3 fix 4), and a wait is one, so a task that waits
+# many times (for a budget, #46) is never failed by the sweeper's reclaim for it.
 _WAIT = """
     UPDATE fcon.task
-    SET state = 'waiting', waiting_reason = %(reason)s, waits_for_task_id = %(waits_for)s,
+    SET state = 'waiting', waiting_reason = %(reason)s, waits_for_task_id = %(waits_for)s, claim_count = 0,
         updated_at = %(now)s, updated_by = %(engine)s, row_version = row_version + 1
     WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
     RETURNING id
@@ -46,8 +47,8 @@ _WAKE = """
 def wait(tx: Transaction, claimed: ClaimedTask, reason: WaitingReason, waits_for: UUID | None = None) -> None:
     """Parks the claimed task as waiting for `reason`, and for the task `waits_for` when it names one.
 
-    Spends no try and writes no attempt. Raises `LeaseLostError` when the claim's token is no
-    longer the task's.
+    Spends no try and writes no attempt; clears the claim count, as a recorded end of the claim.
+    Raises `LeaseLostError` when the claim's token is no longer the task's.
     """
     params = {
         "id": claimed.id,
