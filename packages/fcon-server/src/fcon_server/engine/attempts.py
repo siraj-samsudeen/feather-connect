@@ -153,5 +153,8 @@ def fail(tx: Transaction, claimed: ClaimedTask, error: LastingError) -> None:
 
 
 def finish_cancelled(tx: Transaction, claimed: ClaimedTask) -> None:
-    """Stub."""
-    raise NotImplementedError
+    """Ends the claimed task's attempt as cancelled, at a block boundary after its renewal reported a cancel asked for.
+
+    Raises `LeaseLostError` when the claim's token is no longer the task's.
+    """
+    _end(tx, claimed, "cancelled")
