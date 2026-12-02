@@ -18,8 +18,9 @@ import pytest
 
 from fcon_server.engine.attempts import LastingError, fail, finish
 from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.errors import StateMoveError
 from fcon_server.engine.operators import cancel_task
-from fcon_server.engine.runs import NewRun, add_run, start_run
+from fcon_server.engine.runs import NewRun, add_run, cancel_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.clock import FixedClock
@@ -387,3 +388,150 @@ def test_finishing_a_run_wakes_only_the_oldest_run_queued_behind_it(
         "queued",
         "waiting",
     )
+
+
+# -- cancelling a run (task 6.6) -----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RunVersion:
+    row_version: int
+
+
+@dataclass(frozen=True)
+class Flagged:
+    state: str
+    is_cancel_requested: bool
+
+
+def cancel_the_run(store: Store, tenant: Context, run_id: UUID, *, by_overlap: bool = False) -> None:
+    """Cancels the run at the row version it is at now, as an operator (or the scheduler) who just read it."""
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            RunVersion,
+            "SELECT row_version FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": run_id},
+        )
+        assert row is not None
+        cancel_run(tx, run_id, row.row_version, by_overlap=by_overlap)
+
+
+def test_cancelling_a_run_cancels_it(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+
+    cancel_the_run(store, tenant, run_id)
+
+    assert read_run(store, tenant, run_id).state == "cancelled"
+
+
+def test_cancelling_a_run_cancels_its_queued_and_waiting_tasks(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask, force_task: ForceTask
+):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    queued = task_of(store, tenant, run_id, flow_id, "read")
+    waiting = task_of(store, tenant, run_id, flow_id, "read")
+    force_task(tenant, waiting, state="waiting", waiting_reason="budget")
+
+    cancel_the_run(store, tenant, run_id)
+
+    assert [task_state(store, tenant, task) for task in (queued, waiting)] == [TaskState("cancelled", None)] * 2
+
+
+def test_cancelling_a_run_flags_its_claimed_tasks(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+
+    cancel_the_run(store, tenant, run_id)
+
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            Flagged,
+            "SELECT state, is_cancel_requested FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": claimed.id},
+        )
+    assert row == Flagged("claimed", True)
+
+
+def test_cancelling_a_run_leaves_its_deliver_tasks(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    with store.transaction(tenant) as tx:
+        deliver = add_task(
+            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
+        )
+    assert deliver is not None
+
+    cancel_the_run(store, tenant, run_id)
+
+    assert task_state(store, tenant, deliver).state == "queued"
+
+
+@dataclass(frozen=True)
+class Count:
+    count: int
+
+
+def test_cancelling_a_run_is_audited(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+
+    cancel_the_run(store, tenant, run_id)
+
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            Count,
+            "SELECT count(*) AS count FROM fcon.audit WHERE tenant_id = %(tenant_id)s AND table_name = 'fcon.run'"
+            " AND action = 'update' AND row_key = %(row_key)s",
+            {"row_key": str(run_id)},
+        )
+    assert row == Count(1)
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed", "cancelled", "skipped"])
+def test_an_ended_run_is_not_cancelled(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask, state: str):
+    run_id = scheduled_run(store, tenant, flow_id)
+    force_run(tenant, run_id, state=state, skip_reason="paused" if state == "skipped" else None)
+
+    with pytest.raises(StateMoveError):
+        cancel_the_run(store, tenant, run_id)
+
+    assert read_run(store, tenant, run_id).state == state
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        {"started_by": "readiness", "start_key": "2026-12-01"},
+        {"started_by": "hand", "start_key": "by-hand-1"},
+        {"started_by": "day", "day": date(2026, 12, 2), "time_zone": "Europe/Paris"},
+    ],
+    ids=lambda run: run["started_by"],
+)
+def test_overlap_never_cancels_a_readiness_hand_started_or_days_run(
+    store: Store, tenant: Context, flow_id: UUID, run: dict[str, object]
+):
+    run_id = added(store, tenant, NewRun(flow_id=flow_id, **run))  # pyright: ignore[reportArgumentType]
+    before = read_run(store, tenant, run_id)
+
+    with pytest.raises(StateMoveError):
+        cancel_the_run(store, tenant, run_id, by_overlap=True)
+
+    assert read_run(store, tenant, run_id) == before
+
+
+def test_overlap_cancels_a_scheduled_run(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+
+    cancel_the_run(store, tenant, run_id, by_overlap=True)
+
+    assert read_run(store, tenant, run_id).state == "cancelled"
+
+
+def test_cancelling_a_running_run_wakes_the_run_queued_behind_it(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    plan = queued_behind(store, tenant, flow_id, SCHEDULED.replace(hour=7))
+
+    cancel_the_run(store, tenant, run_id)
+
+    assert task_state(store, tenant, plan).state == "queued"
