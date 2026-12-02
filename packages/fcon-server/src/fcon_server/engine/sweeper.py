@@ -62,11 +62,16 @@ class _Moved:
 
 
 # Fenced by the scanned token and rechecked as still expired, so a task finished, or claimed
-# again, since the scan is left as it is. The claim count is kept: it is what fails a task that
-# kills its worker every time.
+# again, since the scan is left as it is. A task whose cancel was asked for is cancelled, as its
+# worker would have ended it. The claim count is kept: it is what fails a task that kills its
+# worker every time.
 _RECLAIM = """
     UPDATE fcon.task
-    SET state = CASE WHEN claim_count >= %(claims_before_failing)s THEN 'failed' ELSE 'queued' END,
+    SET state = CASE
+            WHEN is_cancel_requested THEN 'cancelled'
+            WHEN claim_count >= %(claims_before_failing)s THEN 'failed'
+            ELSE 'queued'
+        END,
         updated_at = %(now)s, updated_by = %(engine)s, row_version = row_version + 1
     WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
         AND lease_ends_at < statement_timestamp()
@@ -138,6 +143,8 @@ def _engine_move(tx: Transaction, statement: LiteralString, **params: object) ->
 def reclaim_expired_leases(store: Store, sweeper: Context) -> None:
     """Puts every claimed task whose lease has ended back in the queue, or fails it at its third claim with no end.
 
+    A task whose cancel was asked for is cancelled instead.
+
     `sweeper` is the sweep's context: the scan runs in it, and each task's reclaim in it with the
     task's tenant. A lost lease spends no try and writes no attempt (#42 round 3).
     """
@@ -147,7 +154,7 @@ def reclaim_expired_leases(store: Store, sweeper: Context) -> None:
 
 
 def _reclaim(tx: Transaction, lease: _ExpiredLease) -> None:
-    """Reclaims one expired lease, its run locked first and finished if the task failed (design decision 5)."""
+    """Reclaims one expired lease, its run locked first and finished if the task ended (design decision 5)."""
     run_id = run_held_open(lease.kind, lease.run_id)
     if run_id is not None:
         lock_run(tx, run_id)
@@ -159,11 +166,14 @@ def _reclaim(tx: Transaction, lease: _ExpiredLease) -> None:
     if reclaimed.state == "queued":
         logger.info("tenant %s: %s task %s of run %s: lease expired, queued again", *named)
         return
-    logger.warning(
-        "tenant %s: %s task %s of run %s: lease expired, failed after %d claims with no recorded end",
-        *named,
-        CLAIMS_BEFORE_FAILING,
-    )
+    if reclaimed.state == "cancelled":
+        logger.info("tenant %s: %s task %s of run %s: lease expired, cancelled as asked", *named)
+    else:
+        logger.warning(
+            "tenant %s: %s task %s of run %s: lease expired, failed after %d claims with no recorded end",
+            *named,
+            CLAIMS_BEFORE_FAILING,
+        )
     if run_id is not None:
         finish_run(tx, run_id)
 

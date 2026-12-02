@@ -78,4 +78,4 @@ the unique indexes and the claim count first.
 - [x] R1.2 (added, review round 1) A plan, read or seal task is added only to a queued or running run, locked first; one of a run that has ended is refused with `StateMoveError`, so a plan finishing after its run was cancelled adds no work
 - [x] R1.3 (added, review round 1) A lease's renewal moves only its end: no new row version, so an operator's cancel at the version read before it applies
 - [x] R1.4 (added, review round 1) A cancelled seal task no longer holds a day's run open; a failed one still does (an open question with the owner)
-- [ ] R1.5 (added, review round 1) The reclaim ends a task whose cancel was asked for as cancelled, never back in the queue, and finishes its run as for any other ending
+- [x] R1.5 (added, review round 1) The reclaim ends a task whose cancel was asked for as cancelled, never back in the queue, and finishes its run as for any other ending
