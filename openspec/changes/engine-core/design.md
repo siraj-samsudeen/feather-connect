@@ -168,7 +168,9 @@ index use, and rows compared against different times in one statement).
 ### Supporting choices
 
 - **Tokens** come from `new_id()`, one per claim; the claim count is raised at each claim and
-  cleared when an attempt ends with a recorded outcome (#42 round 3 fix 4).
+  cleared when an attempt ends with a recorded outcome (#42 round 3 fix 4), or when the task
+  waits: a wait is a recorded end of the claim too, so budget waits (#46) never add up to the
+  three claims that fail a task (changed 02-Dec-2026).
 - **Retry waits** roughly double from the first wait, randomised by up to half of it, capped at
   the longest wait; a "retry after" from the other system is honoured up to its cap.
 - **Settings** are one frozen value per call (tries, first and longest wait, the "retry after"
