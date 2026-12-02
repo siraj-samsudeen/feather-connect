@@ -34,6 +34,7 @@ the unique indexes and the claim count first.
 - [x] 4.2 `retry` for a passing error: back to queued, one try spent, "not before" from the growing, randomised wait, a "retry after" honoured up to its cap; at the last try the task fails instead
 - [x] 4.3 `fail` for a lasting error, or a host crash counted against the task the third time: failed, with its attempt row
 - [x] 4.4 `wait` with a reason (and the task waited for, if any): waiting, no try spent, no attempt row; `wake` moves it to queued, and does nothing to a task no longer waiting
+  - [ ] 4.4.1 (added) inner: a wait clears the claim count — a wait is a recorded end of the claim, so a task that waits several times and then crashes once is not failed by the reclaim
 - [x] 4.5 Every move refuses a state the table of #42 round 3 doesn't allow (for example done to queued) with the store's error
 - [x] 4.6 The settings value with #42's defaults (6 tries over about 30 minutes, a 30 s lease renewed every 10 s); every operation takes it from its caller
 

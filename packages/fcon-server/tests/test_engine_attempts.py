@@ -249,6 +249,15 @@ def test_a_wait_spends_no_try(store: Store, tenant: Context, flow_id: UUID):
     assert read(store, tenant, claimed.id).tries_spent == 0
 
 
+def test_a_wait_clears_the_claim_count(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        wait(tx, claimed, "budget")
+
+    assert read(store, tenant, claimed.id).claim_count == 0
+
+
 def test_a_wait_leaves_no_attempt(store: Store, tenant: Context, flow_id: UUID):
     claimed = claimed_task(store, tenant, flow_id)
 
