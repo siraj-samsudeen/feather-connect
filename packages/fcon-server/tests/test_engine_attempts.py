@@ -16,6 +16,7 @@ from fcon_server.engine.attempts import LastingError, PassingError, fail, finish
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.engine.waits import wait, wake
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
@@ -223,3 +224,70 @@ def test_a_fail_records_its_attempt_with_the_lasting_error(store: Store, tenant:
         "lasting",
         "the record was refused",
     )
+
+
+# -- waiting and waking (task 4.4) ---------------------------------------------------
+
+
+def test_a_wait_parks_the_task_with_its_reason(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        wait(tx, claimed, "budget")
+
+    row = read(store, tenant, claimed.id)
+    assert (row.state, row.waiting_reason, row.waits_for_task_id) == ("waiting", "budget", None)
+
+
+def test_a_wait_spends_no_try(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        wait(tx, claimed, "hours")
+
+    assert read(store, tenant, claimed.id).tries_spent == 0
+
+
+def test_a_wait_leaves_no_attempt(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        wait(tx, claimed, "hours")
+
+    assert attempts(store, tenant, claimed.id) == []
+
+
+def test_a_wait_names_the_task_it_waits_for(store: Store, tenant: Context, flow_id: UUID):
+    with store.transaction(tenant) as tx:
+        predecessor = add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()))
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        wait(tx, claimed, "predecessor", waits_for=predecessor)
+
+    row = read(store, tenant, claimed.id)
+    assert (row.waiting_reason, row.waits_for_task_id) == ("predecessor", predecessor)
+
+
+def test_a_wake_puts_a_waiting_task_back_in_the_queue(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+    with store.transaction(tenant) as tx:
+        wait(tx, claimed, "budget")
+
+    with store.transaction(tenant) as tx:
+        wake(tx, claimed.id)
+
+    row = read(store, tenant, claimed.id)
+    assert (row.state, row.waiting_reason) == ("queued", None)
+
+
+def test_a_wake_leaves_a_task_no_longer_waiting_as_it_is(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+    before = read(store, tenant, claimed.id)
+
+    with store.transaction(tenant) as tx:
+        wake(tx, claimed.id)
+
+    assert read(store, tenant, claimed.id) == before
