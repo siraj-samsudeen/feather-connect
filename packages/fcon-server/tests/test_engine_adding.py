@@ -12,6 +12,7 @@ from uuid import UUID
 
 import pytest
 
+from fcon_server.engine.errors import StateMoveError
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.tasks import NewTask, add_seal_task, add_task
 from fcon_server.store.clock import FixedClock
@@ -21,7 +22,7 @@ from fcon_server.store.transaction import ConnectionSource, Store
 
 pytestmark = pytest.mark.database
 
-type ForceTask = Callable[..., None]  # the `force_task` fixture
+type ForceTask = Callable[..., None]  # the `force_task` and `force_run` fixtures
 
 LATER = datetime.now(UTC) + timedelta(days=1)
 OPEN = {
@@ -177,6 +178,21 @@ def test_a_second_poll_task_for_a_flow_and_interval_creates_nothing(
     first, second = add_twice(store, tenant, add_task, poll)
 
     assert first is not None and second is None
+
+
+# -- a run that has ended takes no more tasks (review round 1) -------------------
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed", "cancelled"])
+def test_a_task_of_a_run_that_has_ended_is_refused(
+    store: Store, tenant: Context, flow_id: UUID, run_id: UUID, force_run: ForceTask, state: str
+):
+    """A plan that finishes after its run was cancelled adds no reads for workers to run."""
+    force_run(tenant, run_id, state=state)
+    read = NewTask(kind="read", flow_id=flow_id, package_version="1.0.0", run_id=run_id)
+
+    with pytest.raises(StateMoveError), store.transaction(tenant) as tx:
+        add_task(tx, read)
 
 
 # -- the audit record (task 4.0) -------------------------------------------------
