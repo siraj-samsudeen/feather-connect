@@ -95,3 +95,7 @@ def _reclaim(tx: Transaction, lease: _ExpiredLease) -> None:
 def _named(lease: _ExpiredLease) -> tuple[object, ...]:
     """What a log line names of the task: its tenant, kind, id and run; never its token."""
     return (lease.tenant_id, lease.kind, lease.id, lease.run_id)
+
+
+def catch_missed_wakes(store: Store, sweeper: Context) -> None:
+    """Stub."""
