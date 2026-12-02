@@ -6,8 +6,11 @@ that ends with an outcome leaves one row in `fcon.task_attempt` and clears the c
 (#42 round 3 fix 4). No audit record (ADR 0030).
 """
 
+import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Literal
 from uuid import UUID
 
 from fcon_server.engine import ENGINE
@@ -16,6 +19,17 @@ from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.settings import Settings
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Transaction
+
+
+@dataclass(frozen=True)
+class PassingError:
+    """An error the other system may not give again (a timeout, too many requests, a 5xx), as the connector classed it.
+
+    `retry_after` is how long the other system asked to be left alone, when it said (#42 point 4).
+    """
+
+    message: str
+    retry_after: timedelta | None = None
 
 
 @dataclass(frozen=True)
@@ -95,3 +109,14 @@ def retry_wait(settings: Settings, try_number: int, jitter: float, retry_after: 
     if retry_after is None:
         return wait
     return max(wait, min(retry_after, settings.retry_after_cap))
+
+
+def retry(
+    tx: Transaction,
+    claimed: ClaimedTask,
+    settings: Settings,
+    error: PassingError,
+    jitter: Callable[[], float] = random.random,
+) -> Literal["queued", "failed"]:
+    """Stub."""
+    raise NotImplementedError
