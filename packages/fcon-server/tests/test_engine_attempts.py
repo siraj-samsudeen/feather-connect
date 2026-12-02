@@ -18,8 +18,9 @@ from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.engine.waits import wait, wake
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.ids import new_id
-from fcon_server.store.transaction import Store
+from fcon_server.store.transaction import Store, Transaction
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
@@ -291,5 +292,39 @@ def test_a_wake_leaves_a_task_no_longer_waiting_as_it_is(store: Store, tenant: C
 
     with store.transaction(tenant) as tx:
         wake(tx, claimed.id)
+
+    assert read(store, tenant, claimed.id) == before
+
+
+# -- moves the state table doesn't list (task 4.5) -----------------------------------
+
+type Move = Callable[[Transaction, ClaimedTask], None]
+
+
+def to_queued(tx: Transaction, claimed: ClaimedTask) -> None:
+    retry(tx, claimed, SETTINGS, PassingError("timed out"), no_jitter)
+
+
+def to_failed(tx: Transaction, claimed: ClaimedTask) -> None:
+    fail(tx, claimed, LastingError("refused"))
+
+
+def to_waiting(tx: Transaction, claimed: ClaimedTask) -> None:
+    wait(tx, claimed, "budget")
+
+
+MOVES: dict[str, Move] = {"done": finish, "queued": to_queued, "failed": to_failed, "waiting": to_waiting}
+
+
+@pytest.mark.parametrize("ending", ["done", "failed"])
+@pytest.mark.parametrize("move", MOVES)
+def test_an_ended_task_goes_nowhere_else(store: Store, tenant: Context, flow_id: UUID, ending: str, move: str):
+    claimed = claimed_task(store, tenant, flow_id)
+    with store.transaction(tenant) as tx:
+        MOVES[ending](tx, claimed)
+    before = read(store, tenant, claimed.id)
+
+    with pytest.raises(StoreError), store.transaction(tenant) as tx:
+        MOVES[move](tx, claimed)
 
     assert read(store, tenant, claimed.id) == before
