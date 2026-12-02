@@ -126,7 +126,12 @@ close, start), first locks the run row, then changes the task and checks the oth
 tasks ending together then serialize, and exactly one finishes the run and wakes a run queued
 behind it. Locks go run before task, so cancel (run, then its tasks) and finish (run, then the
 task) can't deadlock. Deliver tasks don't take it: deliveries don't hold a run open (#42 round 1
-fix 3). The sweeper's missed-wake job is a backstop, not the mechanism.
+fix 3). The sweeper's missed-wake job is a backstop, not the mechanism. As built, a run goes
+queued to running in `start_run`, which the supervisor (#45) calls right after claiming a plan
+task, in a transaction of that task's tenant: starting it inside the claim would lock the task
+before the run, and the claim's transaction is not the task's tenant (decision 2). A worker dying
+between the two leaves the run queued until the plan task is claimed again (changed
+02-Dec-2026).
 
 Rejected: checking without the lock (two last tasks each see the other open, and the run never
 finishes); a counter of open tasks on the run (the same lock, plus a number that can drift);
