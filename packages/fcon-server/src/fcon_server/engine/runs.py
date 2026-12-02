@@ -10,8 +10,14 @@ from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
+from fcon_server.engine import ENGINE
 from fcon_server.store.tables import RUN
 from fcon_server.store.transaction import Transaction
+
+_START = """
+    UPDATE fcon.run SET state = 'running', updated_at = %(now)s, updated_by = %(engine)s, row_version = row_version + 1
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'queued'
+"""
 
 type StartedBy = Literal["schedule", "hand", "readiness", "backfill", "day"]
 
@@ -65,4 +71,10 @@ def _first_state(run: NewRun) -> str:
 
 
 def start_run(tx: Transaction, run_id: UUID) -> None:
-    """Stub."""
+    """Moves the run `run_id` from queued to running, at its first plan claim; a run in any other state is left as it is.
+
+    The supervisor (#45) calls it after claiming a plan task, in a transaction of the claimed
+    task's tenant (design decision 2), so the run's row is locked here on its own, never after
+    the task's (design decision 5). The engine's own move: no audit record (ADR 0030).
+    """
+    tx.execute(_START, {"id": run_id, "now": tx.now(), "engine": ENGINE})
