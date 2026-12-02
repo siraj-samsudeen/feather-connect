@@ -80,5 +80,5 @@ the unique indexes and the claim count first.
 - [x] R1.4 (added, review round 1) A cancelled seal task no longer holds a day's run open; a failed one still does (an open question with the owner)
 - [x] R1.5 (added, review round 1) The reclaim ends a task whose cancel was asked for as cancelled, never back in the queue, and finishes its run as for any other ending
 - [x] R1.6 (added, review round 1) One row the sweeper can't write (a database refusal, a time zone Python doesn't know) is logged with its tenant, run, task and kind, and the sweep goes on to the next
-- [ ] R1.7 (added, review round 1) Each of the sweeper's scans reads a partial index of its own rows (claimed tasks, tasks waiting for a predecessor, running day's runs), added by a new migration
+- [x] R1.7 (added, review round 1) Each of the sweeper's scans reads a partial index of its own rows (claimed tasks, tasks waiting for a predecessor, running day's runs), added by a new migration
 - [x] R1.8 (added, review round 1) A claimed task's repr never shows its token
