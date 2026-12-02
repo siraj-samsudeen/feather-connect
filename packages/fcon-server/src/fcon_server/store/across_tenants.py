@@ -9,7 +9,7 @@ Their callers are in `fcon_server.engine`.
 from collections.abc import Mapping
 from typing import Literal, LiteralString
 
-type AcrossTenants = Literal["claim", "expired_leases", "missed_task_wakes", "missed_run_wakes"]
+type AcrossTenants = Literal["claim", "expired_leases", "missed_task_wakes", "missed_run_wakes", "ended_day_runs"]
 
 # The engine's claim (`fcon_server.engine.claims`, design decision 6). Each (tenant, flow)'s
 # claimable tasks (queued, "not before" passed, the task each waits for done, and for a seal task
@@ -113,9 +113,19 @@ _MISSED_RUN_WAKES = """
         )
 """
 
+# The sweeper's scan for running day's runs whose day has ended in their flow's time zone, by the
+# application's clock (engine-core design decision 7): `close_day_run` closes each once its seal
+# tasks are done, and decides again under the run's lock. Params: now.
+_ENDED_DAY_RUNS = """
+    SELECT tenant_id, id
+    FROM fcon.run
+    WHERE started_by = 'day' AND state = 'running' AND day < (%(now)s::timestamptz AT TIME ZONE time_zone)::date
+"""
+
 STATEMENTS: Mapping[AcrossTenants, LiteralString] = {
     "claim": _CLAIM,
     "expired_leases": _EXPIRED_LEASES,
     "missed_task_wakes": _MISSED_TASK_WAKES,
     "missed_run_wakes": _MISSED_RUN_WAKES,
+    "ended_day_runs": _ENDED_DAY_RUNS,
 }

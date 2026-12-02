@@ -1,4 +1,4 @@
-"""The sweeper's jobs (engine-core tasks 8.1 to 8.3; #42 round 3): the backstops for a worker that died or a wake that was missed.
+"""The sweeper's jobs (engine-core tasks 8.1 to 8.3; #42 round 3): backstops for a worker that died or a wake missed, and closing days.
 
 The scheduler's leader (#44) runs each job now and then. A job scans every tenant through the
 store's one way across tenants (`across_tenants`, ADR 0030), then writes each row it found in a
@@ -15,7 +15,7 @@ from typing import LiteralString
 from uuid import UUID
 
 from fcon_server.engine import ENGINE
-from fcon_server.engine.runs import finish_run, lock_run, run_held_open
+from fcon_server.engine.runs import close_day_run, finish_run, lock_run, run_held_open
 from fcon_server.store.across_tenants import AcrossTenants
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store, Transaction
@@ -44,6 +44,14 @@ class _MissedWake:
     id: UUID
     kind: str
     run_id: UUID | None
+
+
+@dataclass(frozen=True)
+class _DayRun:
+    """A day's run whose day has ended, as the scan found it."""
+
+    tenant_id: str
+    id: UUID
 
 
 @dataclass(frozen=True)
@@ -114,9 +122,12 @@ def _in_tenant(store: Store, sweeper: Context, tenant_id: str) -> Generator[Tran
 
 
 def _scan[R](store: Store, sweeper: Context, row: type[R], statement: AcrossTenants) -> list[R]:
-    """The rows the cross-tenant scan `statement` finds, read in a transaction of the sweep's context."""
+    """The rows the cross-tenant scan `statement` finds, read in a transaction of the sweep's context.
+
+    Every scan is given the store's clock time as `now`, for one that decides by the application's clock.
+    """
     with store.transaction(sweeper) as tx:
-        return tx.fetch_across_tenants(row, statement)
+        return tx.fetch_across_tenants(row, statement, {"now": tx.now()})
 
 
 def _engine_move(tx: Transaction, statement: LiteralString, **params: object) -> _Moved | None:
@@ -178,4 +189,12 @@ def catch_missed_wakes(store: Store, sweeper: Context) -> None:
 
 
 def close_ended_day_runs(store: Store, sweeper: Context) -> None:
-    """Stub."""
+    """Closes every day's run whose day has ended in its flow's time zone and whose seal tasks are done.
+
+    `close_day_run` closes each, failed if any of its tasks failed, and logs it; one whose seal
+    tasks are still open is left running for a later sweep. `sweeper` is the sweep's context, as
+    for the reclaim.
+    """
+    for run in _scan(store, sweeper, _DayRun, "ended_day_runs"):
+        with _in_tenant(store, sweeper, run.tenant_id) as tx:
+            close_day_run(tx, run.id)

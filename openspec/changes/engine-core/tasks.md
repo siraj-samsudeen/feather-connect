@@ -62,7 +62,7 @@ the unique indexes and the claim count first.
 
 - [x] 8.1 Reclaim an expired lease: back to queued, the claim count kept, one log line; at three claims with no recorded outcome the task fails
 - [x] 8.2 Catch a missed wake: a task whose predecessor is done, a queued run whose predecessor finished
-- [ ] 8.3 Close the day's runs whose day has ended and whose seal tasks are done
+- [x] 8.3 Close the day's runs whose day has ended and whose seal tasks are done
 - [ ] 8.4 Every job is safe to run twice, and runs across tenants; its log lines name the tenant, run, task and kind, never a token
 
 ## 9. Docs
