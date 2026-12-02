@@ -182,6 +182,32 @@ def test_a_read_failed_by_the_reclaim_fails_its_run(
     assert read_run(store, tenant, run_id).state == "failed"
 
 
+def test_a_task_whose_lease_expired_after_a_cancel_was_asked_for_is_cancelled(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
+):
+    task_id = add(store, tenant, flow_id)
+    expired(store, tenant, force_task, task_id, is_cancel_requested=True)
+
+    reclaim_expired_leases(store, tenant)
+
+    assert read_task(store, tenant, task_id).state == "cancelled"
+
+
+def test_a_read_cancelled_by_the_reclaim_finishes_its_run(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, force_run: ForceTask
+):
+    """Its other read failed, so the cancelled one was the last open: the run fails."""
+    run_id = a_run(store, tenant, flow_id)
+    force_run(tenant, run_id, state="running")
+    force_task(tenant, add(store, tenant, flow_id, kind="read", run_id=run_id), state="failed")
+    read = add(store, tenant, flow_id, kind="read", run_id=run_id)
+    expired(store, tenant, force_task, read, is_cancel_requested=True)
+
+    reclaim_expired_leases(store, tenant)
+
+    assert read_run(store, tenant, run_id).state == "failed"
+
+
 # -- catching missed wakes (task 8.2) ------------------------------------------------
 
 
