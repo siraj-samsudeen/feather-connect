@@ -70,7 +70,7 @@ the unique indexes and the claim count first.
 - [x] 9.1 `docs/architecture.md`: the engine and its three tables
 - [x] 9.2 `docs/requirements.md`: D-03 settled by ADR 0028
 - [x] 9.3 `AGENTS.md` § Project: conventions 11, 12 and 14 point at their exceptions (ADRs 0029, 0030)
-- [ ] 9.4 Each of #34, #35 and #36 told, on its issue, the foreign key it owes the engine's tables
+- [x] 9.4 #36 told, on its issue, the foreign key it owes the engine's tables (#34 and #35 merged first, so this change added theirs, task 1.5); hand-over notes on #45 and #44
 
 ## R1. Review round 1
 
