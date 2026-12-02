@@ -259,7 +259,9 @@ def test_a_wait_leaves_no_attempt(store: Store, tenant: Context, flow_id: UUID):
 
 def test_a_wait_names_the_task_it_waits_for(store: Store, tenant: Context, flow_id: UUID):
     with store.transaction(tenant) as tx:
-        predecessor = add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()))
+        predecessor = add_task(
+            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
+        )
     claimed = claimed_task(store, tenant, flow_id)
 
     with store.transaction(tenant) as tx:
