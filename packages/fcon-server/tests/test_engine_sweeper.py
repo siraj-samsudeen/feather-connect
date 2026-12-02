@@ -322,6 +322,37 @@ def test_a_day_run_whose_day_has_not_ended_stays_running(
     assert read_run(store, tenant, run_id).state == "running"
 
 
+# -- one bad row never stops a sweep (review round 1) -------------------------------
+
+UNKNOWN_TO_PYTHON = "PST"  # an abbreviation the database takes as a time zone, and zoneinfo doesn't
+
+
+def test_a_day_run_that_cannot_be_closed_never_stops_the_others(
+    store_source: ConnectionSource, tenant: Context, new_flow: Callable[[Context], UUID]
+):
+    store = Store(store_source, FixedClock(NOW), new_id)
+    day_run(store, tenant, new_flow(tenant), date(2026, 11, 30), UNKNOWN_TO_PYTHON)
+    closable = day_run(store, tenant, new_flow(tenant), date(2026, 11, 30))
+
+    close_ended_day_runs(store, tenant)
+
+    assert read_run(store, tenant, closable).state == "succeeded"
+
+
+def test_a_row_the_sweeper_cannot_write_is_logged_with_its_tenant_and_run(
+    store_source: ConnectionSource, tenant: Context, flow_id: UUID, caplog: pytest.LogCaptureFixture
+):
+    store = Store(store_source, FixedClock(NOW), new_id)
+    run_id = day_run(store, tenant, flow_id, date(2026, 11, 30), UNKNOWN_TO_PYTHON)
+
+    with caplog.at_level("INFO", logger="fcon.engine"):
+        close_ended_day_runs(store, tenant)
+
+    assert [line.split(": ")[:2] for line in engine_lines(caplog, tenant)] == [
+        [f"tenant {tenant.tenant_id}", f"day's run {run_id}"]
+    ]
+
+
 # -- safe to run twice, across tenants, logged (task 8.4) ----------------------------
 
 
