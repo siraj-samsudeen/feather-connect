@@ -5,11 +5,15 @@ its first plan claim and finishes in the transaction that makes its last plan, r
 terminal, with the run's row locked first. Every test starts with no other tenant's task queued.
 """
 
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from uuid import UUID
 
+import psycopg
 import pytest
 
 from fcon_server.engine.attempts import LastingError, fail, finish
@@ -18,6 +22,7 @@ from fcon_server.engine.operators import cancel_task
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
+from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
@@ -255,3 +260,61 @@ def test_a_finished_run_is_logged_with_its_tenant_and_flow(
     assert [record.getMessage() for record in caplog.records if record.name == "fcon.engine"] == [
         f"tenant {tenant.tenant_id}: run {run_id} of flow {flow_id} succeeded"
     ]
+
+
+# -- two last tasks ending at once (task 6.4) ----------------------------------------
+
+
+class _OwnConnections:
+    """A new connection per transaction, so two threads hold two transactions; a lock waited on over 10 s fails."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    @contextmanager
+    def connection(self) -> Generator[psycopg.Connection[tuple[object, ...]]]:
+        with psycopg.connect(self.url, options="-c lock_timeout=10000") as connection:
+            yield connection
+
+
+WAITING_FOR_THE_RUN = """
+    SELECT count(*) FROM pg_stat_activity
+    WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%%FROM fcon.run%%FOR UPDATE%%'
+"""
+
+
+def wait_until_a_transaction_waits_for_a_run(database_url: str) -> None:
+    """Returns once another connection is waiting for a run's lock; fails after 10 s."""
+    deadline = time.monotonic() + 10
+    with psycopg.connect(database_url, autocommit=True) as connection:
+        while time.monotonic() < deadline:
+            row = connection.execute(WAITING_FOR_THE_RUN).fetchone()
+            if row is not None and row[0] > 0:
+                return
+            time.sleep(0.01)
+    pytest.fail("the second ending never waited for the run's lock")
+
+
+def test_two_last_tasks_ending_at_once_finish_the_run_exactly_once(
+    database_url: str, tenant: Context, flow_id: UUID, force_run: ForceTask, caplog: pytest.LogCaptureFixture
+):
+    store = Store(_OwnConnections(database_url), FixedClock(datetime.now(UTC)), new_id)
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    task_of(store, tenant, run_id, flow_id, "read")
+    first, second = claim_one(store, tenant), claim_one(store, tenant)
+
+    def finish_second() -> None:
+        with store.transaction(tenant) as tx:
+            finish(tx, second)
+
+    other = threading.Thread(target=finish_second)
+    with caplog.at_level("INFO", logger="fcon.engine"):
+        with store.transaction(tenant) as tx:
+            finish(tx, first)
+            other.start()
+            wait_until_a_transaction_waits_for_a_run(database_url)
+        other.join(timeout=10)
+
+    finished = [record for record in caplog.records if record.name == "fcon.engine"]
+    assert (read_run(store, tenant, run_id).state, len(finished)) == ("succeeded", 1)
