@@ -12,7 +12,7 @@ from uuid import UUID
 
 import pytest
 
-from fcon_server.engine.attempts import PassingError, finish, retry
+from fcon_server.engine.attempts import LastingError, PassingError, fail, finish, retry
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
@@ -196,3 +196,30 @@ def test_a_retry_at_the_last_try_fails_the_task(store: Store, tenant: Context, f
 
     [attempt] = attempts(store, tenant, claimed.id)
     assert (state, read(store, tenant, claimed.id).state, attempt.outcome) == ("failed", "failed", "failed")
+
+
+# -- a lasting error (task 4.3) ------------------------------------------------------
+
+
+def test_a_fail_ends_the_task_as_failed(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        fail(tx, claimed, LastingError("the record was refused"))
+
+    row = read(store, tenant, claimed.id)
+    assert (row.state, row.claim_count) == ("failed", 0)
+
+
+def test_a_fail_records_its_attempt_with_the_lasting_error(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        fail(tx, claimed, LastingError("the record was refused"))
+
+    [attempt] = attempts(store, tenant, claimed.id)
+    assert (attempt.outcome, attempt.error_class, attempt.error_message) == (
+        "failed",
+        "lasting",
+        "the record was refused",
+    )
