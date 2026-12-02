@@ -145,5 +145,8 @@ def retry(
 
 
 def fail(tx: Transaction, claimed: ClaimedTask, error: LastingError) -> None:
-    """Stub."""
-    raise NotImplementedError
+    """Ends the claimed task's attempt on a lasting error: the task fails, and stays failed until an operator retries it.
+
+    Raises `LeaseLostError` when the claim's token is no longer the task's.
+    """
+    _end(tx, claimed, "failed", error_class="lasting", error_message=error.message)
