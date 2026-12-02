@@ -22,7 +22,7 @@ from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.settings import default_settings
-from fcon_server.engine.sweeper import reclaim_expired_leases
+from fcon_server.engine.sweeper import catch_missed_wakes, reclaim_expired_leases
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
@@ -73,10 +73,10 @@ def read_run(store: Store, tenant: Context, run_id: UUID) -> RunRow:
     return row
 
 
-def a_run(store: Store, tenant: Context, flow_id: UUID) -> UUID:
+def a_run(store: Store, tenant: Context, flow_id: UUID, scheduled_at: datetime = SCHEDULED) -> UUID:
     """Adds a queued scheduled run of the flow and gives its id."""
     with store.transaction(tenant) as tx:
-        run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=SCHEDULED))
+        run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=scheduled_at))
     assert run_id is not None
     return run_id
 
@@ -170,6 +170,82 @@ def test_a_read_failed_by_the_reclaim_fails_its_run(
     reclaim_expired_leases(store, tenant)
 
     assert read_run(store, tenant, run_id).state == "failed"
+
+
+# -- catching missed wakes (task 8.2) ------------------------------------------------
+
+
+def successor_of(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, predecessor: UUID) -> UUID:
+    """Adds a deliver task waiting for the task `predecessor`, and gives its id."""
+    successor = add(store, tenant, flow_id)
+    force_task(tenant, successor, state="waiting", waiting_reason="predecessor", waits_for_task_id=predecessor)
+    return successor
+
+
+def test_a_task_waiting_for_a_done_predecessor_is_woken(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
+):
+    predecessor = add(store, tenant, flow_id)
+    force_task(tenant, predecessor, state="done")
+    successor = successor_of(store, tenant, flow_id, force_task, predecessor)
+
+    catch_missed_wakes(store, tenant)
+
+    assert read_task(store, tenant, successor).state == "queued"
+
+
+def test_a_task_waiting_for_a_predecessor_not_done_stays_waiting(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
+):
+    predecessor = add(store, tenant, flow_id)
+    successor = successor_of(store, tenant, flow_id, force_task, predecessor)
+
+    catch_missed_wakes(store, tenant)
+
+    assert read_task(store, tenant, successor).state == "waiting"
+
+
+def queued_behind(store: Store, tenant: Context, flow_id: UUID, hours_later: int) -> UUID:
+    """Adds a run of the flow queued behind another, `hours_later` than the first, and gives its plan task's id."""
+    run_id = a_run(store, tenant, flow_id, SCHEDULED + timedelta(hours=hours_later))
+    task = NewTask(kind="plan", flow_id=flow_id, package_version="1.0.0", run_id=run_id, waiting_reason="predecessor")
+    with store.transaction(tenant) as tx:
+        plan = add_task(tx, task)
+    assert plan is not None
+    return plan
+
+
+def test_a_queued_run_whose_earlier_run_finished_is_woken(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    force_run(tenant, a_run(store, tenant, flow_id), state="succeeded")
+    plan = queued_behind(store, tenant, flow_id, 1)
+
+    catch_missed_wakes(store, tenant)
+
+    assert read_task(store, tenant, plan).state == "queued"
+
+
+def test_a_queued_run_behind_a_running_run_stays_waiting(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    force_run(tenant, a_run(store, tenant, flow_id), state="running")
+    plan = queued_behind(store, tenant, flow_id, 1)
+
+    catch_missed_wakes(store, tenant)
+
+    assert read_task(store, tenant, plan).state == "waiting"
+
+
+def test_only_the_oldest_queued_run_of_a_flow_is_woken(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    force_run(tenant, a_run(store, tenant, flow_id), state="succeeded")
+    oldest, next_one = queued_behind(store, tenant, flow_id, 1), queued_behind(store, tenant, flow_id, 2)
+
+    catch_missed_wakes(store, tenant)
+
+    assert (read_task(store, tenant, oldest).state, read_task(store, tenant, next_one).state) == ("queued", "waiting")
 
 
 class _OwnConnections:
