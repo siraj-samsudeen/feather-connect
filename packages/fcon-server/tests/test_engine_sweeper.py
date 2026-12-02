@@ -55,9 +55,18 @@ TASK_ROW = """
 @dataclass(frozen=True)
 class RunRow:
     state: str
+    row_version: int
 
 
-RUN_ROW = "SELECT state FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+RUN_ROW = "SELECT state, row_version FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+@dataclass(frozen=True)
+class RunOfTask:
+    run_id: UUID
+
+
+RUN_OF_TASK = "SELECT run_id FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
 
 
 def read_task(store: Store, tenant: Context, task_id: UUID) -> TaskRow:
@@ -285,6 +294,131 @@ def test_a_day_run_whose_day_has_not_ended_stays_running(
     close_ended_day_runs(store, tenant)
 
     assert read_run(store, tenant, run_id).state == "running"
+
+
+# -- safe to run twice, across tenants, logged (task 8.4) ----------------------------
+
+
+def test_a_second_reclaim_changes_nothing(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
+    task_id = add(store, tenant, flow_id)
+    expired(store, tenant, force_task, task_id)
+    reclaim_expired_leases(store, tenant)
+    once = read_task(store, tenant, task_id)
+
+    reclaim_expired_leases(store, tenant)
+
+    assert read_task(store, tenant, task_id) == once
+
+
+def test_a_second_catch_of_missed_wakes_changes_nothing(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
+):
+    predecessor = add(store, tenant, flow_id)
+    force_task(tenant, predecessor, state="done")
+    successor = successor_of(store, tenant, flow_id, force_task, predecessor)
+    catch_missed_wakes(store, tenant)
+    once = read_task(store, tenant, successor)
+
+    catch_missed_wakes(store, tenant)
+
+    assert read_task(store, tenant, successor) == once
+
+
+def test_a_second_close_of_ended_day_runs_changes_nothing(
+    store_source: ConnectionSource, tenant: Context, flow_id: UUID
+):
+    store = Store(store_source, FixedClock(NOW), new_id)
+    run_id = day_run(store, tenant, flow_id, date(2026, 12, 1))
+    close_ended_day_runs(store, tenant)
+    once = read_run(store, tenant, run_id)
+
+    close_ended_day_runs(store, tenant)
+
+    assert read_run(store, tenant, run_id) == once
+
+
+def test_a_reclaim_reaches_every_tenants_expired_leases(
+    store: Store, new_tenant: Callable[[], Context], new_flow: Callable[[Context], UUID], force_task: ForceTask
+):
+    first, second, sweeper = new_tenant(), new_tenant(), new_tenant()
+    tasks: dict[str, UUID] = {}
+    for tenant in (first, second):
+        tasks[tenant.tenant_id] = add(store, tenant, new_flow(tenant))
+        expired(store, tenant, force_task, tasks[tenant.tenant_id])
+
+    reclaim_expired_leases(store, sweeper)
+
+    assert [read_task(store, tenant, tasks[tenant.tenant_id]).state for tenant in (first, second)] == [
+        "queued",
+        "queued",
+    ]
+
+
+def engine_lines(caplog: pytest.LogCaptureFixture, tenant: Context) -> list[str]:
+    """The `fcon.engine` log lines about the tenant's rows."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "fcon.engine" and tenant.tenant_id in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("claim_count", "line"),
+    [(1, "lease expired, queued again"), (3, "lease expired, failed after 3 claims with no recorded end")],
+    ids=["queued again", "failed"],
+)
+def test_a_reclaim_logs_the_tenant_run_task_and_kind(
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    force_run: ForceTask,
+    caplog: pytest.LogCaptureFixture,
+    claim_count: int,
+    line: str,
+):
+    run_id = a_run(store, tenant, flow_id)
+    force_run(tenant, run_id, state="running")
+    read = add(store, tenant, flow_id, kind="read", run_id=run_id)
+    expired(store, tenant, force_task, read, claim_count=claim_count)
+
+    with caplog.at_level("INFO", logger="fcon.engine"):
+        reclaim_expired_leases(store, tenant)
+
+    assert engine_lines(caplog, tenant)[0] == f"tenant {tenant.tenant_id}: read task {read} of run {run_id}: {line}"
+
+
+def test_a_reclaims_log_never_names_the_token(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, caplog: pytest.LogCaptureFixture
+):
+    task_id = add(store, tenant, flow_id)
+    claimed = claim_one(store, tenant)
+    force_task(tenant, task_id, lease_ends_at=EXPIRED)
+
+    with caplog.at_level("INFO", logger="fcon.engine"):
+        reclaim_expired_leases(store, tenant)
+
+    lines = engine_lines(caplog, tenant)
+    assert lines and not [line for line in lines if str(claimed.claim_token) in line]
+
+
+def test_a_caught_wake_logs_the_tenant_run_task_and_kind(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask, caplog: pytest.LogCaptureFixture
+):
+    earlier = a_run(store, tenant, flow_id)
+    force_run(tenant, earlier, state="succeeded")
+    plan = queued_behind(store, tenant, flow_id, 1)
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(RunOfTask, RUN_OF_TASK, {"id": plan})
+    assert row is not None
+
+    with caplog.at_level("INFO", logger="fcon.engine"):
+        catch_missed_wakes(store, tenant)
+
+    assert engine_lines(caplog, tenant) == [
+        f"tenant {tenant.tenant_id}: plan task {plan} of run {row.run_id}: missed wake caught, queued again"
+    ]
 
 
 class _OwnConnections:
