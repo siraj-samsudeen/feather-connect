@@ -11,9 +11,9 @@ from uuid import UUID
 
 import pytest
 
+from fcon_server.engine.barrier import reads_to_seal
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run
-from fcon_server.engine.barrier import reads_to_seal
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.context import Context
