@@ -12,7 +12,9 @@ from typing import Literal
 from uuid import UUID
 
 from fcon_server.engine import ENGINE
-from fcon_server.store.tables import RUN
+from fcon_server.engine.errors import StateMoveError
+from fcon_server.store.errors import NotFoundError
+from fcon_server.store.tables import RUN, TASK
 from fcon_server.store.transaction import Transaction
 
 logger = logging.getLogger("fcon.engine")
@@ -57,6 +59,22 @@ _WAKE_NEXT_RUN = """
         ORDER BY run.created_at, run.id
         LIMIT 1
     )
+"""
+
+_NEVER_CANCELLED_BY_OVERLAP = frozenset({"readiness", "hand", "day"})  # #42 rounds 1 to 3
+
+# The run, locked first (design decision 5), as cancelling reads it.
+_LOCKED_RUN = """
+    SELECT started_by, state, flow_id FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s FOR UPDATE
+"""
+
+# A run's plan, read and seal tasks still open, locked after the run, in id order.
+_OPEN_TASKS = """
+    SELECT id, state, row_version FROM fcon.task
+    WHERE tenant_id = %(tenant_id)s AND run_id = %(id)s AND kind IN ('plan', 'read', 'seal')
+        AND state IN ('queued', 'waiting', 'claimed')
+    ORDER BY id
+    FOR UPDATE
 """
 
 _START = """
@@ -118,6 +136,24 @@ class _Finished:
     state: str
 
 
+@dataclass(frozen=True)
+class _LockedRun:
+    """A run as cancelling reads it: how it started, its state and its flow."""
+
+    started_by: str
+    state: str
+    flow_id: UUID
+
+
+@dataclass(frozen=True)
+class _OpenTask:
+    """One of a run's open tasks, at the version it is cancelled at."""
+
+    id: UUID
+    state: str
+    row_version: int
+
+
 def run_held_open(kind: str, run_id: UUID | None) -> UUID | None:
     """The run a task of `kind` holds open, or None: a plan, read or seal task holds its run; a deliver task none."""
     return None if kind == "deliver" else run_id
@@ -138,7 +174,12 @@ def finish_run(tx: Transaction, run_id: UUID) -> None:
     if finished is None:
         return
     logger.info("tenant %s: run %s of flow %s %s", finished.tenant_id, finished.id, finished.flow_id, finished.state)
-    tx.execute(_WAKE_NEXT_RUN, {"flow_id": finished.flow_id, "now": tx.now(), "engine": ENGINE})
+    _wake_next_run(tx, finished.flow_id)
+
+
+def _wake_next_run(tx: Transaction, flow_id: UUID) -> None:
+    """Wakes the plan task of the oldest run of the flow queued behind one that ended (the overlap queue)."""
+    tx.execute(_WAKE_NEXT_RUN, {"flow_id": flow_id, "now": tx.now(), "engine": ENGINE})
 
 
 def _first_state(run: NewRun) -> str:
@@ -159,5 +200,29 @@ def start_run(tx: Transaction, run_id: UUID) -> None:
 
 
 def cancel_run(tx: Transaction, run_id: UUID, row_version: int, *, by_overlap: bool = False) -> None:
-    """Stub."""
-    raise NotImplementedError
+    """Cancels the queued or running run `run_id`, with its plan, read and seal tasks; its deliver tasks go on.
+
+    An operator's action, or the scheduler's when a new run cancels an overlapping one
+    (`by_overlap`): through the store's helpers, with their audit record, at the run's
+    `row_version` (design decision 3). Queued and waiting tasks are cancelled at once; a claimed
+    one is flagged, for its worker to stop. A running run cancelled wakes the run queued behind it.
+
+    Raises `StateMoveError` for a run that has ended, or, by overlap, for a readiness,
+    hand-started or day's run (#42 round 3); `NotFoundError` for none; and
+    `ChangedBySomeoneElseError` when the run is no longer at `row_version`.
+    """
+    run = tx.fetch_one(_LockedRun, _LOCKED_RUN, {"id": run_id})
+    if run is None:
+        raise NotFoundError
+    if run.state not in ("queued", "running"):
+        raise StateMoveError(f"a {run.state} run cannot be cancelled")
+    if by_overlap and run.started_by in _NEVER_CANCELLED_BY_OVERLAP:
+        raise StateMoveError(f"a run started by {run.started_by} is never cancelled by an overlapping run")
+    tx.update(RUN, {"id": run_id}, {"state": "cancelled"}, row_version)
+    for task in tx.fetch_all(_OpenTask, _OPEN_TASKS, {"id": run_id}):
+        values = (
+            {"is_cancel_requested": True} if task.state == "claimed" else {"state": "cancelled", "waiting_reason": None}
+        )
+        tx.update(TASK, {"id": task.id}, values, task.row_version)
+    if run.state == "running":
+        _wake_next_run(tx, run.flow_id)
