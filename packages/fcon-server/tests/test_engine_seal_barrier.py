@@ -11,8 +11,9 @@ from uuid import UUID
 
 import pytest
 
-from fcon_server.engine.claims import claim
+from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run
+from fcon_server.engine.barrier import reads_to_seal
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.context import Context
@@ -92,3 +93,67 @@ def test_a_seal_task_is_claimed_once_every_read_of_its_run_has_ended(
         claimed = claim(tx, SETTINGS)
 
     assert claimed is not None and claimed.id == seal
+
+
+def claimed_seal(store: Store, tenant: Context, flow_id: UUID, partition_id: UUID, run_id: UUID) -> ClaimedTask:
+    """Adds the run's seal task, on `partition_id`, and claims it."""
+    seal = task_of(store, tenant, new_task("seal", flow_id, run_id, partition_id))
+    with store.transaction(tenant) as tx:
+        claimed = claim(tx, SETTINGS)
+    assert claimed is not None and claimed.id == seal
+    return claimed
+
+
+def ended_reads(
+    store: Store, tenant: Context, flow_id: UUID, run_id: UUID, force_task: ForceTask, *states: str
+) -> list[UUID]:
+    """Adds one read task of the run in each of `states`, and gives their ids."""
+    reads: list[UUID] = []
+    for state in states:
+        read = task_of(store, tenant, new_task("read", flow_id, run_id))
+        force_task(tenant, read, state=state)
+        reads.append(read)
+    return reads
+
+
+def test_a_seal_task_is_told_the_done_reads_of_its_run(
+    store: Store,
+    tenant: Context,
+    new_flow: Callable[[Context], UUID],
+    new_partition: Callable[[Context], UUID],
+    force_task: ForceTask,
+):
+    flow_id, other_flow = new_flow(tenant), new_flow(tenant)
+    run_id, other_run = a_run(store, tenant, flow_id), a_run(store, tenant, other_flow)
+    reads = ended_reads(store, tenant, flow_id, run_id, force_task, "done", "failed", "done", "cancelled")
+    ended_reads(store, tenant, other_flow, other_run, force_task, "done")
+    claimed = claimed_seal(store, tenant, flow_id, new_partition(tenant), run_id)
+
+    with store.transaction(tenant) as tx:
+        told = reads_to_seal(tx, claimed)
+
+    assert told.done == tuple(sorted([reads[0], reads[2]]))
+
+
+@pytest.mark.parametrize(
+    ("states", "is_any_failed"),
+    [(("done", "failed"), True), (("done", "cancelled"), False), (("done",), False)],
+    ids=["a read failed", "a read cancelled", "every read done"],
+)
+def test_a_seal_task_is_told_whether_a_read_of_its_run_failed(
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    new_partition: Callable[[Context], UUID],
+    force_task: ForceTask,
+    states: tuple[str, ...],
+    is_any_failed: bool,
+):
+    run_id = a_run(store, tenant, flow_id)
+    ended_reads(store, tenant, flow_id, run_id, force_task, *states)
+    claimed = claimed_seal(store, tenant, flow_id, new_partition(tenant), run_id)
+
+    with store.transaction(tenant) as tx:
+        told = reads_to_seal(tx, claimed)
+
+    assert told.is_any_failed is is_any_failed
