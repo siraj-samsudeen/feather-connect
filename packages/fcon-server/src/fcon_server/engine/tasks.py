@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from fcon_server.engine.waits import WaitingReason
 from fcon_server.store.errors import StoreError
 from fcon_server.store.tables import TASK
 from fcon_server.store.transaction import Transaction
@@ -33,6 +34,7 @@ class NewTask:
     delivery_id: UUID | None = None
     interval_at: datetime | None = None
     priority: Priority = "normal"
+    waiting_reason: WaitingReason | None = None
 
 
 @dataclass(frozen=True)
