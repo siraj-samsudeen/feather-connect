@@ -20,14 +20,14 @@ from fcon_server.engine.attempts import LastingError, fail, finish
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import StateMoveError
 from fcon_server.engine.operators import cancel_task
-from fcon_server.engine.runs import NewRun, add_run, cancel_run, start_run
+from fcon_server.engine.runs import NewRun, add_run, cancel_run, close_day_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
 from fcon_server.store.errors import NotFoundError
 from fcon_server.store.ids import new_id
-from fcon_server.store.transaction import Store
+from fcon_server.store.transaction import ConnectionSource, Store
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
@@ -541,3 +541,134 @@ def test_cancelling_a_running_run_wakes_the_run_queued_behind_it(
 def test_cancelling_a_run_that_is_not_there_is_refused(store: Store, tenant: Context):
     with pytest.raises(NotFoundError), store.transaction(tenant) as tx:
         cancel_run(tx, new_id(), 1)
+
+
+# -- a day's run (task 6.7) ----------------------------------------------------------
+
+DAY = date(2026, 12, 2)
+
+
+def days_run(store: Store, tenant: Context, flow_id: UUID, time_zone: str = "Europe/Paris") -> UUID:
+    """Adds the flow's day's run for `DAY` in `time_zone` (it starts running) and gives its id."""
+    return added(store, tenant, NewRun(flow_id=flow_id, started_by="day", day=DAY, time_zone=time_zone))
+
+
+def seal_task_of(
+    store: Store, tenant: Context, run_id: UUID, flow_id: UUID, partition_id: UUID, force_task: ForceTask, state: str
+) -> None:
+    """Adds a seal task of the run for the partition, in `state`."""
+    with store.transaction(tenant) as tx:
+        task_id = add_task(
+            tx, NewTask(kind="seal", flow_id=flow_id, package_version="1.0.0", run_id=run_id, partition_id=partition_id)
+        )
+    assert task_id is not None
+    claim_columns = {"claim_token": new_id(), "lease_ends_at": datetime(2100, 1, 1, tzinfo=UTC)}
+    force_task(tenant, task_id, state=state, **(claim_columns if state == "claimed" else {}))
+
+
+def close_at(store_source: ConnectionSource, tenant: Context, run_id: UUID, at: datetime) -> None:
+    """Closes the day's run if it is due, with the application's clock at `at`."""
+    with Store(store_source, FixedClock(at), new_id).transaction(tenant) as tx:
+        close_day_run(tx, run_id)
+
+
+AFTER_THE_DAY = datetime(2026, 12, 2, 23, 30, tzinfo=UTC)  # 00:30 on 3 December in Paris
+
+
+def test_a_failed_task_does_not_end_a_days_run(store: Store, tenant: Context, flow_id: UUID):
+    run_id = days_run(store, tenant, flow_id)
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        fail(tx, claimed, LastingError("the source refused the sign-in"))
+
+    assert read_run(store, tenant, run_id).state == "running"
+
+
+def test_a_days_run_closes_after_its_day_ends_with_its_seal_tasks_done(
+    store: Store,
+    store_source: ConnectionSource,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    new_partition: Callable[[Context], UUID],
+):
+    run_id = days_run(store, tenant, flow_id)
+    seal_task_of(store, tenant, run_id, flow_id, new_partition(tenant), force_task, "done")
+
+    close_at(store_source, tenant, run_id, AFTER_THE_DAY)
+
+    assert read_run(store, tenant, run_id).state == "succeeded"
+
+
+def test_a_days_run_stays_open_until_its_day_ends_in_the_flows_time_zone(
+    store: Store, store_source: ConnectionSource, tenant: Context, flow_id: UUID
+):
+    run_id = days_run(store, tenant, flow_id, "America/New_York")
+
+    close_at(store_source, tenant, run_id, datetime(2026, 12, 3, 2, tzinfo=UTC))  # 21:00 on 2 December there
+
+    assert read_run(store, tenant, run_id).state == "running"
+
+
+@pytest.mark.parametrize("state", ["queued", "claimed", "waiting", "failed"])
+def test_a_days_run_stays_open_while_a_seal_task_is_not_done(
+    store: Store,
+    store_source: ConnectionSource,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    new_partition: Callable[[Context], UUID],
+    state: str,
+):
+    run_id = days_run(store, tenant, flow_id)
+    seal_task_of(store, tenant, run_id, flow_id, new_partition(tenant), force_task, "done")
+    partition = new_partition(tenant)
+    if state == "waiting":
+        with store.transaction(tenant) as tx:
+            add_task(
+                tx,
+                NewTask(
+                    kind="seal",
+                    flow_id=flow_id,
+                    package_version="1.0.0",
+                    run_id=run_id,
+                    partition_id=partition,
+                    waiting_reason="budget",
+                ),
+            )
+    else:
+        seal_task_of(store, tenant, run_id, flow_id, partition, force_task, state)
+
+    close_at(store_source, tenant, run_id, AFTER_THE_DAY)
+
+    assert read_run(store, tenant, run_id).state == "running"
+
+
+def test_a_days_run_closes_failed_when_one_of_its_tasks_failed(
+    store: Store,
+    store_source: ConnectionSource,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    new_partition: Callable[[Context], UUID],
+):
+    run_id = days_run(store, tenant, flow_id)
+    seal_task_of(store, tenant, run_id, flow_id, new_partition(tenant), force_task, "done")
+    force_task(tenant, task_of(store, tenant, run_id, flow_id, "read"), state="failed")
+
+    close_at(store_source, tenant, run_id, AFTER_THE_DAY)
+
+    assert read_run(store, tenant, run_id).state == "failed"
+
+
+def test_closing_a_days_run_that_has_closed_changes_nothing(
+    store: Store, store_source: ConnectionSource, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    run_id = days_run(store, tenant, flow_id)
+    force_run(tenant, run_id, state="failed")
+
+    close_at(store_source, tenant, run_id, AFTER_THE_DAY)
+
+    assert read_run(store, tenant, run_id).state == "failed"
