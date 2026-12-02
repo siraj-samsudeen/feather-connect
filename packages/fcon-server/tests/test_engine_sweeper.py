@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 import psycopg
@@ -22,13 +22,13 @@ from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.settings import default_settings
-from fcon_server.engine.sweeper import catch_missed_wakes, reclaim_expired_leases
+from fcon_server.engine.sweeper import catch_missed_wakes, close_ended_day_runs, reclaim_expired_leases
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.engine.waits import wake
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
-from fcon_server.store.transaction import Store
+from fcon_server.store.transaction import ConnectionSource, Store
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
@@ -247,6 +247,44 @@ def test_only_the_oldest_queued_run_of_a_flow_is_woken(
     catch_missed_wakes(store, tenant)
 
     assert (read_task(store, tenant, oldest).state, read_task(store, tenant, next_one).state) == ("queued", "waiting")
+
+
+# -- closing day runs (task 8.3) -----------------------------------------------------
+
+NOW = datetime(2026, 12, 2, 6, tzinfo=UTC)  # the store's clock in these tests: the day's run decides by it
+
+
+def day_run(store: Store, tenant: Context, flow_id: UUID, day: date, time_zone: str = "UTC") -> UUID:
+    """Adds the flow's running day's run for `day` in `time_zone`, and gives its id."""
+    with store.transaction(tenant) as tx:
+        run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="day", day=day, time_zone=time_zone))
+    assert run_id is not None
+    return run_id
+
+
+def test_a_day_run_whose_day_has_ended_is_closed(store_source: ConnectionSource, tenant: Context, flow_id: UUID):
+    store = Store(store_source, FixedClock(NOW), new_id)
+    run_id = day_run(store, tenant, flow_id, date(2026, 12, 1))
+
+    close_ended_day_runs(store, tenant)
+
+    assert read_run(store, tenant, run_id).state == "succeeded"
+
+
+@pytest.mark.parametrize(
+    ("day", "time_zone"),
+    [(date(2026, 12, 2), "UTC"), (date(2026, 12, 1), "Pacific/Pago_Pago")],
+    ids=["today", "still yesterday in its time zone"],
+)
+def test_a_day_run_whose_day_has_not_ended_stays_running(
+    store_source: ConnectionSource, tenant: Context, flow_id: UUID, day: date, time_zone: str
+):
+    store = Store(store_source, FixedClock(NOW), new_id)
+    run_id = day_run(store, tenant, flow_id, day, time_zone)
+
+    close_ended_day_runs(store, tenant)
+
+    assert read_run(store, tenant, run_id).state == "running"
 
 
 class _OwnConnections:
