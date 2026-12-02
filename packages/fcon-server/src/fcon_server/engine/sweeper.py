@@ -175,3 +175,7 @@ def catch_missed_wakes(store: Store, sweeper: Context) -> None:
                     missed.id,
                     missed.run_id,
                 )
+
+
+def close_ended_day_runs(store: Store, sweeper: Context) -> None:
+    """Stub."""
