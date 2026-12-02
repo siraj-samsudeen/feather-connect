@@ -40,3 +40,8 @@ def cancel_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
     if task.state not in ("queued", "waiting"):
         raise StateMoveError(f"a {task.state} task cannot be cancelled")
     tx.update(TASK, {"id": task_id}, {"state": "cancelled", "waiting_reason": None}, row_version)
+
+
+def retry_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
+    """Stub."""
+    raise NotImplementedError
