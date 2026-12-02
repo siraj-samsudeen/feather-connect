@@ -289,8 +289,8 @@ def test_a_failed_seal_task_of_a_run_other_than_an_open_days_run_is_not_retried(
     run_state: str,
 ):
     run_id = a_run(store, tenant, flow_id, started_by)
-    force_run(tenant, run_id, state=run_state)
     task_id = failed_seal_task(store, tenant, run_id, new_partition(tenant), force_task, flow_id)
+    force_run(tenant, run_id, state=run_state)  # after its task: a run that has ended takes none
 
     with pytest.raises(StateMoveError):
         retry_by_hand(store, tenant, task_id)

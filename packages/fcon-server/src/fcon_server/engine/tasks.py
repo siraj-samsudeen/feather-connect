@@ -1,7 +1,8 @@
 """Adding tasks (engine-core design decision 4): one table for the four kinds, each kept once by its unique index.
 
-A task is added queued, its "not before" the database's clock (ADR 0029). Called by the
-scheduler (#44), by a plan or a seal task's effect, and by the ledger (#36).
+A task is added queued, its "not before" the database's clock (ADR 0029); a plan, read or seal
+task only to a run still queued or running, whose row it locks first (design decision 5). Called
+by the scheduler (#44), by a plan or a seal task's effect, and by the ledger (#36).
 """
 
 from dataclasses import dataclass
@@ -9,6 +10,8 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
+from fcon_server.engine.errors import StateMoveError
+from fcon_server.engine.runs import run_held_open
 from fcon_server.engine.waits import WaitingReason
 from fcon_server.store.errors import StoreError
 from fcon_server.store.tables import TASK
@@ -44,6 +47,18 @@ class _TaskId:
     id: UUID
 
 
+@dataclass(frozen=True)
+class _RunState:
+    """A run's state, as adding a task to it reads it."""
+
+    state: str
+
+
+# Locked FOR UPDATE, as every ending and `cancel_run` lock it, so a task can't be added while the
+# run is cancelled, finished or closed, and the plan's effect, which adds reads and then finishes
+# the plan in one transaction, takes the same lock twice rather than upgrading one.
+_LOCKED_RUN = "SELECT state FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s FOR UPDATE"
+
 _OPEN_SEAL_TASK = """
     SELECT id FROM fcon.task
     WHERE tenant_id = %(tenant_id)s AND kind = 'seal' AND partition_id = %(partition_id)s
@@ -59,7 +74,14 @@ def add_task(tx: Transaction, task: NewTask) -> UUID | None:
 
     Its "not before" is left to the column's default, the database's clock (ADR 0029). The
     engine's own work: no audit record (ADR 0030).
+
+    Raises `StateMoveError` for a plan, read or seal task of a run that has ended: work added
+    after a cancel or a finish would run with no run to end. A deliver task doesn't hold its run
+    open, so it is added whatever the run's state.
     """
+    run_id = run_held_open(task.kind, task.run_id)
+    if run_id is not None:
+        _refuse_unless_open(tx, run_id)
     values = {
         "kind": task.kind,
         "state": "queued" if task.waiting_reason is None else "waiting",
@@ -74,6 +96,16 @@ def add_task(tx: Transaction, task: NewTask) -> UUID | None:
     }
     key = tx.insert_engine_work(TASK, values)
     return None if key is None else UUID(str(key["id"]))
+
+
+def _refuse_unless_open(tx: Transaction, run_id: UUID) -> None:
+    """Locks the run `run_id`; raises `StateMoveError` unless it is queued or running.
+
+    A run that is not there is left to the task's foreign key to refuse.
+    """
+    run = tx.fetch_one(_RunState, _LOCKED_RUN, {"id": run_id})
+    if run is not None and run.state not in ("queued", "running"):
+        raise StateMoveError(f"a task cannot be added to a {run.state} run")
 
 
 def add_seal_task(tx: Transaction, task: NewTask) -> UUID:
