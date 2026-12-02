@@ -1,8 +1,10 @@
-"""Adding runs (engine-core design decision 4): each way of starting keeps a run once by its own key.
+"""Runs and their states (engine-core design decisions 4 and 5; #42 round 3's run table).
 
-A scheduled run is keyed by its flow and time, a day's run by its flow and day, a readiness
-firing and a run by hand by a key of their own; a backfill has none. Called by the scheduler
-(#44) and by a person starting a run.
+A run is added once per start, by its own key (flow and time, flow and day, or a key of a
+readiness firing or a run by hand); it starts at its first plan claim, finishes in the transaction
+that ends its last plan, read or seal task, with its row locked before the task's, or is
+cancelled; a day's run closes after its day. Called by the scheduler (#44), the supervisor (#45),
+the sweeper and the endings in `attempts` and `operators`, and by a person starting a run.
 """
 
 import logging
