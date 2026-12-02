@@ -457,15 +457,15 @@ Each must pass before the milestone it belongs to is released.
 ## 11. Decisions to make
 
 Each is settled by the first change that needs it, through that change's ADR step, and recorded
-in `adr/`. The walking skeleton (issue #4) settled D-01, D-12 and the first half of D-02, and the
-storage foundation (issue #12) D-05; `AGENTS.md` § Project lists the stack and the conventions that
-follow from them.
+in `adr/`. The walking skeleton (issue #4) settled D-01, D-12 and the first half of D-02, the
+storage foundation (issue #12) D-05, and the engine's core (issue #43) D-03; `AGENTS.md` § Project
+lists the stack and the conventions that follow from them.
 
 | ID | Decision | Needed by |
 |---|---|---|
 | D-01 | Server framework and how pages are rendered and refreshed | **Settled:** [ADR 0003](../adr/0003-pages-rendered-on-the-server.md) |
 | D-02 | The required database, and whether it also holds the spool | The database is **settled:** [ADR 0004](../adr/0004-postgres-18-only.md). The spool: the first change that stores data |
-| D-03 | How durable execution is provided: an existing engine behind a small interface of our own, or our own | R6.1 |
+| D-03 | How durable execution is provided: an existing engine behind a small interface of our own, or our own | **Settled:** [ADR 0028](../adr/0028-our-own-engine-on-postgres.md) |
 | D-04 | The data model: dataset, record, partition, version, route and ledger for both batches and events. Events are not tied to webhooks: database change events (R3.15, M2) must fit in as one more source of events, resumed from where they stopped, with no redesign | Area 3 |
 | D-05 | Environment as deployment, tenant as namespace; how light tenancy is in M1 | **Settled:** [ADR 0009](../adr/0009-tenants-on-every-row.md) |
 | D-06 | How flows are packaged, installed and switched without a restart | Area 2 |
