@@ -12,11 +12,14 @@ from uuid import UUID
 
 import pytest
 
+from fcon_server.engine.attempts import LastingError, fail, finish
 from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.operators import cancel_task
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
@@ -71,6 +74,30 @@ def claim_one(store: Store, tenant: Context) -> ClaimedTask:
     return claimed
 
 
+@dataclass(frozen=True)
+class Version:
+    row_version: int
+
+
+def cancel(store: Store, tenant: Context, task_id: UUID) -> None:
+    """Cancels the task as an operator who just read it."""
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            Version,
+            "SELECT row_version FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": task_id},
+        )
+        assert row is not None
+        cancel_task(tx, task_id, row.row_version)
+
+
+def running_run(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask) -> UUID:
+    """Adds a scheduled run of the flow, running, and gives its id."""
+    run_id = scheduled_run(store, tenant, flow_id)
+    force_run(tenant, run_id, state="running")
+    return run_id
+
+
 # -- creating a run (task 6.1) -------------------------------------------------------
 
 
@@ -121,3 +148,110 @@ def test_starting_a_run_no_longer_queued_leaves_it_as_it_is(
         start_run(tx, run_id)
 
     assert read_run(store, tenant, run_id).state == state
+
+
+# -- finishing a run (task 6.3) ------------------------------------------------------
+
+
+def test_a_run_succeeds_when_its_last_task_is_done(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert read_run(store, tenant, run_id).state == "succeeded"
+
+
+def test_a_run_stays_running_while_one_of_its_tasks_is_open(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert read_run(store, tenant, run_id).state == "running"
+
+
+def test_a_run_fails_when_its_last_task_ends_after_one_failed(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask, force_task: ForceTask
+):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    force_task(tenant, task_of(store, tenant, run_id, flow_id, "read"), state="failed")
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert read_run(store, tenant, run_id).state == "failed"
+
+
+def test_a_run_fails_when_its_last_task_fails(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        fail(tx, claimed, LastingError("the source refused the sign-in"))
+
+    assert read_run(store, tenant, run_id).state == "failed"
+
+
+def test_a_run_finishes_when_its_last_task_is_cancelled(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask, force_task: ForceTask
+):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    force_task(tenant, task_of(store, tenant, run_id, flow_id, "read"), state="failed")
+    last = task_of(store, tenant, run_id, flow_id, "read")
+
+    cancel(store, tenant, last)
+
+    assert read_run(store, tenant, run_id).state == "failed"
+
+
+def test_a_failed_run_is_final(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+    force_run(tenant, run_id, state="failed")
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert read_run(store, tenant, run_id).state == "failed"
+
+
+def test_a_deliver_task_does_not_hold_its_run_open(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+    with store.transaction(tenant) as tx:
+        add_task(
+            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
+        )
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert read_run(store, tenant, run_id).state == "succeeded"
+
+
+def test_a_finished_run_is_logged_with_its_tenant_and_flow(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask, caplog: pytest.LogCaptureFixture
+):
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+
+    with caplog.at_level("INFO", logger="fcon.engine"), store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert [record.getMessage() for record in caplog.records if record.name == "fcon.engine"] == [
+        f"tenant {tenant.tenant_id}: run {run_id} of flow {flow_id} succeeded"
+    ]
