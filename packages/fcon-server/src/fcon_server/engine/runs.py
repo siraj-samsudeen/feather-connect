@@ -226,3 +226,7 @@ def cancel_run(tx: Transaction, run_id: UUID, row_version: int, *, by_overlap: b
         tx.update(TASK, {"id": task.id}, values, task.row_version)
     if run.state == "running":
         _wake_next_run(tx, run.flow_id)
+
+
+def close_day_run(tx: Transaction, run_id: UUID) -> None:
+    """Stub."""
