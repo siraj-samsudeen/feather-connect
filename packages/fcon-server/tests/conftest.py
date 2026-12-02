@@ -3,8 +3,8 @@
 `new_flow` and `new_partition`: makers of a flow in the catalog and of a partition, each of a
 tenant's own, for the engine's tests, whose runs and tasks name them by foreign key; `flow_id`:
 one flow of the test's tenant.
-`force_task`: sets a task's columns by hand, for the engine's tests that need a state no move
-makes yet, or a time the database's clock can't be moved to (ADR 0029).
+`force_task` and `force_run`: set a task's or a run's columns by hand, for the engine's tests that
+need a state no move makes yet, or a time the database's clock can't be moved to (ADR 0029).
 """
 
 import secrets
@@ -67,22 +67,35 @@ def new_partition(store: Store) -> Callable[[Context], UUID]:
     return make
 
 
-@pytest.fixture
-def force_task(database_url: str) -> Callable[..., None]:
-    """A setter of one task's columns, on a connection of its own, committed at once."""
+def _forcer(database_url: str, table: str) -> Callable[..., None]:
+    """A setter of one row's columns in the engine's `table`, on a connection of its own, committed at once."""
 
-    def force(context: Context, task_id: UUID, **columns: object) -> None:
-        """Sets `columns` on the task `task_id` of the context's tenant."""
+    def force(context: Context, row_id: UUID, **columns: object) -> None:
+        """Sets `columns` on the row `row_id` of the context's tenant."""
         sets = sql.SQL(", ").join(
             sql.SQL("{} = {}").format(sql.Identifier(column), sql.Placeholder(column)) for column in columns
         )
         with psycopg.connect(database_url) as connection:
             connection.execute(
-                sql.SQL("UPDATE fcon.task SET {} WHERE tenant_id = %(tenant_id)s AND id = %(id)s").format(sets),
-                {**columns, "tenant_id": context.tenant_id, "id": task_id},
+                sql.SQL("UPDATE {} SET {} WHERE tenant_id = %(tenant_id)s AND id = %(id)s").format(
+                    sql.Identifier("fcon", table), sets
+                ),
+                {**columns, "tenant_id": context.tenant_id, "id": row_id},
             )
 
     return force
+
+
+@pytest.fixture
+def force_task(database_url: str) -> Callable[..., None]:
+    """A setter of one task's columns, on a connection of its own, committed at once."""
+    return _forcer(database_url, "task")
+
+
+@pytest.fixture
+def force_run(database_url: str) -> Callable[..., None]:
+    """A setter of one run's columns, on a connection of its own, committed at once."""
+    return _forcer(database_url, "run")
 
 
 @pytest.fixture
