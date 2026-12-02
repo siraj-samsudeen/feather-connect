@@ -55,7 +55,7 @@ the unique indexes and the claim count first.
 
 ## 7. The seal task's barrier
 
-- [ ] 7.1 A seal task becomes claimable only when every read of its run is terminal
+- [x] 7.1 A seal task becomes claimable only when every read of its run is terminal
 - [ ] 7.2 It is told which reads are done and whether any failed, so the sealing interface (#35) seals the done ones and decides deletes only if none failed
 
 ## 8. The sweeper

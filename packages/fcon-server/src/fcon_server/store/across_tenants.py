@@ -12,7 +12,8 @@ from typing import Literal, LiteralString
 type AcrossTenants = Literal["claim"]
 
 # The engine's claim (`fcon_server.engine.claims`, design decision 6). Each (tenant, flow)'s
-# claimable tasks (queued, "not before" passed, the task each waits for done) get their place in
+# claimable tasks (queued, "not before" passed, the task each waits for done, and for a seal task
+# every read of its run ended: the seal task's barrier, #42 round 3) get their place in
 # the flow: their rank, by priority then age, after the flow's claimed tasks. Places past the cap
 # are left out, and the rest are taken by priority, then place, then age, so every flow's oldest
 # task comes before any flow's second. The first free one is locked with SKIP LOCKED, so two
@@ -42,6 +43,14 @@ _CLAIM = """
                     SELECT FROM fcon.task AS predecessor
                     WHERE predecessor.tenant_id = task.tenant_id AND predecessor.id = task.waits_for_task_id
                         AND predecessor.state = 'done'
+                )
+            )
+            AND (
+                task.kind <> 'seal'
+                OR NOT EXISTS (
+                    SELECT FROM fcon.task AS read
+                    WHERE read.tenant_id = task.tenant_id AND read.run_id = task.run_id AND read.kind = 'read'
+                        AND read.state NOT IN ('done', 'failed', 'cancelled')
                 )
             )
     ),
