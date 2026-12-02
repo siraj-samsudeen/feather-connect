@@ -7,12 +7,12 @@ is fenced by the claim's token. Every test starts with no other tenant's task qu
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
 
-from fcon_server.engine.attempts import finish
+from fcon_server.engine.attempts import PassingError, finish, retry
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
@@ -120,3 +120,79 @@ def test_a_finish_clears_the_claim_count(store: Store, tenant: Context, flow_id:
         finish(tx, claimed)
 
     assert read(store, tenant, claimed.id).claim_count == 0
+
+
+# -- a passing error (task 4.2) ------------------------------------------------------
+
+
+def no_jitter() -> float:
+    return 0.0
+
+
+@dataclass(frozen=True)
+class DatabaseTime:
+    at: datetime
+
+
+def database_time(store: Store, tenant: Context) -> datetime:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(DatabaseTime, "SELECT statement_timestamp() AS at")
+    assert row is not None
+    return row.at
+
+
+def test_a_retry_puts_the_task_back_in_the_queue_with_one_try_spent(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        state = retry(tx, claimed, SETTINGS, PassingError("timed out"), no_jitter)
+
+    row = read(store, tenant, claimed.id)
+    assert (state, row.state, row.tries_spent, row.claim_count) == ("queued", "queued", 1, 0)
+
+
+def test_a_retry_is_not_before_its_wait_by_the_databases_clock(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+    before = database_time(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        retry(tx, claimed, SETTINGS, PassingError("timed out"), no_jitter)
+
+    after = database_time(store, tenant)
+    assert before + SETTINGS.first_wait <= read(store, tenant, claimed.id).not_before <= after + SETTINGS.first_wait
+
+
+def test_a_retry_honours_the_other_systems_retry_after(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+    before = database_time(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        retry(tx, claimed, SETTINGS, PassingError("too many requests", retry_after=timedelta(minutes=7)), no_jitter)
+
+    assert read(store, tenant, claimed.id).not_before >= before + timedelta(minutes=7)
+
+
+def test_a_retry_records_its_attempt_as_retried_with_the_passing_error(store: Store, tenant: Context, flow_id: UUID):
+    claimed = claimed_task(store, tenant, flow_id)
+
+    with store.transaction(tenant) as tx:
+        retry(tx, claimed, SETTINGS, PassingError("timed out"), no_jitter)
+
+    [attempt] = attempts(store, tenant, claimed.id)
+    assert (attempt.outcome, attempt.error_class, attempt.error_message) == ("retried", "passing", "timed out")
+
+
+def test_a_retry_at_the_last_try_fails_the_task(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
+    with store.transaction(tenant) as tx:
+        task_id = add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()))
+    assert task_id is not None
+    force_task(tenant, task_id, tries_spent=SETTINGS.tries - 1)
+    with store.transaction(tenant) as tx:
+        claimed = claim(tx, SETTINGS)
+    assert claimed is not None
+
+    with store.transaction(tenant) as tx:
+        state = retry(tx, claimed, SETTINGS, PassingError("timed out"), no_jitter)
+
+    [attempt] = attempts(store, tenant, claimed.id)
+    assert (state, read(store, tenant, claimed.id).state, attempt.outcome) == ("failed", "failed", "failed")
