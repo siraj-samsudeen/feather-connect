@@ -16,6 +16,7 @@ from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.leases import renew
+from fcon_server.engine.operators import cancel_task
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
@@ -115,6 +116,28 @@ def test_a_renewal_without_a_cancel_asked_for_reports_none(store: Store, tenant:
         cancel_asked = renew(tx, claimed, SETTINGS)
 
     assert cancel_asked is False
+
+
+@dataclass(frozen=True)
+class Flag:
+    is_cancel_requested: bool
+
+
+FLAG = "SELECT is_cancel_requested FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+def test_an_operators_cancel_at_the_version_read_before_a_renewal_applies(store: Store, tenant: Context, flow_id: UUID):
+    """A renewal is no edit a person makes, so it doesn't refuse the operator's cancel as changed by someone else."""
+    claimed = claimed_task(store, tenant, flow_id)
+    read_by_the_operator = lease(store, tenant, claimed.id).row_version
+    with store.transaction(tenant) as tx:
+        renew(tx, claimed, SETTINGS)
+
+    with store.transaction(tenant) as tx:
+        cancel_task(tx, claimed.id, read_by_the_operator)
+        flag = tx.fetch_one(Flag, FLAG, {"id": claimed.id})
+
+    assert flag == Flag(is_cancel_requested=True)
 
 
 @dataclass(frozen=True)
