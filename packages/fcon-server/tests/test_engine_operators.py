@@ -20,6 +20,7 @@ from fcon_server.engine.operators import cancel_task
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
+from fcon_server.store.errors import NotFoundError
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 
@@ -159,3 +160,8 @@ def test_an_ended_task_is_not_cancelled(
         cancel(store, tenant, task_id)
 
     assert read(store, tenant, task_id) == before
+
+
+def test_cancelling_a_task_that_is_not_there_is_refused(store: Store, tenant: Context):
+    with pytest.raises(NotFoundError), store.transaction(tenant) as tx:
+        cancel_task(tx, new_id(), 1)
