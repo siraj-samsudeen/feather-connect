@@ -8,7 +8,7 @@ version the operator read. Every test starts with no other tenant's task queued.
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, date, datetime
 from uuid import UUID
 
 import pytest
@@ -16,7 +16,8 @@ import pytest
 from fcon_server.engine.attempts import finish_cancelled
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import StateMoveError
-from fcon_server.engine.operators import cancel_task
+from fcon_server.engine.operators import cancel_task, retry_task
+from fcon_server.engine.runs import NewRun, StartedBy, add_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
@@ -165,3 +166,133 @@ def test_an_ended_task_is_not_cancelled(
 def test_cancelling_a_task_that_is_not_there_is_refused(store: Store, tenant: Context):
     with pytest.raises(NotFoundError), store.transaction(tenant) as tx:
         cancel_task(tx, new_id(), 1)
+
+
+# -- an operator's retry (task 5.2) --------------------------------------------------
+
+
+def a_run(store: Store, tenant: Context, flow_id: UUID, started_by: StartedBy) -> UUID:
+    """Adds a run of the flow, started the way `started_by` says, and gives its id."""
+    keys: dict[StartedBy, NewRun] = {
+        "day": NewRun(flow_id=flow_id, started_by="day", day=date(2026, 12, 2), time_zone="Europe/Paris"),
+        "schedule": NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=datetime(2026, 12, 2, tzinfo=UTC)),
+    }
+    with store.transaction(tenant) as tx:
+        run_id = add_run(tx, keys[started_by])
+    assert run_id is not None
+    return run_id
+
+
+def failed_task(store: Store, tenant: Context, force_task: ForceTask, task: NewTask) -> UUID:
+    """Adds `task` and sets it failed."""
+    with store.transaction(tenant) as tx:
+        task_id = add_task(tx, task)
+    assert task_id is not None
+    force_task(tenant, task_id, state="failed")
+    return task_id
+
+
+def retry_by_hand(store: Store, tenant: Context, task_id: UUID) -> None:
+    """Retries the task at the row version it is at now, as an operator who just read it."""
+    row_version = read(store, tenant, task_id).row_version
+    with store.transaction(tenant) as tx:
+        retry_task(tx, task_id, row_version)
+
+
+def failed_deliver_task(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask) -> UUID:
+    task = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
+    return failed_task(store, tenant, force_task, task)
+
+
+def failed_seal_task(
+    store: Store, tenant: Context, run_id: UUID, partition_id: UUID, force_task: ForceTask, flow_id: UUID
+) -> UUID:
+    task = NewTask(kind="seal", flow_id=flow_id, package_version="1.0.0", run_id=run_id, partition_id=partition_id)
+    return failed_task(store, tenant, force_task, task)
+
+
+def test_a_failed_deliver_task_is_requeued(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
+    task_id = failed_deliver_task(store, tenant, flow_id, force_task)
+
+    retry_by_hand(store, tenant, task_id)
+
+    assert read(store, tenant, task_id).state == "queued"
+
+
+def test_a_failed_seal_task_of_an_open_days_run_is_requeued(
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    force_run: ForceTask,
+    new_partition: Callable[[Context], UUID],
+):
+    run_id = a_run(store, tenant, flow_id, "day")
+    force_run(tenant, run_id, state="running")
+    task_id = failed_seal_task(store, tenant, run_id, new_partition(tenant), force_task, flow_id)
+
+    retry_by_hand(store, tenant, task_id)
+
+    assert read(store, tenant, task_id).state == "queued"
+
+
+def test_a_retry_is_audited(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
+    task_id = failed_deliver_task(store, tenant, flow_id, force_task)
+
+    retry_by_hand(store, tenant, task_id)
+
+    with store.transaction(tenant) as tx:
+        audits = tx.fetch_all(Audit, AUDITS, {"row_key": str(task_id)})
+    assert audits == [Audit("update", tenant.actor)]
+
+
+@pytest.mark.parametrize("state", ["queued", "claimed", "done", "cancelled"])
+def test_a_deliver_task_that_has_not_failed_is_not_retried(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, state: str
+):
+    task_id = deliver_task(store, tenant, flow_id)
+    claim_columns = {"claim_token": new_id(), "lease_ends_at": datetime(2100, 1, 1, tzinfo=UTC)}
+    force_task(tenant, task_id, state=state, **(claim_columns if state == "claimed" else {}))
+    before = read(store, tenant, task_id)
+
+    with pytest.raises(StateMoveError):
+        retry_by_hand(store, tenant, task_id)
+
+    assert read(store, tenant, task_id) == before
+
+
+@pytest.mark.parametrize("kind", ["plan", "read"])
+def test_a_failed_plan_or_read_task_is_not_retried(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, kind: str
+):
+    run_id = a_run(store, tenant, flow_id, "schedule")
+    task = NewTask(kind=kind, flow_id=flow_id, package_version="1.0.0", run_id=run_id)  # pyright: ignore[reportArgumentType]
+    task_id = failed_task(store, tenant, force_task, task)
+
+    with pytest.raises(StateMoveError):
+        retry_by_hand(store, tenant, task_id)
+
+    assert read(store, tenant, task_id).state == "failed"
+
+
+@pytest.mark.parametrize(
+    ("started_by", "run_state"), [("schedule", "running"), ("day", "failed"), ("day", "succeeded")]
+)
+def test_a_failed_seal_task_of_a_run_other_than_an_open_days_run_is_not_retried(
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    force_run: ForceTask,
+    new_partition: Callable[[Context], UUID],
+    started_by: StartedBy,
+    run_state: str,
+):
+    run_id = a_run(store, tenant, flow_id, started_by)
+    force_run(tenant, run_id, state=run_state)
+    task_id = failed_seal_task(store, tenant, run_id, new_partition(tenant), force_task, flow_id)
+
+    with pytest.raises(StateMoveError):
+        retry_by_hand(store, tenant, task_id)
+
+    assert read(store, tenant, task_id).state == "failed"
