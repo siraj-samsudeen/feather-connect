@@ -195,6 +195,17 @@ def test_a_task_of_a_run_that_has_ended_is_refused(
         add_task(tx, read)
 
 
+def test_a_deliver_task_of_a_run_that_has_ended_goes_in(
+    store: Store, tenant: Context, flow_id: UUID, run_id: UUID, force_run: ForceTask
+):
+    """Deliveries don't hold a run open (#42 round 1 fix 3), so they go on after it ends."""
+    force_run(tenant, run_id, state="succeeded")
+    deliver = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
+
+    with store.transaction(tenant) as tx:
+        assert add_task(tx, deliver) is not None
+
+
 # -- the audit record (task 4.0) -------------------------------------------------
 
 

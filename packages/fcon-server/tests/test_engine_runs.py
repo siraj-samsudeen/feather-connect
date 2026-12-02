@@ -171,6 +171,21 @@ def test_a_run_succeeds_when_its_last_task_is_done(store: Store, tenant: Context
     assert read_run(store, tenant, run_id).state == "succeeded"
 
 
+def test_a_plan_adds_its_reads_and_ends_in_one_transaction(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    """The plan's effect: the run, locked to add the reads, is locked again by the plan's ending."""
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id)
+    plan = claim_one(store, tenant)
+
+    with store.transaction(tenant) as tx:
+        read = add_task(tx, NewTask(kind="read", flow_id=flow_id, package_version="1.0.0", run_id=run_id))
+        finish(tx, plan)
+
+    assert read is not None and read_run(store, tenant, run_id).state == "running"
+
+
 def test_a_run_stays_running_while_one_of_its_tasks_is_open(
     store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
 ):
