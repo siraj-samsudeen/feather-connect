@@ -62,3 +62,7 @@ def _first_state(run: NewRun) -> str:
     if run.skip_reason is not None:
         return "skipped"
     return "running" if run.started_by == "day" else "queued"
+
+
+def start_run(tx: Transaction, run_id: UUID) -> None:
+    """Stub."""
