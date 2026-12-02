@@ -9,7 +9,7 @@ Their callers are in `fcon_server.engine`.
 from collections.abc import Mapping
 from typing import Literal, LiteralString
 
-type AcrossTenants = Literal["claim"]
+type AcrossTenants = Literal["claim", "expired_leases"]
 
 # The engine's claim (`fcon_server.engine.claims`, design decision 6). Each (tenant, flow)'s
 # claimable tasks (queued, "not before" passed, the task each waits for done, and for a seal task
@@ -74,4 +74,13 @@ _CLAIM = """
         task.tries_spent, task.lease_ends_at, statement_timestamp() AS claimed_at
 """
 
-STATEMENTS: Mapping[AcrossTenants, LiteralString] = {"claim": _CLAIM}
+# The sweeper's scan for claimed tasks whose lease ended by the database's clock (ADR 0029):
+# their worker died or lost touch (`fcon_server.engine.sweeper`). With the token each claim holds,
+# so the reclaim leaves a task claimed again since. Params: none.
+_EXPIRED_LEASES = """
+    SELECT tenant_id, id, kind, run_id, claim_token
+    FROM fcon.task
+    WHERE state = 'claimed' AND lease_ends_at < statement_timestamp()
+"""
+
+STATEMENTS: Mapping[AcrossTenants, LiteralString] = {"claim": _CLAIM, "expired_leases": _EXPIRED_LEASES}
