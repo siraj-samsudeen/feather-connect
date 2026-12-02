@@ -260,22 +260,23 @@ class _OwnConnections:
             yield connection
 
 
-WAITING_FOR_THE_RUN = """
+WAITING_FOR_A_LOCK = """
     SELECT count(*) FROM pg_stat_activity
-    WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%%FROM fcon.run%%FOR UPDATE%%'
+    WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE %(statement)s
 """
+FOR_A_RUN = "%FROM fcon.run%FOR UPDATE%"  # the run locked before its task (design decision 5)
 
 
-def wait_until_a_transaction_waits_for_a_run(database_url: str) -> None:
-    """Returns once another connection is waiting for a run's lock; fails after 10 s."""
+def wait_until_the_sweeper_waits(database_url: str, statement: str) -> None:
+    """Returns once another connection waits for a lock in a statement `LIKE statement`; fails after 10 s."""
     deadline = time.monotonic() + 10
     with psycopg.connect(database_url, autocommit=True) as connection:
         while time.monotonic() < deadline:
-            row = connection.execute(WAITING_FOR_THE_RUN).fetchone()
+            row = connection.execute(WAITING_FOR_A_LOCK, {"statement": statement}).fetchone()
             if row is not None and row[0] > 0:
                 return
             time.sleep(0.01)
-    pytest.fail("the sweeper never waited for the run's lock")
+    pytest.fail(f"the sweeper never waited for a lock in {statement}")
 
 
 def test_a_read_finished_while_the_sweeper_waits_for_its_run_stays_done(
@@ -293,7 +294,7 @@ def test_a_read_finished_while_the_sweeper_waits_for_its_run_stays_done(
     with store.transaction(tenant) as tx:
         finish(tx, claimed)
         sweeper.start()
-        wait_until_a_transaction_waits_for_a_run(database_url)
+        wait_until_the_sweeper_waits(database_url, FOR_A_RUN)
     sweeper.join(timeout=10)
 
     assert read_task(store, tenant, claimed.id).state == "done"
