@@ -118,5 +118,16 @@ def retry(
     error: PassingError,
     jitter: Callable[[], float] = random.random,
 ) -> Literal["queued", "failed"]:
-    """Stub."""
-    raise NotImplementedError
+    """Ends the claimed task's attempt on a passing error: back in the queue after its wait, or failed at its last try.
+
+    The try is spent either way; the wait grows with the tries spent (`retry_wait`), shortened by
+    `jitter()`, and counts from the database's clock. Gives the task's new state. Raises
+    `LeaseLostError` when the claim's token is no longer the task's.
+    """
+    try_number = claimed.tries_spent + 1
+    recorded = {"tries": 1, "error_class": "passing", "error_message": error.message}
+    if try_number >= settings.tries:
+        _end(tx, claimed, "failed", **recorded)
+        return "failed"
+    _end(tx, claimed, "queued", wait=retry_wait(settings, try_number, jitter(), error.retry_after), **recorded)
+    return "queued"
