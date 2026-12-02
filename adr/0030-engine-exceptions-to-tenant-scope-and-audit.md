@@ -33,7 +33,8 @@ else and are small enough to test.
   only, is the one index not led by the tenant.
 - **Without audit records.** The engine's own moves (claim, renew, finish, retry, wait, wake,
   reclaim, close) are fenced plain SQL in `fcon_server.engine`, which still sets `updated_at`,
-  `updated_by` and the row version. So is the engine's own creation of work (the scheduler's
+  `updated_by` and the row version, except a renewal, which moves only the lease's end so that an
+  operator's edit of a running task isn't refused as changed by someone else. So is the engine's own creation of work (the scheduler's
   runs, poll tasks, the reads and seal task a plan makes, deliver tasks), through a store insert
   that fills the who-and-when columns and writes no audit record; a run a person or an agent
   starts by hand is audited. Their record is the task's attempts (one append-only row per
