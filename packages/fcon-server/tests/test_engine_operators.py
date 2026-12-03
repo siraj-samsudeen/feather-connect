@@ -236,6 +236,27 @@ def test_a_failed_seal_task_of_an_open_days_run_is_requeued(
     assert read(store, tenant, task_id).state == "queued"
 
 
+def test_a_retry_by_hand_starts_the_tasks_tries_again(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
+):
+    """The owner's answer 2 on #43 (3-Dec-2026): a retry by hand gives the task its tries afresh."""
+    task_id = failed_deliver_task(store, tenant, flow_id, force_task)
+    force_task(tenant, task_id, tries_spent=6)
+
+    retry_by_hand(store, tenant, task_id)
+
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            TriesSpent, "SELECT tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": task_id}
+        )
+    assert row == TriesSpent(0)
+
+
+@dataclass(frozen=True)
+class TriesSpent:
+    tries_spent: int
+
+
 def test_a_retry_is_audited(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
     task_id = failed_deliver_task(store, tenant, flow_id, force_task)
 

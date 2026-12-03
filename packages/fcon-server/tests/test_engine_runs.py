@@ -237,6 +237,32 @@ def test_a_run_finishes_when_its_last_task_is_cancelled(
     assert read_run(store, tenant, run_id).state == "failed"
 
 
+def test_a_run_succeeds_when_its_tasks_ended_some_cancelled_one_done(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    """The owner's answer 1 on #43 (3-Dec-2026): cancelled tasks don't stop a run succeeding."""
+    run_id = running_run(store, tenant, flow_id, force_run)
+    task_of(store, tenant, run_id, flow_id, "read")
+    claimed = claim_one(store, tenant)
+    cancel(store, tenant, task_of(store, tenant, run_id, flow_id, "read"))
+
+    with store.transaction(tenant) as tx:
+        finish(tx, claimed)
+
+    assert read_run(store, tenant, run_id).state == "succeeded"
+
+
+def test_a_run_whose_tasks_were_all_cancelled_is_cancelled(
+    store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask
+):
+    """None done, none failed: nothing ran, so the run ends cancelled rather than staying open."""
+    run_id = running_run(store, tenant, flow_id, force_run)
+
+    cancel(store, tenant, task_of(store, tenant, run_id, flow_id, "read"))
+
+    assert read_run(store, tenant, run_id).state == "cancelled"
+
+
 def test_a_failed_run_is_final(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
     run_id = running_run(store, tenant, flow_id, force_run)
     task_of(store, tenant, run_id, flow_id, "read")
@@ -563,6 +589,16 @@ def test_overlap_never_cancels_a_readiness_hand_started_or_days_run(
     assert read_run(store, tenant, run_id) == before
 
 
+def test_an_operator_never_cancels_a_days_run(store: Store, tenant: Context, flow_id: UUID):
+    """The owner's answer 4 on #43 (3-Dec-2026): switching the flow off ends its stream instead."""
+    run_id = added(store, tenant, NewRun(flow_id=flow_id, started_by="day", day=date(2026, 12, 2), time_zone="UTC"))
+
+    with pytest.raises(StateMoveError):
+        cancel_the_run(store, tenant, run_id)
+
+    assert read_run(store, tenant, run_id).state == "running"
+
+
 def test_overlap_cancels_a_scheduled_run(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
     run_id = running_run(store, tenant, flow_id, force_run)
 
@@ -677,7 +713,7 @@ def test_a_days_run_stays_open_until_its_day_ends_in_the_flows_time_zone(
     assert read_run(store, tenant, run_id).state == "running"
 
 
-@pytest.mark.parametrize("state", ["queued", "claimed", "waiting", "failed"])
+@pytest.mark.parametrize("state", ["queued", "claimed", "waiting"])
 def test_a_days_run_stays_open_while_a_seal_task_is_not_done(
     store: Store,
     store_source: ConnectionSource,
@@ -744,6 +780,45 @@ def test_a_days_run_closes_failed_when_one_of_its_tasks_failed(
     close_at(store_source, tenant, run_id, AFTER_THE_DAY)
 
     assert read_run(store, tenant, run_id).state == "failed"
+
+
+def test_a_days_run_closes_failed_with_a_failed_seal_task(
+    store: Store,
+    store_source: ConnectionSource,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    new_partition: Callable[[Context], UUID],
+):
+    """The owner's answer 3 on #43 (3-Dec-2026): a failed seal task has ended; it no longer holds the run open."""
+    run_id = days_run(store, tenant, flow_id)
+    seal_task_of(store, tenant, run_id, flow_id, new_partition(tenant), force_task, "failed")
+
+    close_at(store_source, tenant, run_id, AFTER_THE_DAY)
+
+    assert read_run(store, tenant, run_id).state == "failed"
+
+
+def test_a_failed_deliver_task_does_not_fail_a_days_run(
+    store: Store,
+    store_source: ConnectionSource,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    new_partition: Callable[[Context], UUID],
+):
+    """The owner's answer 3 on #43 (3-Dec-2026): only a failed plan, read or seal task fails it."""
+    run_id = days_run(store, tenant, flow_id)
+    seal_task_of(store, tenant, run_id, flow_id, new_partition(tenant), force_task, "done")
+    deliver = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
+    with store.transaction(tenant) as tx:
+        deliver_id = add_task(tx, deliver)
+    assert deliver_id is not None
+    force_task(tenant, deliver_id, state="failed")
+
+    close_at(store_source, tenant, run_id, AFTER_THE_DAY)
+
+    assert read_run(store, tenant, run_id).state == "succeeded"
 
 
 def test_closing_a_days_run_that_has_closed_changes_nothing(
