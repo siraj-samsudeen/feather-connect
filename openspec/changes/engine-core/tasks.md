@@ -82,3 +82,10 @@ the unique indexes and the claim count first.
 - [x] R1.6 (added, review round 1) One row the sweeper can't write (a database refusal, a time zone Python doesn't know) is logged with its tenant, run, task and kind, and the sweep goes on to the next
 - [x] R1.7 (added, review round 1) Each of the sweeper's scans reads a partial index of its own rows (claimed tasks, tasks waiting for a predecessor, running day's runs), added by a new migration
 - [x] R1.8 (added, review round 1) A claimed task's repr never shows its token
+
+## A. The owner's answers on #43 (3-Dec-2026)
+
+- [x] A.1 A run whose tasks all ended, some cancelled, none failed, succeeds if one is done; all cancelled, it ends cancelled
+- [x] A.2 An operator's retry by hand starts the task's tries again
+- [x] A.3 A day's run closes after its day once no seal task is open (failed counts as ended), failed only for a failed plan, read or seal task (replaces R1.4's open question)
+- [x] A.4 An operator never cancels a day's run

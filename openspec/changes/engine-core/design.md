@@ -222,5 +222,14 @@ roles of ADR 0014 apply as for every table: the app role reads and writes them.
   (proposal).
 - The owner, at the ADR step: decisions 2, 3 and 6's exceptions to conventions 11 and 14 recorded
   together in one ADR (0030), beside 0028 (the engine) and 0029 (the database's clock).
+- Answered by the owner on #43, 3-Dec-2026 (all four suggestions accepted):
+  1. A run whose plan, read and seal tasks have all ended, some cancelled and none failed,
+     succeeds if at least one is done; the run page (#53 onwards) shows the cancelled ones. As
+     built, one whose tasks were all cancelled ends cancelled, rather than staying running.
+  2. An operator's retry by hand starts the task's tries again (`tries_spent` back to 0).
+  3. A day's run closes after its day once no seal task is open (a failed one has ended); it is
+     marked failed only for a failed plan, read or seal task, never for a failed deliver task. A
+     failed seal task can still be retried by hand while the run is open, before its day ends.
+  4. An operator never cancels a day's run; switching the flow off ends its stream instead.
 - Settled by the developer, 01-Dec-2026: the engine's own creation of runs and tasks writes no
   audit record (decision 3, ADR 0030); a run started by hand is audited.

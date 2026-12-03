@@ -42,7 +42,7 @@ class _ExpiredLease:
     id: UUID
     kind: str
     run_id: UUID | None
-    claim_token: UUID = field(repr=False)  # never in a log line (design § Threats)
+    claim_token: UUID = field(repr=False)  # never in a log line (design Â§ Threats)
 
 
 @dataclass(frozen=True)
@@ -218,9 +218,9 @@ def catch_missed_wakes(store: Store, sweeper: Context) -> None:
 
 
 def close_ended_day_runs(store: Store, sweeper: Context) -> None:
-    """Closes every day's run whose day has ended in its flow's time zone and whose seal tasks are done or cancelled.
+    """Closes every day's run whose day has ended in its flow's time zone and none of whose seal tasks is open.
 
-    `close_day_run` closes each, failed if any of its tasks failed, and logs it; one whose seal
+    `close_day_run` closes each, failed if a plan, read or seal task failed, and logs it; one whose seal
     tasks are still open is left running for a later sweep. `sweeper` is the sweep's context, as
     for the reclaim.
     """

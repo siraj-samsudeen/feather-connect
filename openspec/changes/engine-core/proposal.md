@@ -36,7 +36,8 @@ broken flow can't starve the others (R6.13); and every run ends in a recorded st
   finishes in the transaction that makes its last plan, read or seal task terminal; a failed run
   is final. A run queued behind another (overlap) has its plan task waiting, woken when the
   earlier run finishes. A day's run is created running and closes after its day ends in the
-  flow's time zone and its seal tasks are done, failed if any of its tasks failed.
+  flow's time zone and no seal task is open, failed only if a plan, read or seal task failed;
+  an operator never cancels it (the owner's answers 3 and 4 on #43, 3-Dec-2026).
 - **The seal task's barrier.** It becomes claimable when every read of its run is terminal; it
   seals the done ones through the sealing interface #35 provides, and allows deletes only if no
   read failed.
@@ -85,7 +86,7 @@ None.
   write).
 - Dependencies: none new.
 - Docs: `adr/0028`, `adr/0029`; `docs/requirements.md` (D-03 settled); `docs/architecture.md`
-  (the engine); `AGENTS.md` § Project, convention 12 pointing at its exception.
+  (the engine); `AGENTS.md` Â§ Project, convention 12 pointing at its exception.
 - Undoing it: the change only adds tables, and nothing calls them on a live server yet.
 - Not in this change: the scheduler and its leader (#44); workers, the supervisor and package
   hosts, and enforcing time limits (#45); call budgets (#46, which only uses a task's waiting);
