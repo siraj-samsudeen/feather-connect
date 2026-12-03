@@ -5,6 +5,7 @@ upgraded.
 """
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import psycopg
@@ -14,7 +15,7 @@ pytestmark = pytest.mark.database
 
 AUDIT_ROW = """
     INSERT INTO fcon.audit (tenant_id, id, created_at, created_by, request_id, table_name, action, row_key)
-    VALUES ('default', %s, '2026-11-21T17:30:00Z', 'system:migration', 'request-1', 'fcon.tenant', 'insert', 'x')
+    VALUES ('default', %s, %s, 'system:migration', 'request-1', 'fcon.tenant', 'insert', 'x')
 """
 
 
@@ -54,12 +55,12 @@ def test_a_tenant_of_another_kind_is_refused(connection: psycopg.Connection[tupl
 
 
 def test_an_audit_record_can_be_added(connection: psycopg.Connection[tuple[object, ...]]):
-    connection.execute(AUDIT_ROW, [uuid4()])
+    connection.execute(AUDIT_ROW, [uuid4(), datetime.now(UTC)])
 
 
 @pytest.mark.parametrize("change", ["UPDATE fcon.audit SET reason = 'x'", "DELETE FROM fcon.audit"])
 def test_an_audit_record_is_never_changed(connection: psycopg.Connection[tuple[object, ...]], change: str):
-    connection.execute(AUDIT_ROW, [uuid4()])
+    connection.execute(AUDIT_ROW, [uuid4(), datetime.now(UTC)])
 
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         connection.execute(change.encode())

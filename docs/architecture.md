@@ -70,12 +70,37 @@ flowchart LR
   in-memory engine (fingerprints, a record's slice, its key) are the shared core's, `fcon_sdk.core`
   (ADR 0025).
 
+## The engine: runs and tasks
+
+Every piece of work (planning a run, reading a partition, sealing it, delivering a version) is a
+task in Postgres, claimed with a lease, so a worker that dies loses nothing (ADR 0028). Three
+tables, written only by `fcon_server.engine`:
+
+- **`fcon.run`**: one per start of a flow (a schedule's time, a day, a readiness firing, a run by
+  hand, a backfill), each kept once by its own unique key. Queued, running, then succeeded,
+  failed or cancelled; or skipped with its reason. A day's run is created running and closes
+  after its day ends in the flow's time zone.
+- **`fcon.task`**: the four kinds (plan, read, seal, deliver) in one table. Queued with a "not
+  before", claimed with a token and a lease, waiting with its reason, or done, failed or
+  cancelled. Unique indexes keep one open task per delivery and one open seal task per partition.
+  A seal task is claimable only once every read of its run has ended.
+- **`fcon.task_attempt`**: one row per claim that ends with an outcome, appended only.
+
+A claim picks the next task across tenants, fairly between flows, with `FOR UPDATE SKIP LOCKED`;
+every later write runs in the claimed task's tenant and is fenced by the claim's token, in the
+caller's transaction, so a task's effect and its end commit together. Leases and every expiry
+are the database's clock (ADR 0029). The engine's own moves write no audit record; an operator's
+cancel or retry does (ADR 0030). A run ends in the transaction that ends its last plan, read or
+seal task, its row locked first. The sweeper reclaims expired leases (failing a task at three
+claims with no recorded end), catches missed wakes and closes ended days. The scheduler (#44)
+and the workers (#45) will run it.
+
 ## Code: the three packages
 
 | Package | Holds | Never |
 |---|---|---|
 | `fcon-sdk` | The library flows are written with: declarations, connector base classes, settings and secrets, reading a package's declarations and writing its catalog file; `fcon_sdk.core`, the pure rules the server and the in-memory engine both run (ADR 0025); `fcon_sdk.engine`, the in-memory engine that runs a flow in one process; and `fcon_sdk.testing`, the test kit and the contract scenarios every engine passes (ADR 0026) | imports the server or the command line |
-| `fcon-server` | The web app, the store (database access), users and sessions, the catalog and operator settings; imports the flow library's core | is imported by flow code |
+| `fcon-server` | The web app, the store (database access), users and sessions, the catalog and operator settings, stored data, the engine; imports the flow library's core | is imported by flow code |
 | `fcon-cli` | The `fcon` command | holds business rules of its own |
 
 ## Data: the catalog and operator settings

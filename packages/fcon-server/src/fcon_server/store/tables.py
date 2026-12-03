@@ -50,6 +50,12 @@ CATALOG_ENTRY = Table("fcon.catalog_entry", key=("tenant_id", "id"), changes=Tru
 CATALOG_DEFINITION = Table("fcon.catalog_definition", key=("tenant_id", "id"), changes=False)
 OPERATOR_SETTING = Table("fcon.operator_setting", key=("tenant_id", "id"), changes=True)
 
+# The engine's (ADR 0028): only fcon_server.engine writes them. A claim token is never shown.
+RUN = Table("fcon.run", key=("tenant_id", "id"), changes=True)
+TASK = Table("fcon.task", key=("tenant_id", "id"), changes=True, secret=frozenset({"claim_token"}))
+TASK_ATTEMPT = Table("fcon.task_attempt", key=("tenant_id", "id"), changes=False, secret=frozenset({"claim_token"}))
+ENGINE = (RUN, TASK, TASK_ATTEMPT)
+
 TABLES = (
     TENANT,
     USER,
@@ -60,4 +66,5 @@ TABLES = (
     CATALOG_DEFINITION,
     OPERATOR_SETTING,
     *STORED_DATA,
+    *ENGINE,
 )

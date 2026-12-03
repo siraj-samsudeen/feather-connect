@@ -1,0 +1,168 @@
+"""Ending an attempt (engine-core design decisions 1 and 3): the claim's last write, fenced by its token.
+
+Called by a worker's supervisor (#45) in the transaction that writes the task's effect, so the
+effect and the end commit together, or roll back together when the lease was lost. An attempt
+that ends with an outcome leaves one row in `fcon.task_attempt` and clears the claim count
+(#42 round 3 fix 4). No audit record (ADR 0030).
+"""
+
+import random
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Literal
+from uuid import UUID
+
+from fcon_server.engine import ENGINE
+from fcon_server.engine.claims import ClaimedTask
+from fcon_server.engine.errors import LeaseLostError
+from fcon_server.engine.runs import finish_run, lock_run, run_held_open
+from fcon_server.engine.settings import Settings
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import Transaction
+
+
+@dataclass(frozen=True)
+class PassingError:
+    """An error the other system may not give again (a timeout, too many requests, a 5xx), as the connector classed it.
+
+    `retry_after` is how long the other system asked to be left alone, when it said (#42 point 4).
+    """
+
+    message: str
+    retry_after: timedelta | None = None
+
+
+@dataclass(frozen=True)
+class LastingError:
+    """An error that trying again won't change (a refused sign-in, an invalid record, a 4xx), as the connector classed it.
+
+    The supervisor (#45) also ends a task with one when its package host crashed for the third
+    time on it (#42 point 8): it counts the crashes.
+    """
+
+    message: str
+
+
+@dataclass(frozen=True)
+class _Ended:
+    """The ended task's id, as the write gives it back."""
+
+    task_id: UUID
+
+
+# Every ending, in one statement: the fenced update sets the task's new state, clears its claim
+# count, spends `tries` tries and, given a `wait`, sets its "not before" that long after the
+# database's clock (ADR 0029); the attempt's row is written from the row it gives back, so none is
+# written when the token was stale. The attempt's outcome is the new state, `retried` for one back
+# in the queue; its number follows the task's earlier attempts.
+_END = """
+    WITH ended AS (
+        UPDATE fcon.task
+        SET state = %(state)s, claim_count = 0, tries_spent = tries_spent + %(tries)s,
+            not_before = coalesce(statement_timestamp() + %(wait)s::interval, not_before),
+            updated_at = %(now)s, updated_by = %(engine)s, row_version = row_version + 1
+        WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
+        RETURNING tenant_id, id, state
+    )
+    INSERT INTO fcon.task_attempt (tenant_id, id, task_id, claim_token, attempt, outcome, error_class,
+        error_message, started_at, ended_at, created_at, created_by)
+    SELECT ended.tenant_id, %(attempt_id)s, ended.id, %(claim_token)s,
+        (SELECT count(*) + 1 FROM fcon.task_attempt AS earlier
+            WHERE earlier.tenant_id = %(tenant_id)s AND earlier.task_id = ended.id),
+        CASE ended.state WHEN 'queued' THEN 'retried' ELSE ended.state END,
+        %(error_class)s, %(error_message)s, %(claimed_at)s, statement_timestamp(), %(now)s, %(engine)s
+    FROM ended WHERE ended.tenant_id = %(tenant_id)s
+    RETURNING task_id
+"""
+
+
+def _end(tx: Transaction, claimed: ClaimedTask, state: str, **changes: object) -> None:
+    """Ends the claimed task's attempt, moving the task to `state`; `changes` sets the tries spent, wait and error.
+
+    A plan, read or seal task's run is locked first and finished afterwards if this was its last
+    open task (design decision 5). Raises `LeaseLostError` when the claim's token is no longer
+    the task's: nothing is written.
+    """
+    run_id = run_held_open(claimed.kind, claimed.run_id)
+    if run_id is not None:
+        lock_run(tx, run_id)
+    params = {
+        "id": claimed.id,
+        "claim_token": claimed.claim_token,
+        "claimed_at": claimed.claimed_at,
+        "attempt_id": new_id(),
+        "state": state,
+        "tries": 0,
+        "wait": None,
+        "error_class": None,
+        "error_message": None,
+        "now": tx.now(),
+        "engine": ENGINE,
+        **changes,
+    }
+    if tx.fetch_one(_Ended, _END, params) is None:
+        raise LeaseLostError
+    if run_id is not None:
+        finish_run(tx, run_id)
+
+
+def finish(tx: Transaction, claimed: ClaimedTask) -> None:
+    """Marks the claimed task done, with its attempt.
+
+    Raises `LeaseLostError` when the claim's token is no longer the task's. The raise rolls back
+    the caller's transaction, and with it the effect written there.
+    """
+    _end(tx, claimed, "done")
+
+
+def retry_wait(settings: Settings, try_number: int, jitter: float, retry_after: timedelta | None = None) -> timedelta:
+    """How long the task waits before its next try, after its `try_number`th try failed with a passing error.
+
+    The first wait doubles at each try, up to the longest wait, and is shortened by `jitter`
+    (from 0 to 1) times half of it, so retries of many tasks spread out. A `retry_after` the other
+    system asked for is honoured when longer, up to its cap.
+    """
+    doubled = settings.first_wait * 2 ** (try_number - 1)
+    wait = min(doubled, settings.longest_wait) * (1 - jitter / 2)
+    if retry_after is None:
+        return wait
+    return max(wait, min(retry_after, settings.retry_after_cap))
+
+
+def retry(
+    tx: Transaction,
+    claimed: ClaimedTask,
+    settings: Settings,
+    error: PassingError,
+    jitter: Callable[[], float] = random.random,
+) -> Literal["queued", "failed"]:
+    """Ends the claimed task's attempt on a passing error: back in the queue after its wait, or failed at its last try.
+
+    The try is spent either way; the wait grows with the tries spent (`retry_wait`), shortened by
+    `jitter()`, and counts from the database's clock. Gives the task's new state. Raises
+    `LeaseLostError` when the claim's token is no longer the task's.
+    """
+    try_number = claimed.tries_spent + 1
+    recorded = {"tries": 1, "error_class": "passing", "error_message": error.message}
+    if try_number >= settings.tries:
+        _end(tx, claimed, "failed", **recorded)
+        return "failed"
+    _end(tx, claimed, "queued", wait=retry_wait(settings, try_number, jitter(), error.retry_after), **recorded)
+    return "queued"
+
+
+def fail(tx: Transaction, claimed: ClaimedTask, error: LastingError) -> None:
+    """Ends the claimed task's attempt on a lasting error: the task fails, and stays failed until an operator retries it.
+
+    Raises `LeaseLostError` when the claim's token is no longer the task's.
+    """
+    _end(tx, claimed, "failed", error_class="lasting", error_message=error.message)
+
+
+def finish_cancelled(tx: Transaction, claimed: ClaimedTask) -> None:
+    """Ends the claimed task's attempt as cancelled, at a block boundary after its renewal reported a cancel asked for.
+
+    Raises `LeaseLostError` when the claim's token is no longer the task's.
+    """
+    _end(tx, claimed, "cancelled")

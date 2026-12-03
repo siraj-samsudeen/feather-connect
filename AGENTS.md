@@ -120,10 +120,14 @@ weekly as a report, the Windows and macOS tests do not block, Dependabot propose
     Feather Connect.
 11. Every table, call, token, session, log line, audit record and job carries the tenant; code
     takes it only from the request's or job's context, never from an address or a request body.
+    The engine's claim and the sweeper's scans read across tenants; the row found gives its
+    writes' tenant (ADR 0030).
 12. Every table has `created_at` and `created_by`; a table whose rows change also has
     `updated_at`, `updated_by` and `row_version`. Times are `timestamptz` in UTC, from the clock
-    object; SQL never calls `now()`. "By" is `user:<id>`, `token:<id>` or `system:<name>`. The
-    store fills them from the context; no query sets them by hand, and no trigger does.
+    object; SQL never calls `now()`, and leases and expiries several servers compare take the
+    database's `statement_timestamp()` (ADR 0029). "By" is `user:<id>`, `token:<id>` or
+    `system:<name>`. The store fills them from the context; no query sets them by hand, and no
+    trigger does.
 13. Concurrency: an edit applies only at the row version it read, else "changed by someone else"
     (409 in the API); work is claimed with `FOR UPDATE SKIP LOCKED` and an expiring lease; what
     must happen once is a unique constraint written with `ON CONFLICT DO NOTHING`; default
@@ -135,10 +139,11 @@ weekly as a report, the Windows and macOS tests do not block, Dependabot propose
     `CHECK`, never an enum; `text`, not `varchar(n)`; text keys `collate pg_c_utf8`, lists for
     people sorted `collate "und-x-icu"` in the query only; no "deleted" flag; long lists paged by
     key, never `OFFSET`; rows written through the store's helpers, which write the audit record.
-    The one exception is the bulk data rows that sealing and compaction write set-based (record
+    The exceptions are the bulk data rows that sealing and compaction write set-based (record
     state, record and snapshot blocks): stamped through `tx.stamp()`, audited once per sealed
-    version (ADR 0022). Record state's last-changed version is a plain id, unindexed, so its
-    updates stay HOT (ADR 0020). Checked by review.
+    version (ADR 0022); and the engine's own moves, without an audit record, and its claim's
+    index, not led by `tenant_id` (ADR 0030). Record state's last-changed version is a plain id,
+    unindexed, so its updates stay HOT (ADR 0020). Checked by review.
 15. Migrations expand, then contract: a migration only adds (tables, columns that are optional or
     have a default); removing or renaming waits for a later release; a migration that ran is never
     edited. The code review checks every migration against this.

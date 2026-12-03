@@ -1,0 +1,131 @@
+"""The only statements that run across tenants (engine-core design decision 2, ADR 0030), by name.
+
+The engine's claim and the sweeper's scans serve every tenant, so they can't be scoped to one.
+`Transaction.fetch_across_tenants` runs a statement named here and refuses anything else; each
+row it gives carries its tenant, and every later statement runs in a context built from it.
+Their callers are in `fcon_server.engine`.
+"""
+
+from collections.abc import Mapping
+from typing import Literal, LiteralString
+
+type AcrossTenants = Literal["claim", "expired_leases", "missed_task_wakes", "missed_run_wakes", "ended_day_runs"]
+
+# The engine's claim (`fcon_server.engine.claims`, design decision 6). Each (tenant, flow)'s
+# claimable tasks (queued, "not before" passed, the task each waits for done, and for a seal task
+# every read of its run ended: the seal task's barrier, #42 round 3) get their place in
+# the flow: their rank, by priority then age, after the flow's claimed tasks. Places past the cap
+# are left out, and the rest are taken by priority, then place, then age, so every flow's oldest
+# task comes before any flow's second. The first free one is locked with SKIP LOCKED, so two
+# claims never take the same one; it is rechecked as still queued once locked. It is set claimed
+# with the caller's new token and a lease by the database's clock (ADR 0029).
+# Params: claim_token, lease, cap_per_flow, now, engine.
+_CLAIM = """
+    WITH claimed_per_flow AS (
+        SELECT tenant_id, flow_id, count(*) AS claimed
+        FROM fcon.task WHERE state = 'claimed'
+        GROUP BY tenant_id, flow_id
+    ),
+    claimable AS (
+        SELECT task.tenant_id, task.id, task.created_at,
+            CASE task.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END AS priority_rank,
+            coalesce(busy.claimed, 0) + row_number() OVER (
+                PARTITION BY task.tenant_id, task.flow_id
+                ORDER BY CASE task.priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
+                    task.created_at, task.id
+            ) AS place_in_flow
+        FROM fcon.task AS task
+        LEFT JOIN claimed_per_flow AS busy ON busy.tenant_id = task.tenant_id AND busy.flow_id = task.flow_id
+        WHERE task.state = 'queued' AND task.not_before <= statement_timestamp()
+            AND (
+                task.waits_for_task_id IS NULL
+                OR EXISTS (
+                    SELECT FROM fcon.task AS predecessor
+                    WHERE predecessor.tenant_id = task.tenant_id AND predecessor.id = task.waits_for_task_id
+                        AND predecessor.state = 'done'
+                )
+            )
+            AND (
+                task.kind <> 'seal'
+                OR NOT EXISTS (
+                    SELECT FROM fcon.task AS read
+                    WHERE read.tenant_id = task.tenant_id AND read.run_id = task.run_id AND read.kind = 'read'
+                        AND read.state NOT IN ('done', 'failed', 'cancelled')
+                )
+            )
+    ),
+    chosen AS (
+        SELECT task.tenant_id, task.id
+        FROM fcon.task AS task
+        JOIN claimable ON claimable.tenant_id = task.tenant_id AND claimable.id = task.id
+        WHERE task.state = 'queued' AND claimable.place_in_flow <= %(cap_per_flow)s
+        ORDER BY claimable.priority_rank, claimable.place_in_flow, claimable.created_at, claimable.id
+        LIMIT 1
+        FOR UPDATE OF task SKIP LOCKED
+    )
+    UPDATE fcon.task AS task
+    SET state = 'claimed', claim_token = %(claim_token)s, claim_count = task.claim_count + 1,
+        lease_ends_at = statement_timestamp() + %(lease)s,
+        updated_at = %(now)s, updated_by = %(engine)s, row_version = task.row_version + 1
+    FROM chosen
+    WHERE task.tenant_id = chosen.tenant_id AND task.id = chosen.id
+    RETURNING task.tenant_id, task.id, task.kind, task.run_id, task.flow_id, task.package_version,
+        task.partition_id, task.delivery_id, task.interval_at, task.claim_token, task.claim_count,
+        task.tries_spent, task.lease_ends_at, statement_timestamp() AS claimed_at
+"""
+
+# The sweeper's scan for claimed tasks whose lease ended by the database's clock (ADR 0029):
+# their worker died or lost touch (`fcon_server.engine.sweeper`). With the token each claim holds,
+# so the reclaim leaves a task claimed again since. Params: none.
+_EXPIRED_LEASES = """
+    SELECT tenant_id, id, kind, run_id, claim_token
+    FROM fcon.task
+    WHERE state = 'claimed' AND lease_ends_at < statement_timestamp()
+"""
+
+# The sweeper's scan for tasks still waiting for a predecessor that is done: the transaction that
+# finished the predecessor missed waking them. Params: none.
+_MISSED_TASK_WAKES = """
+    SELECT task.tenant_id, task.id, task.kind, task.run_id
+    FROM fcon.task AS task
+    WHERE task.state = 'waiting' AND task.waiting_reason = 'predecessor'
+        AND EXISTS (
+            SELECT FROM fcon.task AS predecessor
+            WHERE predecessor.tenant_id = task.tenant_id AND predecessor.id = task.waits_for_task_id
+                AND predecessor.state = 'done'
+        )
+"""
+
+# The sweeper's scan for the plan task of each flow's oldest queued run still waiting for its
+# predecessor run (the overlap queue), when no run of its flow is running or queued before it:
+# the earlier run's end missed waking it. Params: none.
+_MISSED_RUN_WAKES = """
+    SELECT plan.tenant_id, plan.id, plan.kind, plan.run_id
+    FROM fcon.task AS plan
+    JOIN fcon.run AS run ON run.tenant_id = plan.tenant_id AND run.id = plan.run_id
+    WHERE plan.kind = 'plan' AND plan.state = 'waiting' AND plan.waiting_reason = 'predecessor'
+        AND plan.waits_for_task_id IS NULL AND run.state = 'queued'
+        AND NOT EXISTS (
+            SELECT FROM fcon.run AS earlier
+            WHERE earlier.tenant_id = run.tenant_id AND earlier.flow_id = run.flow_id
+                AND (earlier.state = 'running'
+                    OR (earlier.state = 'queued' AND (earlier.created_at, earlier.id) < (run.created_at, run.id)))
+        )
+"""
+
+# The sweeper's scan for running day's runs whose day has ended in their flow's time zone, by the
+# application's clock (engine-core design decision 7): `close_day_run` closes each once its seal
+# tasks are done, and decides again under the run's lock. Params: now.
+_ENDED_DAY_RUNS = """
+    SELECT tenant_id, id
+    FROM fcon.run
+    WHERE started_by = 'day' AND state = 'running' AND day < (%(now)s::timestamptz AT TIME ZONE time_zone)::date
+"""
+
+STATEMENTS: Mapping[AcrossTenants, LiteralString] = {
+    "claim": _CLAIM,
+    "expired_leases": _EXPIRED_LEASES,
+    "missed_task_wakes": _MISSED_TASK_WAKES,
+    "missed_run_wakes": _MISSED_RUN_WAKES,
+    "ended_day_runs": _ENDED_DAY_RUNS,
+}

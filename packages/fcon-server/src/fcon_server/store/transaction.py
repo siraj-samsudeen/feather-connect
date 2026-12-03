@@ -8,10 +8,14 @@ The transaction carries the context's tenant and actor.
   comments and literals. The check counts text, it does not parse SQL: a
   guardrail against a forgotten tenant, not a proof. Each test's own tenant
   is what shows that no query reaches another tenant's rows.
+- `tx.fetch_across_tenants` runs only a statement `across_tenants` names: the
+  engine's claim and the sweeper's scans, the one way across tenants (ADR 0030).
 - `tx.insert` and `tx.update` write one row: they fill the tenant, the
   who-and-when columns and the row version, and write its audit record in the
   same transaction. `tx.insert_if_absent` is `tx.insert` for what must happen
   once; `tx.refuse` records a change refused for a rule, and writes nothing else.
+- `tx.insert_engine_work` is `tx.insert_if_absent` without the audit record, for
+  the engine's own creation of runs and tasks only (ADR 0030).
 - For set-based bulk writes (ADR 0022), which write no audit record per row:
   `tx.copy_rows` copies rows into a temporary table, each with the context's
   tenant in its `tenant_id` column, and `tx.stamp()` gives `stamped_at` and
@@ -30,6 +34,7 @@ import time
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, LiteralString, Protocol
 
 import psycopg
@@ -38,6 +43,7 @@ from psycopg import sql
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
+from fcon_server.store.across_tenants import STATEMENTS, AcrossTenants
 from fcon_server.store.clock import Clock
 from fcon_server.store.context import Context
 from fcon_server.store.errors import (
@@ -49,7 +55,7 @@ from fcon_server.store.errors import (
     UnscopedQueryError,
 )
 from fcon_server.store.ids import NewId
-from fcon_server.store.tables import Table
+from fcon_server.store.tables import ENGINE, Table
 
 logger = logging.getLogger("fcon.store")
 
@@ -186,6 +192,22 @@ class Transaction:
         self._run(cursor, query, self._scoped(query, params))
         return cursor.fetchall()
 
+    def now(self) -> datetime:
+        """The store's clock time, for the who-and-when columns a plain-SQL write fills itself (ADR 0030)."""
+        return self._clock.now()
+
+    def fetch_across_tenants[R](self, row: type[R], statement: AcrossTenants, params: Params | None = None) -> list[R]:
+        """Runs the statement named `statement` in `across_tenants`, over every tenant, and gives its rows.
+
+        The one way across tenants (ADR 0030): raises `UnscopedQueryError` for any name not there.
+        """
+        query = STATEMENTS.get(statement)
+        if query is None:
+            raise UnscopedQueryError(f"only the engine's claim and the sweeper's scans run across tenants: {statement}")
+        cursor = self._connection.cursor(row_factory=class_row(row))
+        self._run(cursor, query, {**(params or {})})
+        return cursor.fetchall()
+
     def stamp(self) -> Row:
         """The who-and-when values for a set-based write: `stamped_at` from the clock, `stamped_by` the actor."""
         return {"stamped_at": self._clock.now(), "stamped_by": self._context.actor}
@@ -226,6 +248,17 @@ class Transaction:
         """
         return self._insert(table, values, if_absent=True)
 
+    def insert_engine_work(self, table: Table, values: Params) -> Row | None:
+        """Adds one of the engine's own runs or tasks, as `insert_if_absent` does, but writes no audit record.
+
+        The engine's own creation of work (scheduled runs, poll tasks, a plan's reads and seal
+        task, deliver tasks) is recorded by its states, attempts and log, not the audit log (ADR
+        0030). Raises `ValueError` for any table but the engine's, whose rows keep their audit record.
+        """
+        if table not in ENGINE:
+            raise ValueError(f"only the engine's tables are written without an audit record: {table.name}")
+        return self._insert(table, values, if_absent=True, audited=False)
+
     def refuse(self, table: Table, row_key: str, reason: str) -> None:
         """Records a change refused for a rule (design decision 3), and writes nothing else.
 
@@ -233,8 +266,8 @@ class Transaction:
         """
         self._write_audit(table, "refused", row_key, reason=reason)
 
-    def _insert(self, table: Table, values: Params, *, if_absent: bool) -> Row | None:
-        """Adds one row, with the columns the store fills, and its audit record; gives its key.
+    def _insert(self, table: Table, values: Params, *, if_absent: bool, audited: bool = True) -> Row | None:
+        """Adds one row, with the columns the store fills, and its audit record unless not `audited`; gives its key.
 
         With `if_absent` the row goes in with `ON CONFLICT DO NOTHING`, and None comes back when
         nothing went in.
@@ -258,7 +291,8 @@ class Transaction:
         changed = self._changed(query, filled)
         if changed is None:
             return None
-        self._audit(table, "insert", changed)
+        if audited:
+            self._audit(table, "insert", changed)
         return {column: filled[column] for column in table.key if column != "tenant_id"}
 
     def update(self, table: Table, key: Params, values: Params, row_version: int) -> int:

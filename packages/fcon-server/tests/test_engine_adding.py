@@ -1,0 +1,285 @@
+"""Adding tasks and runs, and the unique indexes that keep each one once (engine-core tasks 1.2 to 1.4, 4.0).
+
+One open task per delivery; one open seal task per partition; the run keys; poll tasks keyed by
+flow and interval time (#42 round 3). The engine's own creation of work writes no audit record;
+a run started by hand does (decision 3, ADR 0030).
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import pytest
+
+from fcon_server.engine.errors import StateMoveError
+from fcon_server.engine.runs import NewRun, add_run
+from fcon_server.engine.tasks import NewTask, add_seal_task, add_task
+from fcon_server.store.clock import FixedClock
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import ConnectionSource, Store
+
+pytestmark = pytest.mark.database
+
+type ForceTask = Callable[..., None]  # the `force_task` and `force_run` fixtures
+
+LATER = datetime.now(UTC) + timedelta(days=1)
+OPEN = {
+    "queued": {},
+    "claimed": {"claim_token": new_id(), "lease_ends_at": LATER},
+    "waiting": {"waiting_reason": "budget"},
+}
+
+
+def deliver_task(flow_id: UUID) -> NewTask:
+    return NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
+
+
+@pytest.mark.parametrize("state", OPEN)
+def test_a_second_open_task_for_a_delivery_goes_in_no_more(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, state: str
+):
+    task = deliver_task(flow_id)
+    with store.transaction(tenant) as tx:
+        first = add_task(tx, task)
+    assert first is not None
+    force_task(tenant, first, state=state, **OPEN[state])
+
+    with store.transaction(tenant) as tx:
+        second = add_task(tx, task)
+
+    assert second is None
+
+
+@pytest.mark.parametrize("state", ["done", "failed", "cancelled"])
+def test_a_task_for_a_delivery_whose_task_ended_goes_in(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, state: str
+):
+    task = deliver_task(flow_id)
+    with store.transaction(tenant) as tx:
+        first = add_task(tx, task)
+    assert first is not None
+    force_task(tenant, first, state=state)
+
+    with store.transaction(tenant) as tx:
+        second = add_task(tx, task)
+
+    assert second not in (None, first)
+
+
+@pytest.fixture
+def run_id(store: Store, tenant: Context, flow_id: UUID) -> UUID:
+    """A queued scheduled run of the test's flow."""
+    with store.transaction(tenant) as tx:
+        added = add_run(tx, NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=LATER))
+    assert added is not None
+    return added
+
+
+def seal_task(run_id: UUID, flow_id: UUID, partition_id: UUID) -> NewTask:
+    return NewTask(kind="seal", flow_id=flow_id, package_version="1.0.0", run_id=run_id, partition_id=partition_id)
+
+
+@pytest.mark.parametrize("state", ["queued", "waiting"])
+def test_asking_for_a_second_seal_task_for_a_partition_gives_the_open_one(
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    run_id: UUID,
+    state: str,
+    new_partition: Callable[[Context], UUID],
+):
+    task = seal_task(run_id, flow_id, new_partition(tenant))
+    with store.transaction(tenant) as tx:
+        first = add_seal_task(tx, task)
+    force_task(tenant, first, state=state, **OPEN[state])
+
+    with store.transaction(tenant) as tx:
+        second = add_seal_task(tx, task)
+
+    assert second == first
+
+
+@pytest.mark.parametrize("state", ["claimed", "done", "failed", "cancelled"])
+def test_a_seal_task_for_a_partition_whose_seal_task_is_not_queued_or_waiting_goes_in(
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    force_task: ForceTask,
+    run_id: UUID,
+    state: str,
+    new_partition: Callable[[Context], UUID],
+):
+    task = seal_task(run_id, flow_id, new_partition(tenant))
+    with store.transaction(tenant) as tx:
+        first = add_seal_task(tx, task)
+    force_task(tenant, first, state=state, **OPEN.get(state, {}))
+
+    with store.transaction(tenant) as tx:
+        second = add_seal_task(tx, task)
+
+    assert second != first
+
+
+def add_twice[T](store: Store, tenant: Context, add: Callable[..., T], new: object) -> tuple[T, T]:
+    with store.transaction(tenant) as tx:
+        first = add(tx, new)
+    with store.transaction(tenant) as tx:
+        return first, add(tx, new)
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        {"started_by": "schedule", "scheduled_at": LATER},
+        {"started_by": "day", "day": LATER.date(), "time_zone": "Europe/Paris"},
+        {"started_by": "readiness", "start_key": "2026-11-30"},
+        {"started_by": "hand", "start_key": "request-1"},
+    ],
+    ids=lambda start: start["started_by"],
+)
+def test_a_second_run_with_the_same_start_creates_nothing(
+    store: Store, tenant: Context, flow_id: UUID, start: dict[str, object]
+):
+    first, second = add_twice(store, tenant, add_run, NewRun(flow_id=flow_id, **start))  # pyright: ignore[reportArgumentType]
+
+    assert first is not None and second is None
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        {"started_by": "schedule", "scheduled_at": LATER + timedelta(hours=1)},
+        {"started_by": "day", "day": LATER.date() + timedelta(days=1), "time_zone": "Europe/Paris"},
+        {"started_by": "readiness", "start_key": "request-1"},
+        {"started_by": "hand", "start_key": "2026-11-30"},
+        {"started_by": "backfill"},
+    ],
+    ids=lambda start: start["started_by"],
+)
+def test_a_run_with_another_start_goes_in(store: Store, tenant: Context, flow_id: UUID, start: dict[str, object]):
+    with store.transaction(tenant) as tx:
+        add_run(tx, NewRun(flow_id=flow_id, started_by="schedule", scheduled_at=LATER))
+        add_run(tx, NewRun(flow_id=flow_id, started_by="day", day=LATER.date(), time_zone="Europe/Paris"))
+        add_run(tx, NewRun(flow_id=flow_id, started_by="readiness", start_key="2026-11-30"))
+        add_run(tx, NewRun(flow_id=flow_id, started_by="hand", start_key="request-1"))
+        add_run(tx, NewRun(flow_id=flow_id, started_by="backfill"))
+
+        assert add_run(tx, NewRun(flow_id=flow_id, **start)) is not None  # pyright: ignore[reportArgumentType]
+
+
+def test_a_second_poll_task_for_a_flow_and_interval_creates_nothing(
+    store: Store, tenant: Context, flow_id: UUID, run_id: UUID
+):
+    poll = NewTask(kind="read", flow_id=flow_id, package_version="1.0.0", run_id=run_id, interval_at=LATER)
+
+    first, second = add_twice(store, tenant, add_task, poll)
+
+    assert first is not None and second is None
+
+
+# -- a run that has ended takes no more tasks (review round 1) -------------------
+
+
+@pytest.mark.parametrize("state", ["succeeded", "failed", "cancelled"])
+def test_a_task_of_a_run_that_has_ended_is_refused(
+    store: Store, tenant: Context, flow_id: UUID, run_id: UUID, force_run: ForceTask, state: str
+):
+    """A plan that finishes after its run was cancelled adds no reads for workers to run."""
+    force_run(tenant, run_id, state=state)
+    read = NewTask(kind="read", flow_id=flow_id, package_version="1.0.0", run_id=run_id)
+
+    with pytest.raises(StateMoveError), store.transaction(tenant) as tx:
+        add_task(tx, read)
+
+
+def test_a_deliver_task_of_a_run_that_has_ended_goes_in(
+    store: Store, tenant: Context, flow_id: UUID, run_id: UUID, force_run: ForceTask
+):
+    """Deliveries don't hold a run open (#42 round 1 fix 3), so they go on after it ends."""
+    force_run(tenant, run_id, state="succeeded")
+    deliver = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
+
+    with store.transaction(tenant) as tx:
+        assert add_task(tx, deliver) is not None
+
+
+# -- the audit record (task 4.0) -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Count:
+    count: int
+
+
+AUDITS = "SELECT count(*) AS count FROM fcon.audit WHERE tenant_id = %(tenant_id)s AND table_name = %(table)s"
+
+
+def audits(store: Store, tenant: Context, table: str) -> int:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(Count, AUDITS, {"table": table})
+    assert row is not None
+    return row.count
+
+
+def test_adding_a_task_writes_no_audit_record(store: Store, tenant: Context, flow_id: UUID):
+    with store.transaction(tenant) as tx:
+        add_task(tx, deliver_task(flow_id))
+
+    assert audits(store, tenant, "fcon.task") == 0
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        {"started_by": "schedule", "scheduled_at": LATER},
+        {"started_by": "day", "day": LATER.date(), "time_zone": "Europe/Paris"},
+        {"started_by": "readiness", "start_key": "2026-11-30"},
+        {"started_by": "backfill"},
+    ],
+    ids=lambda start: start["started_by"],
+)
+def test_a_run_the_engine_starts_writes_no_audit_record(
+    store: Store, tenant: Context, flow_id: UUID, start: dict[str, object]
+):
+    with store.transaction(tenant) as tx:
+        add_run(tx, NewRun(flow_id=flow_id, **start))  # pyright: ignore[reportArgumentType]
+
+    assert audits(store, tenant, "fcon.run") == 0
+
+
+def test_a_run_started_by_hand_is_audited(store: Store, tenant: Context, flow_id: UUID):
+    with store.transaction(tenant) as tx:
+        add_run(tx, NewRun(flow_id=flow_id, started_by="hand", start_key="request-1"))
+
+    assert audits(store, tenant, "fcon.run") == 1
+
+
+@dataclass(frozen=True)
+class Stamps:
+    created_at: datetime
+    created_by: str
+    updated_at: datetime
+    updated_by: str
+    row_version: int
+
+
+STAMPS = """
+    SELECT created_at, created_by, updated_at, updated_by, row_version
+    FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s
+"""
+
+
+def test_a_task_the_engine_adds_is_created_by_the_contexts_actor_at_the_stores_time(
+    store_source: ConnectionSource, tenant: Context, flow_id: UUID
+):
+    at = datetime.now(UTC).replace(microsecond=0)
+    fixed = Store(store_source, FixedClock(at), new_id)
+    with fixed.transaction(tenant) as tx:
+        task_id = add_task(tx, deliver_task(flow_id))
+
+    with fixed.transaction(tenant) as tx:
+        stamps = tx.fetch_one(Stamps, STAMPS, {"id": task_id})
+    assert stamps == Stamps(at, tenant.actor, at, tenant.actor, 1)
