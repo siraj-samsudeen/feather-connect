@@ -259,6 +259,30 @@ class TriesSpent:
     tries_spent: int
 
 
+@dataclass(frozen=True)
+class Fresh:
+    claim_count: int
+    is_cancel_requested: bool
+
+
+def test_a_retry_by_hand_clears_the_claim_count_and_the_cancel_flag(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
+):
+    """Review round 2: a task failed by three lost leases, or failed after a cancel was asked, starts clean."""
+    task_id = failed_deliver_task(store, tenant, flow_id, force_task)
+    force_task(tenant, task_id, claim_count=3, is_cancel_requested=True)
+
+    retry_by_hand(store, tenant, task_id)
+
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            Fresh,
+            "SELECT claim_count, is_cancel_requested FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": task_id},
+        )
+    assert row == Fresh(0, False)
+
+
 def test_a_retry_is_audited(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
     task_id = failed_deliver_task(store, tenant, flow_id, force_task)
 

@@ -86,7 +86,7 @@ None.
   write).
 - Dependencies: none new.
 - Docs: `adr/0028`, `adr/0029`; `docs/requirements.md` (D-03 settled); `docs/architecture.md`
-  (the engine); `AGENTS.md` Â§ Project, convention 12 pointing at its exception.
+  (the engine); `AGENTS.md` § Project, convention 12 pointing at its exception.
 - Undoing it: the change only adds tables, and nothing calls them on a live server yet.
 - Not in this change: the scheduler and its leader (#44); workers, the supervisor and package
   hosts, and enforcing time limits (#45); call budgets (#46, which only uses a task's waiting);

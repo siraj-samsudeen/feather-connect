@@ -42,7 +42,7 @@ class _ExpiredLease:
     id: UUID
     kind: str
     run_id: UUID | None
-    claim_token: UUID = field(repr=False)  # never in a log line (design Â§ Threats)
+    claim_token: UUID = field(repr=False)  # never in a log line (design § Threats)
 
 
 @dataclass(frozen=True)

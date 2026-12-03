@@ -263,6 +263,15 @@ def test_a_run_whose_tasks_were_all_cancelled_is_cancelled(
     assert read_run(store, tenant, run_id).state == "cancelled"
 
 
+def test_a_queued_run_whose_plan_task_is_cancelled_ends_cancelled(store: Store, tenant: Context, flow_id: UUID):
+    """Review round 2: a queued run (behind another, or not yet started) doesn't stay queued with nothing open."""
+    run_id = scheduled_run(store, tenant, flow_id)
+
+    cancel(store, tenant, task_of(store, tenant, run_id, flow_id))
+
+    assert read_run(store, tenant, run_id).state == "cancelled"
+
+
 def test_a_failed_run_is_final(store: Store, tenant: Context, flow_id: UUID, force_run: ForceTask):
     run_id = running_run(store, tenant, flow_id, force_run)
     task_of(store, tenant, run_id, flow_id, "read")
