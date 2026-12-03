@@ -5,8 +5,8 @@
 
 ## Review Summary
 
-ADR review completed for this change. Three repository-level ADRs are proposed, for the owner to
-decide on the PR. Main took 0019 to 0027 while this change was planned, so its ADRs are 0028 to
+ADR review completed for this change. Three repository-level ADRs, accepted by the owner on 3-Dec-2026 (proposed for the owner to
+decide on the PR). Main took 0019 to 0027 while this change was planned, so its ADRs are 0028 to
 0030. None supersedes an earlier ADR: 0029 and 0030 record exceptions to conventions 11, 12 and 14 and to ADRs 0009 and 0014, which stay
 in force for everything else.
 

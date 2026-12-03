@@ -1,8 +1,8 @@
 # 0030. The engine's exceptions: claiming across tenants, and its own moves without audit records
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-01
-- Decision-makers: the project owner
+- Decision-makers: the project owner (accepted 3-Dec-2026)
 - Decided in: issue #43, design decisions 2, 3 and 6
 
 ## Context and Problem Statement

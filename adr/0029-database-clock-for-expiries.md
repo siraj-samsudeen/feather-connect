@@ -1,8 +1,8 @@
 # 0029. Leases and every expiry use the database's clock
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-01
-- Decision-makers: the project owner
+- Decision-makers: the project owner (accepted 3-Dec-2026)
 - Decided in: issue #42, point 3 and review rounds 1 and 2; built in issue #43
 
 ## Context and Problem Statement

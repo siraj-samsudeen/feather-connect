@@ -1,8 +1,8 @@
 # 0028. Durable execution: our own engine, on Postgres, behind a small interface
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-01
-- Decision-makers: the project owner
+- Decision-makers: the project owner (accepted 3-Dec-2026)
 - Decided in: issue #42, point 3 (catalogue decision D-03); built in issue #43
 
 ## Context and Problem Statement
