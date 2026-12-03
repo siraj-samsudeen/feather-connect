@@ -29,7 +29,8 @@ _LOCK = "SELECT id FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s
 # A running run (not a day's run, which waits for its close) whose plan, read and seal tasks have
 # all ended: failed if one failed, else succeeded if one is done, else (all cancelled) cancelled
 # (the owner's answer 1 on #43, 3-Dec-2026). Deliver tasks don't hold it open (#42 round 1 fix 3);
-# a failed run is final, as only a running one is changed.
+# a failed run is final, as only a queued or running one is changed. A queued run ends here when
+# its plan task is cancelled, or fails, before the run started; only a running one wakes the next.
 _FINISH = """
     WITH ended AS (
         SELECT count(*) FILTER (WHERE state NOT IN ('done', 'failed', 'cancelled')) AS open,
@@ -42,9 +43,9 @@ _FINISH = """
     SET state = CASE WHEN ended.failed > 0 THEN 'failed' WHEN ended.done > 0 THEN 'succeeded' ELSE 'cancelled' END,
         updated_at = %(now)s, updated_by = %(engine)s, row_version = run.row_version + 1
     FROM ended
-    WHERE run.tenant_id = %(tenant_id)s AND run.id = %(id)s AND run.state = 'running' AND run.started_by <> 'day'
-        AND ended.open = 0
-    RETURNING run.tenant_id, run.id, run.flow_id, run.state
+    WHERE run.tenant_id = %(tenant_id)s AND run.id = %(id)s AND run.state IN ('queued', 'running')
+        AND run.started_by <> 'day' AND ended.open = 0
+    RETURNING run.tenant_id, run.id, run.flow_id, run.state, old.state = 'running' AS was_running
 """
 
 # The plan task, waiting for its predecessor, of the oldest run of the flow queued behind the one
@@ -168,6 +169,13 @@ class _Finished:
 
 
 @dataclass(frozen=True)
+class _Ended(_Finished):
+    """A run as `finish_run` gives it back: also whether it was running, so it wakes the run queued behind it."""
+
+    was_running: bool
+
+
+@dataclass(frozen=True)
 class _LockedRun:
     """A run as cancelling reads it: how it started, its state and its flow."""
 
@@ -209,11 +217,12 @@ def finish_run(tx: Transaction, run_id: UUID) -> None:
     Called, with the run locked by `lock_run`, in the transaction that ends one of those tasks.
     A run that finishes wakes the next run of its flow queued behind it.
     """
-    finished = tx.fetch_one(_Finished, _FINISH, {"id": run_id, "now": tx.now(), "engine": ENGINE})
+    finished = tx.fetch_one(_Ended, _FINISH, {"id": run_id, "now": tx.now(), "engine": ENGINE})
     if finished is None:
         return
     _log_finished(finished)
-    _wake_next_run(tx, finished.flow_id)
+    if finished.was_running:
+        _wake_next_run(tx, finished.flow_id)
 
 
 def _log_finished(run: _Finished) -> None:

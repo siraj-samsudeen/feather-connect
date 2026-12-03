@@ -78,7 +78,12 @@ def retry_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
             f"only a failed deliver task, or a failed seal task of a day's run still open, is retried: "
             f"this is a {task.state} {task.kind} task"
         )
-    tx.update(TASK, {"id": task_id}, {"state": "queued", "tries_spent": 0}, row_version)
+    tx.update(
+        TASK,
+        {"id": task_id},
+        {"state": "queued", "tries_spent": 0, "claim_count": 0, "is_cancel_requested": False},
+        row_version,
+    )
 
 
 def _read_task(tx: Transaction, task_id: UUID) -> _Task:

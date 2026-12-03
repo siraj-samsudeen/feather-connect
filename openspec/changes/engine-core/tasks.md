@@ -89,3 +89,8 @@ the unique indexes and the claim count first.
 - [x] A.2 An operator's retry by hand starts the task's tries again
 - [x] A.3 A day's run closes after its day once no seal task is open (failed counts as ended), failed only for a failed plan, read or seal task (replaces R1.4's open question)
 - [x] A.4 An operator never cancels a day's run
+
+## R2. Review round 2 (Sonnet, 3-Dec-2026)
+
+- [x] R2.1 A queued run whose plan task is cancelled (or fails) before it starts ends, instead of staying queued; only a running run's end wakes the run behind it
+- [x] R2.2 An operator's retry also clears the claim count and the cancel flag, so the task starts clean
