@@ -64,7 +64,9 @@ def cancel_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
 
 
 def retry_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
-    """Requeues the failed task `task_id`: a deliver task, or a seal task of a day's run still open.
+    """Requeues the failed task `task_id`, with its tries afresh: a deliver task, or a seal task of a day's run still open.
+
+    A retry by hand starts the task's tries again (the owner's answer 2 on #43, 3-Dec-2026).
 
     A failed run is final (#42 round 3 fix 5): its plan, read and seal tasks are retried by a new
     run started by hand. Raises `StateMoveError` for any other task, `NotFoundError` for none, and
@@ -76,7 +78,7 @@ def retry_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
             f"only a failed deliver task, or a failed seal task of a day's run still open, is retried: "
             f"this is a {task.state} {task.kind} task"
         )
-    tx.update(TASK, {"id": task_id}, {"state": "queued"}, row_version)
+    tx.update(TASK, {"id": task_id}, {"state": "queued", "tries_spent": 0}, row_version)
 
 
 def _read_task(tx: Transaction, task_id: UUID) -> _Task:

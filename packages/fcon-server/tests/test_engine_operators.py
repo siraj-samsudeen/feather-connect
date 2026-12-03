@@ -247,7 +247,9 @@ def test_a_retry_by_hand_starts_the_tasks_tries_again(
 
     with store.transaction(tenant) as tx:
         row = tx.fetch_one(
-            TriesSpent, "SELECT tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": task_id}
+            TriesSpent,
+            "SELECT tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": task_id},
         )
     assert row == TriesSpent(0)
 

@@ -27,22 +27,23 @@ logger = logging.getLogger("fcon.engine")
 _LOCK = "SELECT id FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s FOR UPDATE"
 
 # A running run (not a day's run, which waits for its close) whose plan, read and seal tasks have
-# all ended: failed if one failed, succeeded if all are done. Deliver tasks don't hold it open
-# (#42 round 1 fix 3); a failed run is final, as only a running one is changed.
+# all ended: failed if one failed, else succeeded if one is done, else (all cancelled) cancelled
+# (the owner's answer 1 on #43, 3-Dec-2026). Deliver tasks don't hold it open (#42 round 1 fix 3);
+# a failed run is final, as only a running one is changed.
 _FINISH = """
     WITH ended AS (
         SELECT count(*) FILTER (WHERE state NOT IN ('done', 'failed', 'cancelled')) AS open,
             count(*) FILTER (WHERE state = 'failed') AS failed,
-            count(*) FILTER (WHERE state <> 'done') AS not_done
+            count(*) FILTER (WHERE state = 'done') AS done
         FROM fcon.task
         WHERE tenant_id = %(tenant_id)s AND run_id = %(id)s AND kind IN ('plan', 'read', 'seal')
     )
     UPDATE fcon.run AS run
-    SET state = CASE WHEN ended.failed > 0 THEN 'failed' ELSE 'succeeded' END,
+    SET state = CASE WHEN ended.failed > 0 THEN 'failed' WHEN ended.done > 0 THEN 'succeeded' ELSE 'cancelled' END,
         updated_at = %(now)s, updated_by = %(engine)s, row_version = run.row_version + 1
     FROM ended
     WHERE run.tenant_id = %(tenant_id)s AND run.id = %(id)s AND run.state = 'running' AND run.started_by <> 'day'
-        AND ended.open = 0 AND (ended.failed > 0 OR ended.not_done = 0)
+        AND ended.open = 0
     RETURNING run.tenant_id, run.id, run.flow_id, run.state
 """
 
@@ -66,7 +67,7 @@ _WAKE_NEXT_RUN = """
     )
 """
 
-_NEVER_CANCELLED_BY_OVERLAP = frozenset({"readiness", "hand", "day"})  # #42 rounds 1 to 3
+_NEVER_CANCELLED_BY_OVERLAP = frozenset({"readiness", "hand"})  # #42 rounds 1 to 3; a day's run never at all
 
 # The run, locked first (design decision 5), as cancelling reads it.
 _LOCKED_RUN = """
@@ -88,12 +89,14 @@ _LOCKED_DAY_RUN = """
     FOR UPDATE
 """
 
-# A day's run whose seal tasks are all done or cancelled closes: failed if any of its tasks failed.
-# A failed seal task holds it open, for an operator to retry (#42 round 3).
+# A day's run with no seal task open closes (a failed one has ended): failed if a plan, read or
+# seal task failed; a failed deliver task doesn't fail it (the owner's answer 3 on #43, 3-Dec-2026).
 _CLOSE = """
     WITH tasks AS (
-        SELECT count(*) FILTER (WHERE kind = 'seal' AND state NOT IN ('done', 'cancelled')) AS seals_not_done,
-            count(*) FILTER (WHERE state = 'failed') AS failed
+        SELECT count(*) FILTER (
+                WHERE kind = 'seal' AND state NOT IN ('done', 'failed', 'cancelled')
+            ) AS seals_open,
+            count(*) FILTER (WHERE kind IN ('plan', 'read', 'seal') AND state = 'failed') AS failed
         FROM fcon.task
         WHERE tenant_id = %(tenant_id)s AND run_id = %(id)s
     )
@@ -101,7 +104,7 @@ _CLOSE = """
     SET state = CASE WHEN tasks.failed > 0 THEN 'failed' ELSE 'succeeded' END,
         updated_at = %(now)s, updated_by = %(engine)s, row_version = run.row_version + 1
     FROM tasks
-    WHERE run.tenant_id = %(tenant_id)s AND run.id = %(id)s AND tasks.seals_not_done = 0
+    WHERE run.tenant_id = %(tenant_id)s AND run.id = %(id)s AND tasks.seals_open = 0
     RETURNING run.tenant_id, run.id, run.flow_id, run.state
 """
 
@@ -248,8 +251,9 @@ def cancel_run(tx: Transaction, run_id: UUID, row_version: int, *, by_overlap: b
     `row_version` (design decision 3). Queued and waiting tasks are cancelled at once; a claimed
     one is flagged, for its worker to stop. A running run cancelled wakes the run queued behind it.
 
-    Raises `StateMoveError` for a run that has ended, or, by overlap, for a readiness,
-    hand-started or day's run (#42 round 3); `NotFoundError` for none; and
+    Raises `StateMoveError` for a run that has ended, for a day's run (never cancelled: switching
+    its flow off ends its stream; the owner's answer 4 on #43), or, by overlap, for a readiness or
+    hand-started run (#42 round 3); `NotFoundError` for none; and
     `ChangedBySomeoneElseError` when the run is no longer at `row_version`.
     """
     run = tx.fetch_one(_LockedRun, _LOCKED_RUN, {"id": run_id})
@@ -257,6 +261,8 @@ def cancel_run(tx: Transaction, run_id: UUID, row_version: int, *, by_overlap: b
         raise NotFoundError
     if run.state not in ("queued", "running"):
         raise StateMoveError(f"a {run.state} run cannot be cancelled")
+    if run.started_by == "day":
+        raise StateMoveError("a day's run is never cancelled: switching its flow off ends its stream")
     if by_overlap and run.started_by in _NEVER_CANCELLED_BY_OVERLAP:
         raise StateMoveError(f"a run started by {run.started_by} is never cancelled by an overlapping run")
     tx.update(RUN, {"id": run_id}, {"state": "cancelled"}, row_version)
@@ -270,9 +276,10 @@ def cancel_run(tx: Transaction, run_id: UUID, row_version: int, *, by_overlap: b
 
 
 def close_day_run(tx: Transaction, run_id: UUID) -> None:
-    """Closes the day's run `run_id` once its day has ended in its time zone and its seal tasks are done or cancelled.
+    """Closes the day's run `run_id` once its day has ended in its time zone and none of its seal tasks is open.
 
-    It closes failed if any of its tasks failed, succeeded otherwise (#42 round 3 fix 1); the
+    It closes failed if a plan, read or seal task failed, succeeded otherwise (the owner's answer 3
+    on #43, 3-Dec-2026); the
     application's clock decides the day (design decision 7). A run that isn't a running day's
     run, or isn't due, is left as it is, so the sweeper (8.3) may call it again. The engine's own
     move: no audit record (ADR 0030).
