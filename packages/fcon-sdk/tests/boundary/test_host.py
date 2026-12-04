@@ -111,7 +111,7 @@ class TestARead:
         frames = without_logs(host(read_task(package(PACKAGE)), ACK, ACK))
 
         first, second, end = frames
-        assert first.header == {"type": "block", "cursor": 2, "deletes": [], "last": False, "read": 2, "calls": 0}
+        assert first.header == {"type": "block", "cursor": 2, "deletes": 0, "last": False, "read": 2, "calls": 0}
         assert decode_block(first.body) == [
             CrossingRecord("1", {"order_id": 1, "amount": 10, "note": "token ****", "region": "in"}),
             CrossingRecord(
@@ -120,7 +120,7 @@ class TestARead:
                 "amount is a text, not a whole number",
             ),
         ]
-        assert (second.header["deletes"], second.header["last"]) == (["9"], True)
+        assert (second.header["deletes"], second.header["last"]) == (1, True)
         assert end.header == {"type": "end", "outcome": "done", "complete": True, "calls": 0}
 
     def test_the_connectors_log_lines_reach_the_supervisor_with_the_secret_masked(self, package: WritePackage) -> None:
@@ -132,6 +132,22 @@ class TestARead:
             "logger": "fcon.flow.orders",
             "message": "reading from 1 with ****",
         }
+
+    def test_a_log_line_or_a_reason_too_long_for_a_header_is_cut_not_fatal(self, package: WritePackage) -> None:
+        module = package("""
+            import fcon_sdk as fc
+            class Shop(fc.Source):
+                def read(self, ctx, pos, partition=None):
+                    ctx.log.info("got %s", "x" * 100_000)
+                    raise fc.Fail("y" * 100_000)
+                    yield
+            orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
+        """)
+
+        log, end = host(read_task(module))
+
+        assert (len(str(log.header["message"])), end.header["outcome"]) == (8_192, "lasting")
+        assert len(str(end.header["reason"])) == 8_192
 
     def test_the_host_waits_for_the_supervisors_answer_before_reading_on(self, package: WritePackage) -> None:
         with pytest.raises(ProtocolError, match="the supervisor closed the wire"):

@@ -17,7 +17,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO
 from uuid import UUID
@@ -28,6 +28,7 @@ from fcon_sdk.boundary.blocks import CrossingRecord, encode_block
 from fcon_sdk.boundary.frames import Frame, read_frame, write_frame
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.core.shape import read_shape
+from fcon_sdk.values import Partition
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.reading import Read, start_read
 from fcon_server.data.versions import Dataset
@@ -71,7 +72,7 @@ def source(body: str) -> str:
     return f"""
 import os, time
 import fcon_sdk as fc
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 class Shop(fc.Source):
     def read(self, ctx, pos, partition=None):
@@ -266,6 +267,16 @@ class TestARealHost:
         assert TOKEN[:6] not in said
         assert len(said) < 4_200
 
+    def test_a_slice_read_hands_the_host_its_partition(
+        self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(source('yield fc.Block([{"order_id": 9, "amount": 1, "day": partition.values["day"]}])'))
+        day = Partition({"day": "2026-10-18"}, datetime(2026, 10, 18, tzinfo=UTC), datetime(2026, 10, 19, tzinfo=UTC))
+
+        run_read(host, claimed, ENGINE, read, package.request(partition=day), DatasetChecks(), Customers())
+
+        assert stored(store, tenant, read)[0]["day"] == "2026-10-18"
+
     def test_a_retry_ends_passing_with_its_wait(
         self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
     ) -> None:
@@ -370,17 +381,21 @@ class TestARealHost:
 
 
 def test_closing_a_host_whose_child_holds_its_output_does_not_wait_for_the_child(
-    package: Package, monkeypatch: pytest.MonkeyPatch
+    package: Package, claimed: ClaimedTask, read: Read, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     package.write(
         source('import subprocess, sys\nsubprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])')
     )
     running = start_host([str(package.folder)])
+    ending = run_read(
+        running, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers()
+    )  # starts the child
     monkeypatch.setattr("fcon_server.hosting.process.OUTPUT_WAIT_S", 1.0)
     started = time.monotonic()
 
     running.close()
 
+    assert ending.outcome == "done"
     assert time.monotonic() - started < 10
 
 
@@ -468,7 +483,7 @@ class _BrokenPipe(io.BytesIO):
 
 
 def block(*records: CrossingRecord, **header: object) -> tuple[dict[str, object], bytes]:
-    fields: dict[str, object] = {"type": "block", "cursor": 1, "deletes": [], "last": True, "read": len(records)}
+    fields: dict[str, object] = {"type": "block", "cursor": 1, "deletes": 0, "last": True, "read": len(records)}
     return fields | {"calls": 2} | header, encode_block(records)
 
 
@@ -520,7 +535,7 @@ class TestAHostThatBreaksTheRules:
     def test_deletes_a_source_reports_fail_the_read_until_they_can_be_stored(
         self, claimed: ClaimedTask, read: Read, package: Package
     ) -> None:
-        host = ScriptedHost(block(deletes=["9"]))
+        host = ScriptedHost(block(deletes=1))
 
         ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
 
@@ -594,6 +609,21 @@ class TestAHostThatBreaksTheRules:
             "lasting",
             "the read cursor holds a NUL character, which the store cannot keep",
         )
+
+    def test_a_slice_another_read_holds_ends_the_task_passing_and_stops_its_read(
+        self, store: Store, tenant: Context, package: Package, claimed: ClaimedTask
+    ) -> None:
+        dataset = Dataset(id=new_id(), key_field="order_id")
+        start_read(store, tenant, dataset, slices=[{}])  # a complete read holds the dataset's one slice
+        host = ScriptedHost(block(CrossingRecord("1", {"order_id": 1, "amount": 1})))
+
+        ending = run_read(
+            host, claimed, ENGINE, start_read(store, tenant, dataset), package.request(), CHECKS, Customers()
+        )
+
+        assert (ending.outcome, ending.blocks) == ("passing", 0)
+        assert str(ending.reason).startswith("another read holds a slice of the dataset")
+        assert host.told()[-1].header == {"type": "stop", "reason": ending.reason}
 
     def test_a_host_gone_with_an_os_error_has_crashed(self, claimed: ClaimedTask, read: Read, package: Package) -> None:
         host = ScriptedHost(block(CrossingRecord("1", {"order_id": 1, "amount": 1})))
@@ -686,7 +716,7 @@ class TestAHostThatBreaksTheRules:
     def test_a_host_gone_before_it_is_told_to_stop_is_left(
         self, claimed: ClaimedTask, read: Read, package: Package
     ) -> None:
-        host = ScriptedHost(block(deletes=["9"]))
+        host = ScriptedHost(block(deletes=1))
         host.outgoing = _BrokenAfter(1)
 
         ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
