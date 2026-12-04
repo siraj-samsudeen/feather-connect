@@ -10,6 +10,7 @@ from typing import TextIO
 
 from fcon_cli.services import cli_caller, open_store
 from fcon_cli.settings import DatabaseSettings
+from fcon_cli.table import print_table
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.listing import WorkerListing, list_workers
 
@@ -34,7 +35,31 @@ def listing_json(listing: WorkerListing) -> dict[str, object]:
     return {"workers": workers, "unhosted": _hosted_json(listing.unhosted)}
 
 
-def show_list(settings: DatabaseSettings, out: TextIO) -> None:
-    """Print on `out` the list of workers, as JSON."""
+HEADINGS = ("WORKER", "CODE", "HOSTS", "LAST HEARD FROM", "STATE")
+
+
+def _print_text(listing: WorkerListing, out: TextIO) -> None:
+    """Print on `out` the workers as a table: each one's id, code version, hosts, last heartbeat and state."""
+    if not listing.workers:
+        print("no worker is running.", file=out)
+        return
+    rows = [
+        (
+            str(worker.id),
+            worker.code_version,
+            ", ".join(f"{each.package} {each.version}" for each in worker.hosts),
+            worker.last_heard_at.isoformat(timespec="seconds"),
+            "gone" if worker.is_gone else "running",
+        )
+        for worker in listing.workers
+    ]
+    print_table([HEADINGS, *rows], out)
+
+
+def show_list(settings: DatabaseSettings, out: TextIO, *, as_json: bool) -> None:
+    """Print on `out` the list of workers, as JSON or as a table."""
     listing = list_workers(open_store(settings), cli_caller())
-    print(json.dumps(listing_json(listing)), file=out)
+    if as_json:
+        print(json.dumps(listing_json(listing)), file=out)
+    else:
+        _print_text(listing, out)

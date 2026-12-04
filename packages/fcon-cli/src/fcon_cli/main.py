@@ -237,7 +237,8 @@ def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
         case "settings":
             _settings_command(args)
         case "workers":
-            worker_commands.show_list(load_database_settings(os.environ, Path.cwd()), sys.stdout)
+            settings = load_database_settings(os.environ, Path.cwd())
+            worker_commands.show_list(settings, sys.stdout, as_json=args.json)
         case _:
             return False
     return True
