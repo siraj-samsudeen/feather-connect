@@ -356,3 +356,22 @@ def test_a_block_refused_leaves_no_candidates_behind(store: Store, tenant: Conte
     read.add([an_order(1001)])
 
     assert blocks_of_read(store, tenant, read.read_id) == 0
+
+
+class FenceFailed(Exception):
+    pass
+
+
+def test_a_block_whose_fence_refuses_is_not_stored(store: Store, tenant: Context):
+    read = start_read(store, tenant, orders(), [SHOP_12_ON_18_OCT], SETTINGS)
+
+    def refuse(_tx: object) -> None:
+        raise FenceFailed
+
+    with pytest.raises(FenceFailed):
+        read.add_block([an_order(1)], fence=refuse)
+
+    assert (
+        blocks_of_read(store, tenant, read.read_id),
+        versions_of_read(store, tenant, read.read_id)[0].records_read,
+    ) == (0, 0)
