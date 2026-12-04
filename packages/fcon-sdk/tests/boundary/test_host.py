@@ -200,6 +200,19 @@ class TestARead:
             )
         ]
 
+    def test_a_transforms_error_holding_the_secret_crosses_masked(self, package: WritePackage) -> None:
+        module = package(PACKAGE + """
+@orders.transform
+def broken(change, ctx):
+    raise ValueError("bad token " + ctx.settings.token.reveal())
+""")
+
+        (block, *_) = without_logs(host(read_task(module), ACK, ACK))
+
+        assert {each.invalid for each in decode_block(block.body)} == {
+            "a dataset transform failed: ValueError: bad token ****"
+        }
+
     def test_a_slice_read_gets_its_partition(self, package: WritePackage) -> None:
         module = package("""
             import fcon_sdk as fc

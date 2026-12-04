@@ -64,6 +64,11 @@ class TestFrames:
         with pytest.raises(ProtocolError, match="a frame's header must be a JSON object with a type"):
             read_frame(framed(header))
 
+    @pytest.mark.parametrize("header", [b"[" * 60_000, b'{"type": "end", "retry_after_s": NaN}'])
+    def test_a_header_too_deep_or_with_a_number_json_has_not_is_refused(self, header: bytes) -> None:
+        with pytest.raises(ProtocolError, match="a frame's header must be a JSON object with a type"):
+            read_frame(framed(header))
+
     def test_writing_a_header_over_its_cap_is_refused(self) -> None:
         with pytest.raises(ProtocolError, match="over the cap"):
             write_frame(io.BytesIO(), {"type": "log", "message": "x" * HEADER_CAP})
@@ -119,6 +124,36 @@ class TestCrossingBlocks:
 
         with pytest.raises(ProtocolError, match="the block has no _fcon_source_key column of texts"):
             decode_block(sink.getvalue().to_pybytes())
+
+
+    def test_a_column_of_a_type_the_hub_never_writes_is_refused_before_its_rows_are_read(self) -> None:
+        table = pa.table({"x": pa.nulls(3), "_fcon_source_key": ["1", "2", "3"], "_fcon_invalid": pa.nulls(3, pa.string())})
+
+        with pytest.raises(ProtocolError, match="the block's column x is null, a type the hub never sends"):
+            decode_block(arrow_stream(table))
+
+    def test_a_block_larger_than_its_cap_once_read_is_refused(self) -> None:
+        body = encode_block([CrossingRecord(str(n), {"note": "x" * 100}) for n in range(100)])
+
+        with pytest.raises(ProtocolError, match="the block holds more than 5000 bytes once read"):
+            decode_block(body, cap=5_000)
+
+    def test_a_json_column_that_does_not_read_back_is_refused(self) -> None:
+        field = pa.field("lines", pa.string(), metadata={b"fcon.json": b"1"})
+        table = pa.Table.from_arrays(
+            [pa.array(["{not json"]), pa.array(["1"]), pa.array([None], pa.string())],
+            schema=pa.schema([field, pa.field("_fcon_source_key", pa.string()), pa.field("_fcon_invalid", pa.string())]),
+        )
+
+        with pytest.raises(ProtocolError, match="the block's column lines does not read back"):
+            decode_block(arrow_stream(table))
+
+
+def arrow_stream(table: pa.Table) -> bytes:
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    return sink.getvalue().to_pybytes()
 
 
 class TestBlocksFromArrowTables:

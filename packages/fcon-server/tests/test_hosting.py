@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
+from typing import IO
 from uuid import UUID
 
 import pytest
@@ -103,8 +104,7 @@ def package(tmp_path: Path) -> Package:
 def host(package: Package) -> Iterator[HostProcess]:
     running = start_host([str(package.folder)])
     yield running
-    if running.stopped_for is None:
-        running.close()
+    running.close()
 
 
 def claimed_task(store: Store, tenant: Context, flow_id: UUID) -> ClaimedTask:
@@ -141,9 +141,9 @@ def stored(store: Store, tenant: Context, read: Read) -> list[dict[str, object]]
     with store.transaction(tenant) as tx:
         rows = tx.fetch_all(
             Data,
-            "SELECT b.data FROM fcon.record_block b JOIN fcon.version v"
-            " ON v.tenant_id = b.tenant_id AND v.id = b.version_id"
-            " WHERE b.tenant_id = %(tenant_id)s AND v.read_id = %(read_id)s AND b.kind = 'records' ORDER BY b.number",
+            "SELECT b.data FROM fcon.record_block b WHERE b.tenant_id = %(tenant_id)s AND b.kind = 'records'"
+            " AND b.version_id IN (SELECT v.id FROM fcon.version v"
+            " WHERE v.tenant_id = %(tenant_id)s AND v.read_id = %(read_id)s) ORDER BY b.number",
             {"read_id": read.read_id},
         )
     return [record.fields for row in rows for record in decode_records(row.data)]
@@ -222,6 +222,28 @@ class TestARealHost:
             "COVERAGE_RUN": "1",
             "PYTHONPATH": os.pathsep.join(["/pkg", "/lib"]),
         }
+
+    def test_the_host_does_not_start_in_the_workers_folder(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(source("raise fc.Fail(os.getcwd())"))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert ending.reason not in (os.getcwd(), str(package.folder))
+
+    def test_a_long_line_of_output_is_masked_before_it_is_cut(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        package.write(source(f'print("x" * 4090 + "{TOKEN}" + "y" * 100_000)'))
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+            host.close()
+
+        (said,) = [record.getMessage() for record in caplog.records if "said:" in record.getMessage()]
+        assert TOKEN[:6] not in said
+        assert len(said) < 4_200
 
     def test_a_retry_ends_passing_with_its_wait(
         self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
@@ -348,11 +370,11 @@ class ScriptedHost:
     """A host that sends frames written ahead, whatever it is told, and keeps what the supervisor sent it."""
 
     def __init__(self, *frames: tuple[dict[str, object], bytes], broken: bool = False) -> None:
-        self.incoming = io.BytesIO()
+        self.incoming: IO[bytes] = io.BytesIO()
         for header, body in frames:
             write_frame(self.incoming, header, body)
         self.incoming.seek(0)
-        self.outgoing: io.BytesIO = _BrokenPipe() if broken else io.BytesIO()
+        self.outgoing: IO[bytes] = _BrokenPipe() if broken else io.BytesIO()
         self.redactor = Redactor()
         self.stopped_for: StopReason | None = None
 
@@ -373,9 +395,8 @@ class _BrokenPipe(io.BytesIO):
 
 
 def block(*records: CrossingRecord, **header: object) -> tuple[dict[str, object], bytes]:
-    return {"type": "block", "cursor": 1, "deletes": [], "last": True, "read": len(records), "calls": 2} | header, (
-        encode_block(records)
-    )
+    fields: dict[str, object] = {"type": "block", "cursor": 1, "deletes": [], "last": True, "read": len(records)}
+    return fields | {"calls": 2} | header, encode_block(records)
 
 
 END: tuple[dict[str, object], bytes] = ({"type": "end", "outcome": "done", "complete": True, "calls": 1}, b"")
@@ -413,7 +434,9 @@ class TestAHostThatBreaksTheRules:
     ) -> None:
         host = ScriptedHost(block(CrossingRecord("3", {"order_id": 3, "amount": "thirty"})))
 
-        ending = run_read(host, claimed, ENGINE, read, package.request(), replace(CHECKS, fail_version=True), Customers())
+        ending = run_read(
+            host, claimed, ENGINE, read, package.request(), replace(CHECKS, fail_version=True), Customers()
+        )
 
         assert (ending.outcome, ending.reason) == (
             "lasting",
@@ -433,15 +456,44 @@ class TestAHostThatBreaksTheRules:
             "the source reported deletes; storing them from a read is not built yet",
         )
 
+    def test_set_aside_reasons_and_keys_are_masked_and_logged_once_per_block(
+        self, claimed: ClaimedTask, read: Read, package: Package, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        host = ScriptedHost(
+            block(
+                CrossingRecord(TOKEN, {"order_id": TOKEN, "amount": 1}, f"a dataset transform failed: {TOKEN}"),
+                CrossingRecord("3", {"order_id": 3, "amount": "thirty"}),
+            ),
+            END,
+        )
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert [(each.key, each.reason) for each in ending.set_aside][0] == ("****", "a dataset transform failed: ****")
+        assert TOKEN not in caplog.text
+        assert len([record for record in caplog.records if "set aside" in record.getMessage()]) == 2  # the block's, the end's
+
+    def test_calls_that_are_not_a_count_are_not_counted(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(block(calls=-5), ({"type": "end", "outcome": "done", "calls": True}, b""))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.calls == 0
+
     def test_a_log_line_is_masked_again_by_the_supervisor(
         self, claimed: ClaimedTask, read: Read, package: Package, caplog: pytest.LogCaptureFixture
     ) -> None:
-        host = ScriptedHost(({"type": "log", "level": "ERROR", "logger": "x", "message": f"raw {TOKEN}"}, b""), END)
+        host = ScriptedHost(
+            ({"type": "log", "level": "ERROR", "logger": f"x{TOKEN}", "message": f"raw {TOKEN}"}, b""), END
+        )
 
         with caplog.at_level(logging.INFO, logger="fcon.hosting"):
             run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
 
-        assert "x: raw ****" in caplog.text
+        assert "x****: raw ****" in caplog.text
         assert TOKEN not in caplog.text
 
     def test_a_forged_lookup_breaks_the_protocol(self, claimed: ClaimedTask, read: Read, package: Package) -> None:
@@ -460,6 +512,7 @@ class TestAHostThatBreaksTheRules:
             (({"type": "shell"}, b""), "the host sent shell"),
             (({"type": "block", "cursor": 1}, b"not arrow"), "the block is not Arrow IPC"),
             (({"type": "end", "outcome": "won"}, b""), "a task cannot end won"),
+            (({"type": "end", "outcome": "passing", "retry_after_s": 1e300}, b""), "a wait of 1e+300 seconds"),
             (({"type": "block"}, b"x" * 101), "a frame's body of 101 bytes is over the cap of 100"),
         ],
     )
