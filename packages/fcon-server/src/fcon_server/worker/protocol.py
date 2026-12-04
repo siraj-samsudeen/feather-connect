@@ -129,10 +129,25 @@ def encode_message(message: Message) -> bytes:
 def decode_message(line: bytes) -> Message:
     """The message one line of JSON holds.
 
-    Raises `ProtocolError` when the line is longer than `LONGEST_LINE`.
+    Raises `ProtocolError` when the line is longer than `LONGEST_LINE`, is not UTF-8 JSON, or is
+    not an object naming a known message with exactly that message's fields.
     """
     if len(line) > LONGEST_LINE:
         raise ProtocolError(f"a line of {len(line)} bytes is longer than {LONGEST_LINE}")
-    body = json.loads(line, object_hook=_untagged)
-    kind = _KINDS[body.pop("type")]
-    return kind(**body)
+    body = _parsed(line)
+    if not isinstance(body, dict) or body.get("type") not in _KINDS:
+        raise ProtocolError("the line is not an object naming a known message")
+    fields = cast(dict[str, object], body)
+    kind = _KINDS[str(fields.pop("type"))]
+    try:
+        return kind(**fields)
+    except TypeError as error:  # a field missing, or one the message does not have
+        raise ProtocolError(f"the {_NAMES[kind]} message's fields are not its own: {error}") from error
+
+
+def _parsed(line: bytes) -> object:
+    """The JSON value of the line, its tagged values decoded; `ProtocolError` when it is not UTF-8 JSON."""
+    try:
+        return json.loads(line, object_hook=_untagged)
+    except ValueError as error:  # ValueError covers bad JSON, UTF-8 and ISO 8601
+        raise ProtocolError(f"the line is not JSON as this protocol writes it: {error}") from error
