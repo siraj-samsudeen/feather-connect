@@ -97,3 +97,35 @@ def test_a_line_over_the_size_limit_is_refused():
 def test_a_line_that_is_not_a_known_message_is_refused(line: bytes):
     with pytest.raises(ProtocolError):
         decode_message(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b'{"type": "read", "dataset": 7, "slice_values": {}, "position": null, "block_size": 500}\n',
+        b'{"type": "read", "dataset": "orders", "slice_values": [], "position": null, "block_size": 500}\n',
+        b'{"type": "read", "dataset": "orders", "slice_values": {}, "position": null, "block_size": 0}\n',
+        b'{"type": "block", "records": "many", "cursor": null, "position": null}\n',
+        b'{"type": "block", "records": [1, 2], "cursor": null, "position": null}\n',
+        b'{"type": "done", "records": true}\n',
+        b'{"type": "done", "records": -1}\n',
+        b'{"type": "error", "error_class": "forever", "message": "no"}\n',
+        b'{"type": "error", "error_class": "passing", "message": null}\n',
+        b'{"type": "log", "message": ["a", "list"]}\n',
+    ],
+    ids=[
+        "dataset not text",
+        "slice values not an object",
+        "block size under one",
+        "records not a list",
+        "a record not an object",
+        "count a boolean",
+        "count under zero",
+        "unknown error class",
+        "error message not text",
+        "log message not text",
+    ],
+)
+def test_a_message_whose_field_has_the_wrong_type_is_refused(line: bytes):
+    with pytest.raises(ProtocolError):
+        decode_message(line)
