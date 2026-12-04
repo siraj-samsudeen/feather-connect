@@ -34,7 +34,7 @@ from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import Host, HostedCode, start_host
-from fcon_server.worker.reads import run_read
+from fcon_server.worker.reads import RunningTask, run_read
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
@@ -201,7 +201,7 @@ def test_a_read_writes_the_hosts_blocks_and_ends_done_with_its_count(
 ):
     claimed = claimed_read(store, tenant, recorded.package)
 
-    run_read(store, tenant, claimed, host, default_settings())
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -215,7 +215,7 @@ def test_a_read_whose_source_fails_is_cleaned_up_and_tried_again_or_failed_as_cl
 ):
     claimed = claimed_read(store, tenant, recorded.package, dataset)
 
-    run_read(store, tenant, claimed, host, default_settings())
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -230,7 +230,7 @@ def test_a_worker_that_lost_its_claim_writes_no_block(
     force_task(tenant, claimed.id, claim_token=new_id())  # another worker claimed it since
 
     with pytest.raises(LeaseLostError):
-        run_read(store, tenant, claimed, host, default_settings())
+        run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
     assert stored_ids(store, tenant, recorded.package) == []
 
@@ -241,7 +241,7 @@ def test_what_the_connector_logs_goes_to_the_workers_log(
     claimed = claimed_read(store, tenant, recorded.package, "chatty")
     caplog.set_level(logging.INFO, logger="fcon.worker")
 
-    run_read(store, tenant, claimed, host, default_settings())
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
     assert "reading 1 records" in caplog.text
 
@@ -263,7 +263,7 @@ def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
 ):
     claimed = claimed_read(store, tenant, recorded.package, dataset)
 
-    run_read(store, tenant, claimed, host, default_settings())
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -280,7 +280,7 @@ def test_a_read_given_up_writes_nothing_when_its_host_is_killed(
     given_up = threading.Event()
     given_up.set()  # the lease's renewals failed for 20 s, and the host was killed
 
-    run_read(store, tenant, claimed, host, default_settings(), given_up)
+    run_read(store, tenant, RunningTask(claimed, default_settings(), given_up), host)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})

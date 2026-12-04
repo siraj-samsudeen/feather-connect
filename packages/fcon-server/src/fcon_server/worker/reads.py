@@ -10,7 +10,8 @@ cleaned up, then the task tried again or failed, as the connector classed the er
 """
 
 import logging
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from typing import Any, cast
 from uuid import UUID
 
@@ -85,37 +86,41 @@ def _is_complete(partition: _Partition) -> bool:
 
 
 @dataclass(frozen=True)
-class _Fence:
-    """Renews the task's lease with its token inside a block's transaction: a lost claim rolls the block back."""
+class RunningTask:
+    """A claimed task as its thread runs it: its claim, the engine's settings, and whether its renewal gave it up."""
 
     claimed: ClaimedTask
     settings: Settings
+    given_up: threading.Event = field(default_factory=threading.Event)
 
-    def __call__(self, tx: Transaction) -> None:
+    def fence(self, tx: Transaction) -> None:
+        """Renews the task's lease with its token inside a block's transaction: a lost claim rolls the block back."""
         renew(tx, self.claimed, self.settings)
 
 
-def _answers_into(read: Read, host: Host, fence: _Fence) -> protocol.Done | protocol.Error:
+def _answers_into(read: Read, host: Host, task: RunningTask) -> protocol.Done | protocol.Error:
     """Writes each block the host answers into the read, and logs its log lines, until its `done` or `error`."""
     while True:
         answer = host.receive()
         if isinstance(answer, protocol.Block):
-            read.add_block(answer.records, answer.cursor, answer.position, fence=fence)
+            read.add_block(answer.records, answer.cursor, answer.position, fence=task.fence)
         elif isinstance(answer, protocol.Log):
-            log.info("task %s: %s", fence.claimed.id, answer.message)
+            log.info("task %s: %s", task.claimed.id, answer.message)
         elif isinstance(answer, protocol.Done | protocol.Error):
             return answer
         else:
             raise protocol.ProtocolError(f"a host does not answer {protocol.encode_message(answer).decode().strip()}")
 
 
-def run_read(store: Store, context: Context, claimed: ClaimedTask, host: Host, settings: Settings) -> None:
+def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> None:
     """Runs the claimed read task with the host, in the task's tenant (`context`), and ends it.
 
     A host that ends, or answers a line that is not a message, before its `done` or `error` has
-    crashed: the read is cleaned up and the task tried again. Raises `LeaseLostError` when the
-    task's claim is lost: nothing more is written.
+    crashed: the read is cleaned up and the task tried again, unless the task was `given_up` (its
+    lease lost, `renewal.py`), whose host is killed for it: then nothing more is written. Raises
+    `LeaseLostError` when a block finds the task's claim lost: that block is not written.
     """
+    claimed, settings = task.claimed, task.settings
     with store.transaction(context) as tx:
         partition = tx.fetch_one(
             _Partition, _PARTITION, {"partition_id": claimed.partition_id, "version": claimed.package_version}
@@ -128,8 +133,10 @@ def run_read(store: Store, context: Context, claimed: ClaimedTask, host: Host, s
     position = None if complete else partition.position
     host.send(protocol.Read(local_name, partition.values, position, BLOCK_SIZE))
     try:
-        answer = _answers_into(read, host, _Fence(claimed, settings))
+        answer = _answers_into(read, host, task)
     except (EOFError, protocol.ProtocolError) as err:
+        if task.given_up.is_set():
+            return
         log.warning("task %s: its package's host crashed: %s", claimed.id, err or "it ended")
         answer = protocol.Error("passing", CRASHED)
     if isinstance(answer, protocol.Error):
