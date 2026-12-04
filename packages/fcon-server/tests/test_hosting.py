@@ -8,6 +8,9 @@ open versions in a real Postgres, fenced by a claimed task's lease. A host that 
 import io
 import logging
 import os
+import subprocess
+import sys
+import tempfile
 import textwrap
 import threading
 import uuid
@@ -366,6 +369,19 @@ class TestCrashKinds:
         assert crash_of(status, stopped_for) == crash
 
 
+def test_a_host_that_stops_talking_but_runs_on_is_killed_when_its_end_is_awaited(tmp_path: Path) -> None:
+    pipe = subprocess.PIPE
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], stdin=pipe, stdout=pipe, stderr=pipe
+    )
+    host = HostProcess(process, tempfile.TemporaryDirectory(dir=tmp_path))
+
+    crash = host.ended(timeout_s=0.5)
+    host.close()
+
+    assert crash.caused_by_task
+
+
 class ScriptedHost:
     """A host that sends frames written ahead, whatever it is told, and keeps what the supervisor sent it."""
 
@@ -470,9 +486,14 @@ class TestAHostThatBreaksTheRules:
         with caplog.at_level(logging.INFO, logger="fcon.hosting"):
             ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
 
-        assert [(each.key, each.reason) for each in ending.set_aside][0] == ("****", "a dataset transform failed: ****")
+        assert next((each.key, each.reason) for each in ending.set_aside) == (
+            "****",
+            "a dataset transform failed: ****",
+        )
         assert TOKEN not in caplog.text
-        assert len([record for record in caplog.records if "set aside" in record.getMessage()]) == 2  # the block's, the end's
+        assert (
+            len([record for record in caplog.records if "aside" in record.getMessage()]) == 2
+        )  # the block's, the end's
 
     def test_calls_that_are_not_a_count_are_not_counted(
         self, claimed: ClaimedTask, read: Read, package: Package
@@ -512,7 +533,10 @@ class TestAHostThatBreaksTheRules:
             (({"type": "shell"}, b""), "the host sent shell"),
             (({"type": "block", "cursor": 1}, b"not arrow"), "the block is not Arrow IPC"),
             (({"type": "end", "outcome": "won"}, b""), "a task cannot end won"),
-            (({"type": "end", "outcome": "passing", "retry_after_s": 1e300}, b""), "a wait of 1e+300 seconds"),
+            (
+                ({"type": "end", "outcome": "passing", "retry_after_s": 1e300}, b""),
+                "a wait of 1e+300 seconds is not one a task can ask for",
+            ),
             (({"type": "block"}, b"x" * 101), "a frame's body of 101 bytes is over the cap of 100"),
         ],
     )

@@ -13,6 +13,7 @@ import io
 import struct
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from typing import Any
 
 import pyarrow as pa
 import pytest
@@ -125,9 +126,10 @@ class TestCrossingBlocks:
         with pytest.raises(ProtocolError, match="the block has no _fcon_source_key column of texts"):
             decode_block(sink.getvalue().to_pybytes())
 
-
     def test_a_column_of_a_type_the_hub_never_writes_is_refused_before_its_rows_are_read(self) -> None:
-        table = pa.table({"x": pa.nulls(3), "_fcon_source_key": ["1", "2", "3"], "_fcon_invalid": pa.nulls(3, pa.string())})
+        table = pa.table(
+            {"x": pa.nulls(3), "_fcon_source_key": ["1", "2", "3"], "_fcon_invalid": pa.nulls(3, pa.string())}
+        )
 
         with pytest.raises(ProtocolError, match="the block's column x is null, a type the hub never sends"):
             decode_block(arrow_stream(table))
@@ -142,14 +144,16 @@ class TestCrossingBlocks:
         field = pa.field("lines", pa.string(), metadata={b"fcon.json": b"1"})
         table = pa.Table.from_arrays(
             [pa.array(["{not json"]), pa.array(["1"]), pa.array([None], pa.string())],
-            schema=pa.schema([field, pa.field("_fcon_source_key", pa.string()), pa.field("_fcon_invalid", pa.string())]),
+            schema=pa.schema(
+                [field, pa.field("_fcon_source_key", pa.string()), pa.field("_fcon_invalid", pa.string())]
+            ),
         )
 
         with pytest.raises(ProtocolError, match="the block's column lines does not read back"):
             decode_block(arrow_stream(table))
 
 
-def arrow_stream(table: pa.Table) -> bytes:
+def arrow_stream(table: Any) -> bytes:
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, table.schema) as writer:
         writer.write_table(table)

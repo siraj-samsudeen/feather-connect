@@ -83,11 +83,16 @@ def _length(stream: IO[bytes], what: str, cap: int) -> int:
     return _checked_length(what, length, cap)
 
 
+def _refuse_constant(name: str) -> object:
+    """Refuses NaN and the infinities, which Python's JSON reader takes and no other side writes."""
+    raise ValueError(name)
+
+
 def _header(spelled: bytes) -> dict[str, JsonValue]:
     """A header read back; raises `ProtocolError` for one that is not a JSON object with a text `type`."""
     try:
-        header = json.loads(spelled)
-    except ValueError:  # not UTF-8, or not JSON
+        header = json.loads(spelled, parse_constant=_refuse_constant)
+    except ValueError, RecursionError:  # not UTF-8, not JSON, NaN or infinity, or nested past Python's limit
         header = None
     if not isinstance(header, dict) or not isinstance(cast(dict[str, object], header).get("type"), str):
         raise ProtocolError("a frame's header must be a JSON object with a type")

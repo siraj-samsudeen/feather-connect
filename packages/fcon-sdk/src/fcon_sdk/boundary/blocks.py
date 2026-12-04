@@ -18,10 +18,20 @@ from typing import Any
 import pyarrow as pa
 
 from fcon_sdk.boundary.columns import column, refuse_hub_names, value_of
-from fcon_sdk.boundary.frames import ProtocolError
+from fcon_sdk.boundary.frames import BLOCK_CAP, ProtocolError
 
 SOURCE_KEY = "_fcon_source_key"
 INVALID = "_fcon_invalid"
+DECODED_CAP = 4 * BLOCK_CAP  # bytes a block may hold once read: room for typed columns, not for a compression bomb
+_SENT_TYPES = (  # what `columns.column` writes; a block with any other type was not written by a host
+    pa.types.is_boolean,
+    pa.types.is_integer,
+    pa.types.is_floating,
+    pa.types.is_string,
+    pa.types.is_decimal,
+    pa.types.is_timestamp,
+    pa.types.is_date,
+)
 
 
 @dataclass(frozen=True)
@@ -55,10 +65,28 @@ def encode_block(records: Sequence[CrossingRecord]) -> bytes:
     return sink.getvalue().to_pybytes()
 
 
-def _table(data: bytes) -> Any:
-    """The block's table, read and fully validated; raises `ProtocolError` for one that is not Arrow IPC."""
+def _refuse_unsent_types(schema: Any) -> None:
+    """Raises `ProtocolError` for a column of a type no host writes, such as null, whose rows cost nothing to claim."""
+    for field in schema:
+        if not any(is_type(field.type) for is_type in _SENT_TYPES):
+            raise ProtocolError(f"the block's column {field.name} is {field.type}, a type the hub never sends")
+
+
+def _table(data: bytes, cap: int) -> Any:
+    """The block's table, read batch by batch up to `cap` bytes and fully validated.
+
+    Raises `ProtocolError` for one that is not Arrow IPC, has a type no host writes, or holds
+    more than `cap` bytes once read.
+    """
     try:
-        table = pa.ipc.open_stream(pa.py_buffer(data)).read_all()
+        reader = pa.ipc.open_stream(pa.py_buffer(data))
+        _refuse_unsent_types(reader.schema)
+        batches: list[Any] = []
+        for batch in reader:
+            batches.append(batch)
+            if sum(each.nbytes for each in batches) > cap:
+                raise ProtocolError(f"the block holds more than {cap} bytes once read")
+        table = pa.Table.from_batches(batches, reader.schema)
         table.validate(full=True)
     except pa.ArrowException as err:
         raise ProtocolError("the block is not Arrow IPC") from err
@@ -69,19 +97,28 @@ def _table(data: bytes) -> Any:
     return table
 
 
-def decode_block(data: bytes) -> list[CrossingRecord]:
+def _value(field: Any, value: Any) -> Any:
+    """A column's value as it went in; raises `ProtocolError` for JSON text that does not read back."""
+    try:
+        return value_of(field, value)
+    except (ValueError, TypeError, RecursionError) as err:
+        raise ProtocolError(f"the block's column {field.name} does not read back") from err
+
+
+def decode_block(data: bytes, cap: int = DECODED_CAP) -> list[CrossingRecord]:
     """The records of a crossing block, as they went in; none for an empty body.
 
-    Raises `ProtocolError` for a body that is not Arrow IPC or lacks the hub's columns.
+    Raises `ProtocolError` for a body that is not Arrow IPC, lacks the hub's columns, has a type
+    no host writes, holds more than `cap` bytes once read, or has JSON text that does not read back.
     """
     if not data:
         return []
-    table = _table(data)
+    table = _table(data, cap)
     fields = {field.name: field for field in table.schema if field.name not in (SOURCE_KEY, INVALID)}
     return [
         CrossingRecord(
             source_key=row[SOURCE_KEY],
-            record={name: value_of(field, row[name]) for name, field in fields.items()},
+            record={name: _value(field, row[name]) for name, field in fields.items()},
             invalid=row[INVALID],
         )
         for row in table.to_pylist()

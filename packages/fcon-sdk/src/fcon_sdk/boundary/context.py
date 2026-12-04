@@ -120,6 +120,12 @@ class HostContext:
         self._looked_up.clear()
 
 
+def masked_record(redactor: Redactor, crossing: CrossingRecord) -> CrossingRecord:
+    """A crossing record with every secret value masked: its fields, its source key and its reason."""
+    invalid = None if crossing.invalid is None else redactor.text(crossing.invalid)
+    return CrossingRecord(redactor.text(crossing.source_key), masked(redactor, crossing.record), invalid)
+
+
 def masked(redactor: Redactor, mapping: Mapping[str, object]) -> dict[str, object]:
     """The mapping with every secret value in it masked (#49 round 1: never in a log, an error or a payload)."""
     return {key: redactor.value(value) for key, value in mapping.items()}

@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ _log = logging.getLogger("fcon.hosting")
 # What a Python process needs to start and find its files; nothing that holds a secret or an address.
 _KEPT = frozenset({"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "HOME"})
 _LONGEST_LINE = 4_096  # characters of one line of the host's output that are logged
+_NEWLINE = b"\n"
 
 
 def host_environment(parent: Mapping[str, str], package_paths: Sequence[str]) -> dict[str, str]:
@@ -65,8 +67,9 @@ def crash_of(exit_status: int, stopped_for: StopReason | None) -> Crash:
 class HostProcess:
     """A running host: its frames' streams, its output logged masked, and how it was stopped, when it was."""
 
-    def __init__(self, process: subprocess.Popen[bytes]) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], folder: tempfile.TemporaryDirectory[str]) -> None:
         self._process = process
+        self._folder = folder
         self.stopped_for: StopReason | None = None
         # Every secret the host was ever handed: its output is read on a thread of its own, so a line
         # printed during one task may be logged after it ended (found by the masking test).
@@ -79,10 +82,18 @@ class HostProcess:
         self._output.start()
 
     def _log_output(self, stream: IO[bytes]) -> None:
-        """Logs each line the host writes to its standard error, masked, cut at `_LONGEST_LINE` characters."""
-        for line in stream:
-            text = line.decode(errors="replace").rstrip()[:_LONGEST_LINE]
-            _log.warning("package host %d said: %s", self._process.pid, self.redactor.text(text))
+        """Logs each line the host writes to its standard error, masked, then cut at `_LONGEST_LINE` characters.
+
+        A line is read at most twice that long, so a secret that starts in the logged part is
+        masked whole (a secret is shorter than a line); the rest of a longer line is skipped, so a
+        host can't fill the supervisor's memory with one endless line.
+        """
+        while line := stream.readline(2 * _LONGEST_LINE):
+            if not line.endswith(_NEWLINE):
+                while (rest := stream.readline(_LONGEST_LINE)) and not rest.endswith(_NEWLINE):
+                    pass
+            text = self.redactor.text(line.decode(errors="replace")).rstrip()[:_LONGEST_LINE]
+            _log.warning("package host %d said: %s", self._process.pid, text)
 
     def stop(self, why: StopReason) -> None:
         """Kills the host and remembers why, so its end is classed as the supervisor's doing or the task's."""
@@ -93,9 +104,14 @@ class HostProcess:
     def ended(self, timeout_s: float = 10.0) -> Crash:
         """Waits for the host to end, then classes its end.
 
-        Raises `subprocess.TimeoutExpired` when it is still running after `timeout_s`.
+        A host still running after `timeout_s` is killed: it has stopped talking, so its end is
+        the task's doing.
         """
-        exit_status = self._process.wait(timeout_s)
+        try:
+            exit_status = self._process.wait(timeout_s)
+        except subprocess.TimeoutExpired:  # it said it crashed, or closed its output, yet runs on
+            self._process.kill()
+            exit_status = self._process.wait()
         self._output.join(timeout_s)
         return crash_of(exit_status, self.stopped_for)
 
@@ -109,15 +125,23 @@ class HostProcess:
         self._output.join()
         self.incoming.close()
         self._errors.close()
+        self._folder.cleanup()
 
 
 def start_host(package_paths: Sequence[str], parent: Mapping[str, str] | None = None) -> HostProcess:
-    """Starts a package host (`python -m fcon_sdk.boundary`) on the worker's own Python, with pipes for its frames and output."""
+    """Starts a package host (`python -m fcon_sdk.boundary`) on the worker's own Python, in an empty folder of its own.
+
+    The environment is the only isolation this gives: the host runs as the worker's own user, so
+    keeping it from the worker's files and processes needs a user or container of its own, which
+    the deployment provides (#45).
+    """
+    folder = tempfile.TemporaryDirectory(prefix="fcon-host-")  # removed by `close`, once the host has ended
     process = subprocess.Popen(  # this Python, a fixed module: no input from a package or a person
         [sys.executable, "-m", "fcon_sdk.boundary"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=host_environment(os.environ if parent is None else parent, package_paths),
+        env=host_environment(os.environ if parent is None else parent, [os.path.abspath(p) for p in package_paths]),
+        cwd=folder.name,  # an empty folder, not the worker's, whose .env holds the server's secrets in development
     )
-    return HostProcess(process)
+    return HostProcess(process, folder)

@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import IO, cast
 
 from fcon_sdk.boundary.blocks import CrossingRecord, encode_block
-from fcon_sdk.boundary.context import HostContext, Wire, masked
+from fcon_sdk.boundary.context import HostContext, Wire, masked_record
 from fcon_sdk.boundary.frames import BLOCK_CAP, ProtocolError, read_frame
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Block, Fail, Record, Retry, SourceChange
@@ -107,9 +107,7 @@ def _block_body(dataset: Dataset, block: Block, ctx: HostContext, redactor: Reda
     Raises `Fail` for a body over the cap, naming the fix.
     """
     crossing = [each for record in block.records if (each := _crossing(dataset, record, ctx)) is not None]
-    return encode_block(
-        [CrossingRecord(each.source_key, masked(redactor, each.record), each.invalid) for each in crossing]
-    )
+    return encode_block([masked_record(redactor, each) for each in crossing])
 
 
 def _read(task: ReadTask, dataset: Dataset, ctx: HostContext, wire: Wire) -> dict[str, object] | None:

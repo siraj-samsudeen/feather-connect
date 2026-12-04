@@ -56,6 +56,8 @@ def refuse_hub_names(names: list[str]) -> None:
 
 def column(name: str, values: list[Any]) -> tuple[Any, Any]:
     """One field's Arrow field and array: typed when its values share one simple type, else JSON text marked so."""
+    if all(value is None for value in values):  # typed as text, never as Arrow's null type, which a reader refuses
+        return pa.field(name, pa.string()), pa.array(values, pa.string())
     if _is_typed(values):
         array = pa.array(values)
         return pa.field(name, array.type), array

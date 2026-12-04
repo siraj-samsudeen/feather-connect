@@ -17,14 +17,14 @@ from datetime import timedelta
 from typing import IO, Literal, Protocol, cast
 
 from fcon_sdk.boundary.blocks import CrossingRecord, decode_block, encode_block
-from fcon_sdk.boundary.context import masked
+from fcon_sdk.boundary.context import masked_record
 from fcon_sdk.boundary.frames import BLOCK_CAP, Frame, ProtocolError, StreamEndedError, read_frame, write_frame
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.core.keys import record_key
 from fcon_sdk.core.partitions import slice_values
 from fcon_sdk.core.shape import Shape, invalid_reasons
 from fcon_sdk.engine.results import SetAside
-from fcon_sdk.values import JsonValue
+from fcon_sdk.values import JsonValue, is_count
 from fcon_server.data.reading import Read
 from fcon_server.data.versions import Dataset
 from fcon_server.engine.claims import ClaimedTask
@@ -38,6 +38,12 @@ type Outcome = Literal["done", "cancelled", "passing", "lasting", "lease_lost", 
 
 _log = logging.getLogger("fcon.hosting")
 _OUTCOMES = frozenset({"done", "cancelled", "passing", "lasting"})
+_LONGEST_WAIT_S = 366 * 24 * 3600  # a wait a host may ask for: a year; the engine caps it far lower anyway
+
+
+def _count(value: JsonValue) -> int:
+    """A count of calls the host reported; anything but a whole number of 0 or more counts nothing."""
+    return value if is_count(value, 0) else 0  # type: ignore[return-value]
 
 
 class Host(Protocol):
@@ -143,8 +149,9 @@ def _checked(
 class _Session:
     """The supervisor's half of one read task: its host, its read, its claim, and what it has done so far."""
 
-    def __init__(self, host: Host, read: Read, claimed: ClaimedTask, engine: Settings) -> None:
+    def __init__(self, host: Host, read: Read, claimed: ClaimedTask, engine: Settings, block_cap: int) -> None:
         self.host = host
+        self.block_cap = block_cap
         self.read = read
         self.claimed = claimed
         self.engine = engine
@@ -153,7 +160,7 @@ class _Session:
 
     def send(self, kind: str, body: bytes = b"", /, **fields: object) -> None:
         """Sends the host one frame."""
-        write_frame(self.host.outgoing, {"type": kind, **fields}, body)
+        write_frame(self.host.outgoing, {"type": kind, **fields}, body, self.block_cap)
 
     def write_block(self, dataset: Dataset, checks: DatasetChecks, frame: Frame) -> None:
         """Checks a block again and writes what passes, fenced by the task's lease; answers the host with the cancel flag.
@@ -163,10 +170,7 @@ class _Session:
         """
         if frame.header.get("deletes"):
             raise _Lasting("the source reported deletes; storing them from a read is not built yet")
-        records = [
-            CrossingRecord(each.source_key, masked(self.redactor, each.record), each.invalid)
-            for each in decode_block(frame.body)
-        ]
+        records = [masked_record(self.redactor, each) for each in decode_block(frame.body)]
         passing, set_aside = _checked(dataset, checks, records)
         cancel: list[bool] = []
 
@@ -175,14 +179,20 @@ class _Session:
 
         cursor = frame.header.get("cursor")
         self.read.add_block(passing, cursor, cursor, fence)
-        for each in set_aside:
-            _log.warning("task %s set a record aside: key %s, %s", self.claimed.id, each.key, each.reason)
-        calls = frame.header.get("calls")
+        if set_aside:  # one line per block, so a source whose every record misfits can't flood the log
+            first = set_aside[0]
+            _log.warning(
+                "task %s set %d records aside in a block; the first: key %s, %s",
+                self.claimed.id,
+                len(set_aside),
+                first.key,
+                first.reason,
+            )
         self.done = replace(
             self.done,
             blocks=self.done.blocks + 1,
             records=self.done.records + len(passing),
-            calls=self.done.calls + (calls if isinstance(calls, int) else 0),
+            calls=self.done.calls + _count(frame.header.get("calls")),
             set_aside=self.done.set_aside + tuple(set_aside),
         )
         self.send("ack", cancel=cancel[0])
@@ -193,7 +203,10 @@ class _Session:
         if not isinstance(name, str) or not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
             raise ProtocolError("a lookup must name a dataset and give keys as texts")
         found = lookups.records(name, cast(list[str], keys))
-        self.send("lookup_result", encode_block([CrossingRecord(key, record) for key, record in found.items()]))
+        answer = encode_block([CrossingRecord(key, record) for key, record in found.items()])
+        if len(answer) > self.block_cap:
+            raise _Lasting(f"the answer to a lookup of {name} is over the block cap of {self.block_cap} bytes")
+        self.send("lookup_result", answer)
 
     def log(self, frame: Frame) -> None:
         """Logs a line the package logged, masked again: package code can bypass the host's own masking."""
@@ -202,7 +215,7 @@ class _Session:
             level,
             "task %s, %s: %s",
             self.claimed.id,
-            frame.header.get("logger"),
+            self.redactor.text(str(frame.header.get("logger"))),
             self.redactor.text(str(frame.header.get("message"))),
         )
 
@@ -211,15 +224,16 @@ class _Session:
         outcome, wait = frame.header.get("outcome"), frame.header.get("retry_after_s")
         if outcome not in _OUTCOMES:
             raise ProtocolError(f"a task cannot end {outcome}")
+        if wait is not None and not (isinstance(wait, int | float) and 0 <= wait <= _LONGEST_WAIT_S):
+            raise ProtocolError(f"a wait of {wait} seconds is not one a task can ask for")
         reason = frame.header.get("reason")
-        calls = frame.header.get("calls")
         return replace(
             self.done,
             outcome=cast(Outcome, outcome),
             reason=None if reason is None else self.redactor.text(str(reason)),
-            retry_after=timedelta(seconds=wait) if isinstance(wait, int | float) else None,
+            retry_after=None if wait is None else timedelta(seconds=wait),
             complete=frame.header.get("complete") is True,
-            calls=self.done.calls + (calls if isinstance(calls, int) else 0),
+            calls=self.done.calls + _count(frame.header.get("calls")),
         )
 
 
@@ -268,7 +282,7 @@ def run_read(  # noqa: PLR0913  # what one read task needs: the host, the claim,
     broke the protocol is stopped. Raises what writing a block raises otherwise (such as another
     read holding a slice); the host is then waiting for an answer, so the caller stops it.
     """
-    session = _Session(host, read, claimed, engine)
+    session = _Session(host, read, claimed, engine, request.block_cap)
     session.redactor = Redactor(request.secrets.values())
     host.redactor = host.redactor.joined(request.secrets.values())
     try:

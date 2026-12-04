@@ -156,13 +156,18 @@ The package host is untrusted code (`security-baseline`); this change is where i
 - **Package code reading the database or the server's secrets** (R2.17): the host's environment
   holds no `FCON_*` variable and no database address; tested by a host task that reads its own
   environment.
+- **What the environment does not cover:** the host runs as the worker's own user, so it could
+  read the worker's files or, on Linux, its process's environment. It starts in an empty folder
+  of its own (so not beside a development `.env`), but real separation from the worker needs a
+  user or a container of its own: the deployment's and #45's (review round 1).
 - **Package code reading another package's secrets:** only the task's connector's declared
   secrets are sent, chosen from the catalog; tested with two connectors.
 - **A secret in a log, an error or a stored record:** stripped in both processes; tested with a
   connector that logs, raises and returns its secret.
-- **A hostile host attacking the supervisor:** no unpickling; caps checked before reading;
-  frames validated by type; a protocol break is lasting and stops the host. Tested with forged
-  frames.
+- **A hostile host attacking the supervisor:** no unpickling; caps checked before reading, and a
+  block's size checked again batch by batch as it is read; only the column types a host writes;
+  NaN, infinities and over-deep JSON refused; frames validated by type; a protocol break is
+  lasting and stops the host; its output read in bounded lines. Tested with forged frames.
 - **A host storing records of another shape or key:** the supervisor's second shape check and
   key-unchanged check; tested with a host that skips its own checks.
 - **A zombie supervisor writing a block after losing its lease:** decision 6; tested with a

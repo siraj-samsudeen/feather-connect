@@ -49,3 +49,11 @@ fenced writes run against a real Postgres, marked as needing the database (conve
 
 - [x] 6.1 `docs/architecture.md`: the host and the supervisor, and what crosses between them
 - [x] 6.2 Scope notes on #53: what #45, #36, #46 and build 6 take from here
+
+## R1. Review round 1 (Sonnet, 4-Dec-2026)
+
+- [x] R1.1 Level 1: a set-aside reason and a source key are masked on both sides (a transform's error held the secret)
+- [x] R1.2 A block is refused for a column type no host writes, and for more than its decoded cap, batch by batch; an all-null field is written as text, never Arrow's null type
+- [x] R1.3 A header with NaN, infinity or JSON nested past Python's limit, and JSON text that does not read back, are protocol breaks; a wait over a year is refused; calls count only as a whole number of 0 or more
+- [x] R1.4 The host's output is read in bounded lines, masked before it is cut; one set-aside log line per block; a log frame's logger name masked; a lookup's answer over the block cap ends the task lasting
+- [x] R1.5 The host starts in an empty folder of its own; a host that stops talking but runs on is killed when its end is awaited; the Threats section says what the environment does not cover
