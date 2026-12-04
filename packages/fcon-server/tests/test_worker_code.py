@@ -1,0 +1,54 @@
+"""Whether a package folder's code is the version the catalog recorded (running-work, "Only matching code is hosted").
+
+The worker reads the code's definitions in a process of its own, with a host's environment, so
+package code never runs beside the database address (ADR 0031), and compares their checksum with
+the one the catalog recorded.
+"""
+
+import secrets
+import sys
+from pathlib import Path
+
+import pytest
+
+from fcon_sdk import import_declarations
+from fcon_sdk.catalog import catalog_definitions
+from fcon_server.catalog.definitions import read_definitions
+from fcon_server.worker.code import code_checksum
+
+DATASETS = """
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+orders = fc.Dataset("orders", source=MemorySource([{"id": 1}], key="id"), key="id", change=fc.Full())
+flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+"""
+
+
+def write_package(folder: Path, code: str = DATASETS) -> tuple[Path, str]:
+    """A package of a name of its own under `folder`: its `src` folder and its module's name."""
+    module = f"orders_{secrets.token_hex(3)}"
+    source = folder / "src"
+    (source / module).mkdir(parents=True)
+    (source / module / "__init__.py").write_text('"""A test package."""\n', encoding="utf-8")
+    (source / module / "datasets.py").write_text(code, encoding="utf-8")
+    return source, module
+
+
+def checksum_in_this_process(source: Path, module: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The checksum `fcon catalog record` gives the definitions the flow library writes for the package."""
+    monkeypatch.syspath_prepend(str(source))
+    try:
+        definitions = catalog_definitions(import_declarations(module), package="orders", version="1.0")
+    finally:
+        for name in [each for each in sys.modules if each.startswith(module)]:
+            del sys.modules[name]
+    return read_definitions(definitions).checksum
+
+
+def test_the_codes_checksum_is_the_one_recording_its_definitions_gives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    source, module = write_package(tmp_path)
+
+    found = code_checksum(source, module, package="orders", version="1.0")
+
+    assert found == checksum_in_this_process(source, module, monkeypatch)
