@@ -29,6 +29,8 @@ from fcon_server.worker.hosts import Host
 
 log = logging.getLogger("fcon.worker")
 
+CRASHED = "its package crashed"  # a read's attempt whose host ended, or broke the protocol, before its answer
+
 
 @dataclass(frozen=True)
 class _Partition:
@@ -110,8 +112,9 @@ def _answers_into(read: Read, host: Host, fence: _Fence) -> protocol.Done | prot
 def run_read(store: Store, context: Context, claimed: ClaimedTask, host: Host, settings: Settings) -> None:
     """Runs the claimed read task with the host, in the task's tenant (`context`), and ends it.
 
-    Raises `LeaseLostError` when the task's claim is lost (nothing more is written), `EOFError`
-    when the host ends, and `ProtocolError` for a line from it that is not a message.
+    A host that ends, or answers a line that is not a message, before its `done` or `error` has
+    crashed: the read is cleaned up and the task tried again. Raises `LeaseLostError` when the
+    task's claim is lost: nothing more is written.
     """
     with store.transaction(context) as tx:
         partition = tx.fetch_one(
@@ -124,7 +127,11 @@ def run_read(store: Store, context: Context, claimed: ClaimedTask, host: Host, s
     local_name = partition.dataset_name.removeprefix(f"{partition.package}.")
     position = None if complete else partition.position
     host.send(protocol.Read(local_name, partition.values, position, BLOCK_SIZE))
-    answer = _answers_into(read, host, _Fence(claimed, settings))
+    try:
+        answer = _answers_into(read, host, _Fence(claimed, settings))
+    except (EOFError, protocol.ProtocolError) as err:
+        log.warning("task %s: its package's host crashed: %s", claimed.id, err or "it ended")
+        answer = protocol.Error("passing", CRASHED)
     if isinstance(answer, protocol.Error):
         read.clean_up()
     with store.transaction(context) as tx:

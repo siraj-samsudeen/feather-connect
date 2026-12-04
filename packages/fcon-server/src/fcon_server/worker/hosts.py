@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
@@ -81,8 +82,9 @@ class Host:
 
     def close(self) -> None:
         """Closes the pipes to and from the host, once it has ended."""
-        for pipe in (self._stdin, self._stdout):
-            pipe.close()
+        with suppress(OSError):  # a host that ended early leaves what was last sent to it unflushed
+            self._stdin.close()
+        self._stdout.close()
 
     def exit_code(self) -> int | None:
         """The host's exit code once it has ended, else None."""

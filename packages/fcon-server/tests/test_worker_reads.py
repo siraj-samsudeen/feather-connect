@@ -33,7 +33,6 @@ from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import Host, HostedCode, start_host
-from fcon_server.worker.protocol import ProtocolError
 from fcon_server.worker.reads import run_read
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
@@ -246,15 +245,6 @@ def test_what_the_connector_logs_goes_to_the_workers_log(
     assert "reading 1 records" in caplog.text
 
 
-def test_a_host_that_answers_what_only_a_supervisor_sends_breaks_the_protocol(
-    store: Store, tenant: Context, recorded: Recorded, host: Host
-):
-    claimed = claimed_read(store, tenant, recorded.package, "rude")
-
-    with pytest.raises(ProtocolError, match="stop"):
-        run_read(store, tenant, claimed, host, default_settings())
-
-
 @dataclass(frozen=True)
 class Attempt:
     outcome: str
@@ -266,10 +256,11 @@ _ATTEMPTS = """
 """
 
 
+@pytest.mark.parametrize("dataset", ["crashing", "rude"])  # ends its process; breaks the protocol
 def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
-    store: Store, tenant: Context, recorded: Recorded, host: Host
+    store: Store, tenant: Context, recorded: Recorded, host: Host, dataset: str
 ):
-    claimed = claimed_read(store, tenant, recorded.package, "crashing")
+    claimed = claimed_read(store, tenant, recorded.package, dataset)
 
     run_read(store, tenant, claimed, host, default_settings())
 
@@ -278,4 +269,4 @@ def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
         attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
     assert ended == Ended("queued", None)
     assert attempts == [Attempt("retried", "its package crashed")]
-    assert stored_ids(store, tenant, recorded.package, "crashing") == []
+    assert stored_ids(store, tenant, recorded.package, dataset) == []
