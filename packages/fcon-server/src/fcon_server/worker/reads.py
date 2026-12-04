@@ -6,7 +6,7 @@ From it come the dataset's definition at the task's package version and the slic
 position. The host reads the source; each block it answers is written by `Read.add_block` in a
 transaction fenced by the task's token, so a worker that lost its claim writes nothing. At `done`
 the read's counts go on the task in the transaction that finishes it; at `error` the read is
-cleaned up and the task tried again or failed, as the connector classed the error.
+cleaned up, then the task tried again or failed, as the connector classed the error.
 """
 
 from dataclasses import dataclass
@@ -17,7 +17,7 @@ from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_sdk.values import JsonValue
 from fcon_server.data.reading import BLOCK_SIZE, Read, start_read
 from fcon_server.data.versions import Dataset
-from fcon_server.engine.attempts import finish_read
+from fcon_server.engine.attempts import LastingError, PassingError, fail, finish_read, retry
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.leases import renew
 from fcon_server.engine.settings import Settings
@@ -90,13 +90,13 @@ class _Fence:
         renew(tx, self.claimed, self.settings)
 
 
-def _answers_into(read: Read, host: Host, fence: _Fence) -> protocol.Done:
-    """Writes each block the host answers into the read, until its `done`."""
+def _answers_into(read: Read, host: Host, fence: _Fence) -> protocol.Done | protocol.Error:
+    """Writes each block the host answers into the read, until its `done` or `error`."""
     while True:
         answer = host.receive()
         if isinstance(answer, protocol.Block):
             read.add_block(answer.records, answer.cursor, answer.position, fence=fence)
-        elif isinstance(answer, protocol.Done):
+        elif isinstance(answer, protocol.Done | protocol.Error):
             return answer
 
 
@@ -117,6 +117,13 @@ def run_read(store: Store, context: Context, claimed: ClaimedTask, host: Host, s
     local_name = partition.dataset_name.removeprefix(f"{partition.package}.")
     position = None if complete else partition.position
     host.send(protocol.Read(local_name, partition.values, position, BLOCK_SIZE))
-    _answers_into(read, host, _Fence(claimed, settings))
+    answer = _answers_into(read, host, _Fence(claimed, settings))
+    if isinstance(answer, protocol.Error):
+        read.clean_up()
     with store.transaction(context) as tx:
-        finish_read(tx, claimed, read.counts())
+        if isinstance(answer, protocol.Done):
+            finish_read(tx, claimed, read.counts())
+        elif answer.error_class == "passing":
+            retry(tx, claimed, settings, PassingError(answer.message))
+        else:
+            fail(tx, claimed, LastingError(answer.message))
