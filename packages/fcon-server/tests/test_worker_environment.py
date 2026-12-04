@@ -26,3 +26,9 @@ def test_elsewhere_a_host_gets_only_what_python_needs_to_start():
     environment = host_environment(worker, PACKAGE, is_windows=False)
 
     assert environment.keys() == {"PATH", "HOME", "LANG", "PYTHONPATH"}
+
+
+def test_an_allowed_variable_the_worker_lacks_is_left_out():
+    environment = host_environment({"PATH": "/usr/bin"}, PACKAGE, is_windows=False)
+
+    assert environment.keys() == {"PATH", "PYTHONPATH"}
