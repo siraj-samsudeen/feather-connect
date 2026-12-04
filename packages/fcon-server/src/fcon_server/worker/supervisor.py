@@ -7,13 +7,15 @@ event a stop signal sets, and marks the row stopped. Claiming tasks and starting
 
 import logging
 import threading
+from dataclasses import dataclass
 from importlib.metadata import version
 from uuid import UUID
 
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
-from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
+from fcon_server.worker.heartbeats import beat, start_worker, stop_worker
+from fcon_server.worker.hosts import HostedCode
 
 log = logging.getLogger("fcon.worker")
 
@@ -22,6 +24,13 @@ BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the
 # On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
 # stop signal's handler, which sets `stop`, would never run: the main thread waits in slices.
 STOP_CHECK_S = 0.5
+
+
+@dataclass(frozen=True)
+class WorkerSettings:
+    """How a worker runs: its heartbeat's period."""
+
+    beat_every_s: float = BEAT_EVERY_S
 
 
 def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading.Event, beat_every_s: float) -> None:
@@ -40,17 +49,20 @@ def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading
 def run_worker(
     store: Store,
     context: Context,
-    hosted: tuple[Hosted, ...],
+    code: tuple[HostedCode, ...],
     stop: threading.Event,
-    beat_every_s: float = BEAT_EVERY_S,
+    settings: WorkerSettings = WorkerSettings(),  # frozen, so one shared default is safe
 ) -> None:
-    """Runs a worker hosting the `hosted` package versions until `stop` is set, heard from every `beat_every_s`.
+    """Runs a worker hosting the package versions whose `code` it is given until `stop` is set.
 
     Once stopped, its row says so, and the list of workers leaves it out.
     """
-    worker_id = start_worker(store, context, CODE_VERSION, hosted)
+    worker_id = start_worker(store, context, CODE_VERSION, tuple(each.hosted for each in code))
     heartbeat = threading.Thread(
-        target=_beat_until, args=(store, context, worker_id, stop, beat_every_s), name="fcon-heartbeat", daemon=True
+        target=_beat_until,
+        args=(store, context, worker_id, stop, settings.beat_every_s),
+        name="fcon-heartbeat",
+        daemon=True,
     )
     heartbeat.start()
     while not stop.wait(STOP_CHECK_S):

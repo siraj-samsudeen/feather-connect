@@ -10,6 +10,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -20,12 +21,14 @@ from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import ConnectionSource, Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
+from fcon_server.worker.hosts import HostedCode
 from fcon_server.worker.listing import ListedWorker, list_workers
-from fcon_server.worker.supervisor import run_worker
+from fcon_server.worker.supervisor import WorkerSettings, run_worker
 
-pytestmark = pytest.mark.database
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
-ORDERS_1 = Hosted("orders", "1.0")
+ORDERS_1 = HostedCode(Hosted("orders", "1.0"), Path("src"), "orders")  # its code never runs: no task is queued
+QUICK = WorkerSettings(beat_every_s=0.05)
 WITHIN_S = 10
 
 
@@ -53,7 +56,7 @@ def wait_for(found: Callable[[], bool]) -> bool:
 @pytest.fixture
 def running(store: Store, tenant: Context) -> Iterator[Running]:
     stop = threading.Event()
-    thread = threading.Thread(target=run_worker, args=(store, tenant, (ORDERS_1,), stop), kwargs={"beat_every_s": 0.05})
+    thread = threading.Thread(target=run_worker, args=(store, tenant, (ORDERS_1,), stop, QUICK))
     thread.start()
     worker = Running(stop, thread)
     yield worker
@@ -61,7 +64,7 @@ def running(store: Store, tenant: Context) -> Iterator[Running]:
 
 
 def test_a_running_worker_is_listed_with_what_it_hosts(store: Store, tenant: Context, running: Running):
-    assert wait_for(lambda: [each.hosts for each in listed(store, tenant)] == [(ORDERS_1,)])
+    assert wait_for(lambda: [each.hosts for each in listed(store, tenant)] == [(ORDERS_1.hosted,)])
 
 
 def test_a_running_worker_beats_while_it_runs(
@@ -105,8 +108,7 @@ def test_a_heartbeat_that_fails_is_tried_again_at_the_next_beat(
     stop = threading.Event()
     worker = threading.Thread(
         target=run_worker,
-        args=(Store(flaky, SystemClock(), new_id), tenant, (ORDERS_1,), stop),
-        kwargs={"beat_every_s": 0.05},
+        args=(Store(flaky, SystemClock(), new_id), tenant, (ORDERS_1,), stop, QUICK),
     )
     worker.start()
     try:

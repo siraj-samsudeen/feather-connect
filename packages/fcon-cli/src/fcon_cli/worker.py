@@ -23,6 +23,7 @@ from fcon_server.store.transaction import Store
 from fcon_server.users.tenant import request_tenant
 from fcon_server.worker.code import CodeDiffersError, CodeNotReadError, check_code
 from fcon_server.worker.heartbeats import Hosted
+from fcon_server.worker.hosts import HostedCode
 from fcon_server.worker.supervisor import run_worker
 
 ACTOR = "system:worker"
@@ -37,8 +38,8 @@ def stop_on_signals(stop: threading.Event) -> None:
         signal.signal(sig, lambda _signum, _frame: stop.set())
 
 
-def _checked(store: Store, context: Context, folder: Path) -> Hosted:
-    """The package version in `folder`, once its code is found to be what the catalog recorded."""
+def _checked(store: Store, context: Context, folder: Path) -> HostedCode:
+    """The package version in `folder` and where its code is, once its code is found to be what the catalog recorded."""
     project = load(folder, Report("worker"))
     hosted = Hosted(project.package, project.version)
     try:
@@ -47,7 +48,7 @@ def _checked(store: Store, context: Context, folder: Path) -> Hosted:
         raise ProblemError(problems.code_differs(hosted.package, hosted.version)) from None
     except CodeNotReadError as err:
         raise ProblemError(problems.code_not_read(hosted.package, hosted.version, err.reason)) from None
-    return hosted
+    return HostedCode(hosted, folder / "src", project.module)
 
 
 def run(settings: DatabaseSettings, folders: list[Path], stop: threading.Event) -> None:
@@ -58,5 +59,5 @@ def run(settings: DatabaseSettings, folders: list[Path], stop: threading.Event) 
     """
     store = open_store(settings)
     context = Context(tenant_id=request_tenant(), actor=ACTOR, request_id=f"worker-{new_id()}")
-    hosted = tuple(_checked(store, context, folder) for folder in folders)
-    run_worker(store, context, hosted, stop)
+    code = tuple(_checked(store, context, folder) for folder in folders)
+    run_worker(store, context, code, stop)
