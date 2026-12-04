@@ -90,7 +90,9 @@ def test_a_read_answers_a_block_at_a_time_then_done(package: str):
         ("broken", "passing", "OSError: the line dropped"),  # any other error
     ],
 )
-def test_a_failed_read_answers_an_error_of_the_connectors_class(package: str, dataset: str, error_class: str, says: str):
+def test_a_failed_read_answers_an_error_of_the_connectors_class(
+    package: str, dataset: str, error_class: str, says: str
+):
     read = Read(dataset=dataset, slice_values={}, position=None, block_size=2)
 
     *blocks, last = answers(package, read, Stop())
