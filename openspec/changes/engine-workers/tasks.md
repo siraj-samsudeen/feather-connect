@@ -1,15 +1,15 @@
 ## 1. First-time setup — `acceptance-tests/` exists; only what this change adds
 
 - [ ] 1.1 A page object for workers: makes a package folder of the scenario's own from a small test package (a dataset whose source holds a given number of records, and switches to hang, crash, run slowly or report what environment it sees), records it in the catalog, starts `fcon worker --package <dir>` as a background process with a short time limit for the scenario, stops it (a stop signal) or kills it, runs `fcon workers --json`, creates a run with a read task of the dataset on a given version (through a test helper on the store, as the scheduler doesn't exist yet), and reads a task's state, counts and last error; the texts the steps rely on live in it
-- [ ] 1.2 The migration that only adds `fcon.worker` and the task's `host_crash_count` and read-count columns (design decisions 4, 6 and 7), arriving with the first test that needs it
+- [x] 1.2 The migration that only adds `fcon.worker` and the task's `host_crash_count` and read-count columns (design decisions 4, 6 and 7), arriving with the first test that needs it
 
 ## 2. Step definitions — one task per pending step group; each = fails for the right reason → implement → passes → commit
 
 ### Workers seen at work
 
-- [ ] 2.1 running-work: Given the package "orders" version "1.0" is in the catalog; When the operator starts a worker for the package "orders"; Then the list of workers shows one worker hosting "orders" version "1.0"; it was last heard from within the last half minute — red → green → commit
-- [ ] 2.2 running-work: Given a worker for the package "orders" is running; When the worker's process is killed without warning; Then half a minute later the list shows that worker as gone — red → green → commit
-- [ ] 2.3 running-work: the developer has changed the package's code without recording it; Then the worker does not start; it says the code of "orders" differs from version "1.0" in the catalog, and to record it first — red → green → commit
+- [x] 2.1 running-work: Given the package "orders" version "1.0" is in the catalog; When the operator starts a worker for the package "orders"; Then the list of workers shows one worker hosting "orders" version "1.0"; it was last heard from within the last half minute — red → green → commit
+- [x] 2.2 running-work: Given a worker for the package "orders" is running; When the worker's process is killed without warning; Then half a minute later the list shows that worker as gone — red → green → commit
+- [x] 2.3 running-work: the developer has changed the package's code without recording it; Then the worker does not start; it says the code of "orders" differs from version "1.0" in the catalog, and to record it first — red → green → commit
 
 ### Claiming what a worker hosts
 
