@@ -66,7 +66,7 @@ def package_folder(parent: Path) -> Path:
 
 
 def recorded(database_url: str, checksum: str) -> None:
-    """orders 1.0 recorded in the default tenant's catalog with that checksum."""
+    """The package orders 1.0, recorded in the default tenant's catalog with that checksum."""
     with store_on(database_url).transaction(DEFAULT) as tx:
         tx.insert(PACKAGE_VERSION, {"package": "orders", "version": "1.0", "checksum": checksum})
 

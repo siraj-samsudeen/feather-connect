@@ -67,7 +67,7 @@ def test_code_that_cannot_be_imported_is_refused_with_its_error(tmp_path: Path):
 
 
 def recorded(store: Store, context: Context, checksum: str) -> None:
-    """orders 1.0 recorded in the tenant's catalog with that checksum."""
+    """The package orders 1.0, recorded in the tenant's catalog with that checksum."""
     with store.transaction(context) as tx:
         tx.insert(PACKAGE_VERSION, {"package": "orders", "version": "1.0", "checksum": checksum})
 
