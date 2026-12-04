@@ -38,7 +38,7 @@ def listing_json(listing: WorkerListing) -> dict[str, object]:
 HEADINGS = ("WORKER", "CODE", "HOSTS", "LAST HEARD FROM", "STATE")
 
 
-def _print_text(listing: WorkerListing, out: TextIO) -> None:
+def _print_workers(listing: WorkerListing, out: TextIO) -> None:
     """Print on `out` the workers as a table: each one's id, code version, hosts, last heartbeat and state."""
     if not listing.workers:
         print("no worker is running.", file=out)
@@ -54,6 +54,13 @@ def _print_text(listing: WorkerListing, out: TextIO) -> None:
         for worker in listing.workers
     ]
     print_table([HEADINGS, *rows], out)
+
+
+def _print_text(listing: WorkerListing, out: TextIO) -> None:
+    """Print on `out` the workers, then a line for each package version waiting work needs and no worker hosts."""
+    _print_workers(listing, out)
+    for each in listing.unhosted:
+        print(f"no worker hosts {each.package} {each.version}, which waiting work needs.", file=out)
 
 
 def show_list(settings: DatabaseSettings, out: TextIO, *, as_json: bool) -> None:
