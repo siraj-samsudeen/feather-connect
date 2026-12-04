@@ -10,7 +10,7 @@ block, and keeps every answer until the block boundary (#49 round 2).
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import BinaryIO, Self
+from typing import IO, Self
 
 from fcon_sdk.boundary.blocks import CrossingRecord, decode_block
 from fcon_sdk.boundary.frames import BLOCK_CAP, Frame, ProtocolError, read_frame, write_frame
@@ -24,7 +24,7 @@ type Record = Mapping[str, object]
 class Wire:
     """The host's end of the frames: what it sends goes out with secrets stripped from the header's texts."""
 
-    def __init__(self, incoming: BinaryIO, outgoing: BinaryIO, body_cap: int = BLOCK_CAP) -> None:
+    def __init__(self, incoming: IO[bytes], outgoing: IO[bytes], body_cap: int = BLOCK_CAP) -> None:
         self.incoming = incoming
         self.outgoing = outgoing
         self.body_cap = body_cap

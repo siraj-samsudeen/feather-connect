@@ -28,6 +28,10 @@ class Redactor:
     def __init__(self, values: Iterable[str] = ()) -> None:
         self._values = sorted({value for value in values if len(value) >= SHORTEST}, key=len, reverse=True)
 
+    def joined(self, values: Iterable[str]) -> Redactor:
+        """A redactor that masks these values as well as this one's."""
+        return Redactor([*self._values, *values])
+
     def text(self, text: str) -> str:
         """The text with every secret value masked; the longest first, so one value inside another goes whole."""
         for value in self._values:

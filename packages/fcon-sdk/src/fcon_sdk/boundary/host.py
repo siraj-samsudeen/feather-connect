@@ -19,7 +19,7 @@ import traceback
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import BinaryIO, cast
+from typing import IO, cast
 
 from fcon_sdk.boundary.blocks import CrossingRecord, encode_block
 from fcon_sdk.boundary.context import HostContext, Wire, masked
@@ -204,7 +204,7 @@ def _run_read(task: ReadTask, wire: Wire) -> dict[str, object] | None:
         return {"outcome": "passing", "reason": "".join(traceback.format_exception(err)).strip()}
 
 
-def serve(incoming: BinaryIO, outgoing: BinaryIO) -> None:
+def serve(incoming: IO[bytes], outgoing: IO[bytes]) -> None:
     """Serves `read` tasks one after another until the supervisor closes the wire.
 
     Raises `ProtocolError` for a frame that is not a task or an answer it expects, and

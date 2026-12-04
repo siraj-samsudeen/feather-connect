@@ -13,7 +13,7 @@ itself every `seal_every` candidates. `resume_read` claims a read whose worker d
 to clean up.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from itertools import batched
@@ -151,25 +151,38 @@ class Read:
         self._blocks = 0
         self._is_complete = False
 
+    @property
+    def dataset(self) -> Dataset:
+        """The dataset the read writes into."""
+        return self._dataset
+
     def add(self, records: Iterable[Mapping[str, object]]) -> None:
         """Adds the records in blocks of the settings' size, each with no cursor of its own."""
         for block in batched(records, self._settings.block_size, strict=False):
             self.add_block(block)
 
     def add_block(
-        self, records: Sequence[Mapping[str, object]], cursor: object = None, position: object = None
+        self,
+        records: Sequence[Mapping[str, object]],
+        cursor: object = None,
+        position: object = None,
+        fence: Callable[[Transaction], object] | None = None,
     ) -> None:
         """Adds one block of records in one short transaction, with the read cursor and a renewed lease.
 
         `cursor` is where the source is after these records (kept so a resumed read goes on from
         it); `position`, the dataset position they bring the read to, moved when it seals. A
         changes-only read whose candidates reach the settings' `seal_every` seals there.
-        Raises `ReadInProgressError` when a record's slice has another read open, and
-        `ValueError` for a record without its key or its slice's fields.
+        `fence`, when given, is called first in the block's transaction: a read task's lease
+        renewal (host-boundary decision 6), whose raise rolls the block back.
+        Raises `ReadInProgressError` when a record's slice has another read open, `ValueError`
+        for a record without its key or its slice's fields, and what `fence` raises.
         """
         rows = [self._record(fields) for fields in records]
         self._blocks += 1
         with self._store.transaction(self._context) as tx:
+            if fence is not None:
+                fence(tx)
             versions = {version.partition_id: version for version in open_versions(tx, self.read_id)}
             slices = {partition_id: _SliceOfBlock(version) for partition_id, version in versions.items()}
             partition_ids = [self._version_for(tx, row.values, slices).version.partition_id for row in rows]

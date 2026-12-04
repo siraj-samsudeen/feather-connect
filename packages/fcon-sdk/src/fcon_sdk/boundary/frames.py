@@ -10,7 +10,7 @@ import json
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import BinaryIO, cast
+from typing import IO, cast
 
 from fcon_sdk.values import JsonValue
 
@@ -25,6 +25,10 @@ class ProtocolError(BaseException):
     A `BaseException`, so package code's own `except Exception` (in a transform, say) cannot
     swallow it and carry on talking out of turn.
     """
+
+
+class StreamEndedError(ProtocolError):
+    """The stream ended inside a frame: the other side went away mid-message."""
 
 
 @dataclass(frozen=True)
@@ -47,7 +51,7 @@ def _checked_length(what: str, length: int, cap: int) -> int:
     return length
 
 
-def write_frame(stream: BinaryIO, header: Mapping[str, object], body: bytes = b"", body_cap: int = BLOCK_CAP) -> None:
+def write_frame(stream: IO[bytes], header: Mapping[str, object], body: bytes = b"", body_cap: int = BLOCK_CAP) -> None:
     """Writes one frame and flushes it.
 
     Raises `ProtocolError` when the header or the body is over its cap, before anything is
@@ -60,20 +64,20 @@ def write_frame(stream: BinaryIO, header: Mapping[str, object], body: bytes = b"
     stream.flush()
 
 
-def _exactly(stream: BinaryIO, size: int) -> bytes:
+def _exactly(stream: IO[bytes], size: int) -> bytes:
     """`size` bytes from the stream, read in as many pieces as a pipe gives; raises `ProtocolError` at an early end."""
     pieces: list[bytes] = []
     left = size
     while left:
         piece = stream.read(left)
         if not piece:
-            raise ProtocolError("the stream ended inside a frame")
+            raise StreamEndedError("the stream ended inside a frame")
         pieces.append(piece)
         left -= len(piece)
     return b"".join(pieces)
 
 
-def _length(stream: BinaryIO, what: str, cap: int) -> int:
+def _length(stream: IO[bytes], what: str, cap: int) -> int:
     """The next length on the stream, checked against `cap`."""
     (length,) = _LENGTH.unpack(_exactly(stream, _LENGTH.size))
     return _checked_length(what, length, cap)
@@ -90,7 +94,7 @@ def _header(spelled: bytes) -> dict[str, JsonValue]:
     return cast(dict[str, JsonValue], header)
 
 
-def read_frame(stream: BinaryIO, body_cap: int = BLOCK_CAP) -> Frame | None:
+def read_frame(stream: IO[bytes], body_cap: int = BLOCK_CAP) -> Frame | None:
     """The next frame, or None when the stream ends cleanly before one starts.
 
     Raises `ProtocolError` for a length over its cap (before reading what it measures), a stream
