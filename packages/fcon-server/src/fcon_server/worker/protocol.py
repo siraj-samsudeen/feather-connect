@@ -19,6 +19,7 @@ from typing import Any, Literal, cast
 from fcon_sdk.values import JsonValue, is_count
 
 LONGEST_LINE = 16 * 1024 * 1024  # bytes: a block of records as one line, set in this build (#45)
+LONGEST_LOG_LINE = 4_096  # characters of a host's standard error line kept in the log, set in this build (#45)
 
 
 class ProtocolError(Exception):
@@ -195,5 +196,5 @@ def _parsed(line: bytes) -> object:
 
 
 def log_line_from_stderr(raw: bytes) -> str:
-    """The text of one line a host wrote to its standard error, for the worker's log."""
-    return raw.decode().rstrip("\r\n")
+    """The text of one line a host wrote to its standard error, for the worker's log, cut at `LONGEST_LOG_LINE`."""
+    return raw.decode()[:LONGEST_LOG_LINE].rstrip("\r\n")
