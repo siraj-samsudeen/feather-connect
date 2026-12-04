@@ -153,3 +153,15 @@ def test_a_worker_runs_listed_until_a_stop_signal_then_ends_well(database: str, 
 
     assert process.wait(timeout=WITHIN_S) == 0
     assert list_workers(store, viewer).workers == ()
+
+
+def test_a_worker_for_code_that_cannot_be_imported_does_not_start(database: str, fcon: Fcon, tmp_path: Path):
+    folder = package_folder(tmp_path)
+    (folder / "src" / "orders" / "datasets.py").write_text("import no_such_library", encoding="utf-8")
+    recorded(database, "0" * 64)
+
+    code, output = fcon("worker", "--package", str(folder))
+
+    assert code == 2
+    assert output.startswith("error: the code of orders 1.0 cannot be read: ")
+    assert "no_such_library" in output
