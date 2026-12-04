@@ -8,7 +8,7 @@ starts with no other tenant's task queued (`empty_queue`).
 
 import secrets
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -22,10 +22,12 @@ from fcon_server.catalog.recording import record
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.partitions import ensure_partition, parse_scheme
 from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
@@ -177,3 +179,15 @@ def test_a_read_whose_source_fails_is_cleaned_up_and_tried_again_or_failed_as_cl
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
     assert ended == Ended(state, None)
     assert stored_ids(store, tenant, recorded.package, dataset) == []
+
+
+def test_a_worker_that_lost_its_claim_writes_no_block(
+    store: Store, tenant: Context, recorded: Recorded, host: Host, force_task: Callable[..., None]
+):
+    claimed = claimed_read(store, tenant, recorded.package)
+    force_task(tenant, claimed.id, claim_token=new_id())  # another worker claimed it since
+
+    with pytest.raises(LeaseLostError):
+        run_read(store, tenant, claimed, host, default_settings())
+
+    assert stored_ids(store, tenant, recorded.package) == []
