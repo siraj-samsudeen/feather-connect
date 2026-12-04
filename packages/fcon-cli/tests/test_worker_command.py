@@ -16,6 +16,7 @@ from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.migrate import upgrade
 from fcon_server.store.pool import OneConnectionEach
+from fcon_server.store.tables import PACKAGE_VERSION
 from fcon_server.store.transaction import Store
 from fcon_server.worker.heartbeats import Hosted, start_worker
 
@@ -35,8 +36,39 @@ def database(empty_database_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path:
     yield empty_database_url
 
 
+PYPROJECT = """[project]
+name = "orders"
+version = "1.0"
+"""
+
+DATASETS = """
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+orders = fc.Dataset("orders", source=MemorySource([{"id": 1}], key="id"), key="id", change=fc.Full())
+flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+"""
+
+
 def store_on(database_url: str) -> Store:
     return Store(OneConnectionEach(database_url, "fcon-test"), SystemClock(), new_id)
+
+
+def package_folder(parent: Path) -> Path:
+    """The package orders 1.0, laid out as `fcon new` lays out a project, with one dataset and its flow."""
+    folder = parent / "orders-1.0"
+    (folder / "src" / "orders").mkdir(parents=True)
+    (folder / "pyproject.toml").write_text(PYPROJECT, encoding="utf-8")
+    (folder / "fcon.toml").write_text("contract = 1\n", encoding="utf-8")
+    (folder / "src" / "orders" / "__init__.py").write_text('"""orders."""\n', encoding="utf-8")
+    (folder / "src" / "orders" / "datasets.py").write_text(DATASETS, encoding="utf-8")
+    return folder
+
+
+def recorded(database_url: str, checksum: str) -> None:
+    """orders 1.0 recorded in the default tenant's catalog with that checksum."""
+    with store_on(database_url).transaction(DEFAULT) as tx:
+        tx.insert(PACKAGE_VERSION, {"package": "orders", "version": "1.0", "checksum": checksum})
 
 
 def test_the_list_of_workers_as_json_shows_each_worker_and_what_it_hosts(database: str, fcon: Fcon):
@@ -68,4 +100,17 @@ def test_the_list_of_workers_is_a_table_for_people(database: str, fcon: Fcon):
 
 
 def test_the_list_says_when_there_are_no_workers(database: str, fcon: Fcon):
+    assert fcon("workers") == (0, "no worker is running.\n")
+
+
+def test_a_worker_for_code_other_than_the_recorded_versions_does_not_start(
+    database: str, fcon: Fcon, tmp_path: Path
+):
+    recorded(database, "0" * 64)
+
+    code, output = fcon("worker", "--package", str(package_folder(tmp_path)))
+
+    assert code == 2
+    assert output.startswith("error: the code of orders differs from version 1.0 in the catalog.")
+    assert "Record it first" in output
     assert fcon("workers") == (0, "no worker is running.\n")
