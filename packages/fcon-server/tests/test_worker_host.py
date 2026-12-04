@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from fcon_server.worker.host import serve
-from fcon_server.worker.protocol import Block, Done, Message, Read, Stop, decode_message, encode_message
+from fcon_server.worker.protocol import Block, Done, Error, Message, Read, Stop, decode_message, encode_message
 
 DATASETS = """
 import fcon_sdk as fc
@@ -28,6 +28,24 @@ orders = fc.Dataset(
     change=fc.Full(),
 )
 flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+
+
+class Raising(MemorySource):
+    # A source whose read raises the error it was given, after one block.
+
+    def __init__(self, error):
+        super().__init__([{"id": 1}], key="id")
+        self.error = error
+
+    def read(self, ctx, pos, partition=None):
+        yield fc.Block([{"id": 1}], cursor={"offset": 1})
+        raise self.error
+
+
+busy = fc.Dataset("busy", source=Raising(fc.Retry(reason="the shop is busy")), key="id", change=fc.Full())
+refused = fc.Dataset("refused", source=Raising(fc.Fail("the sign-in was refused")), key="id", change=fc.Full())
+mistaken = fc.Dataset("mistaken", source=Raising(KeyError("total")), key="id", change=fc.Full())
+broken = fc.Dataset("broken", source=Raising(OSError("the line dropped")), key="id", change=fc.Full())
 """
 
 
@@ -61,3 +79,23 @@ def test_a_read_answers_a_block_at_a_time_then_done(package: str):
         Block(records=[{"id": 3}], cursor={"offset": 3}, position={"offset": 3}),
         Done(records=3),
     ]
+
+
+@pytest.mark.parametrize(
+    ("dataset", "error_class", "says"),
+    [
+        ("busy", "passing", "the shop is busy"),  # Retry
+        ("refused", "lasting", "the sign-in was refused"),  # Fail
+        ("mistaken", "lasting", "KeyError: 'total'"),  # a mistake in the code
+        ("broken", "passing", "OSError: the line dropped"),  # any other error
+    ],
+)
+def test_a_failed_read_answers_an_error_of_the_connectors_class(package: str, dataset: str, error_class: str, says: str):
+    read = Read(dataset=dataset, slice_values={}, position=None, block_size=2)
+
+    *blocks, last = answers(package, read, Stop())
+
+    assert len(blocks) == 1
+    assert isinstance(last, Error)
+    assert last.error_class == error_class
+    assert says in last.message
