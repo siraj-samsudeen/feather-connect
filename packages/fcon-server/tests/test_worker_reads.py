@@ -33,6 +33,7 @@ from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import Host, HostedCode, start_host
+from fcon_server.worker.protocol import ProtocolError
 from fcon_server.worker.reads import run_read
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
@@ -78,6 +79,20 @@ class Chatty(MemorySource):
 
 chatty = fc.Dataset("chatty", source=Chatty([{"id": 1}], key="id"), key="id", change=fc.Full())
 chatty_flow = fc.Flow("chatty-copy", chatty, to=[MemoryDestination("chatty-copy-destination")])
+
+
+class Rude(MemorySource):
+    # A source that writes a line of the protocol to the host's own output, as if it were the supervisor.
+
+    def read(self, ctx, pos, partition=None):
+        import os
+
+        os.write(1, b'{"type": "stop"}' + bytes([10]))
+        yield from super().read(ctx, pos, partition)
+
+
+rude = fc.Dataset("rude", source=Rude([{"id": 1}], key="id"), key="id", change=fc.Full())
+rude_flow = fc.Flow("rude-copy", rude, to=[MemoryDestination("rude-copy-destination")])
 """
 
 
@@ -215,3 +230,12 @@ def test_what_the_connector_logs_goes_to_the_workers_log(
     run_read(store, tenant, claimed, host, default_settings())
 
     assert "reading 1 records" in caplog.text
+
+
+def test_a_host_that_answers_what_only_a_supervisor_sends_breaks_the_protocol(
+    store: Store, tenant: Context, recorded: Recorded, host: Host
+):
+    claimed = claimed_read(store, tenant, recorded.package, "rude")
+
+    with pytest.raises(ProtocolError, match="stop"):
+        run_read(store, tenant, claimed, host, default_settings())
