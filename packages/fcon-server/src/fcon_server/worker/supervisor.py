@@ -15,6 +15,9 @@ from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worke
 
 CODE_VERSION = version("fcon-server")  # the product's code a worker runs, shown in the list of workers
 BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
+# On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
+# stop signal's handler, which sets `stop`, would never run: the main thread waits in slices.
+STOP_CHECK_S = 0.5
 
 
 def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading.Event, beat_every_s: float) -> None:
@@ -39,6 +42,7 @@ def run_worker(
         target=_beat_until, args=(store, context, worker_id, stop, beat_every_s), name="fcon-heartbeat", daemon=True
     )
     heartbeat.start()
-    stop.wait()
+    while not stop.wait(STOP_CHECK_S):
+        pass  # the claim loop comes here with the read effect (task 3.3)
     heartbeat.join()
     stop_worker(store, context, worker_id)

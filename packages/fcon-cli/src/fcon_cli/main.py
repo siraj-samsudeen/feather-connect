@@ -243,7 +243,9 @@ def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
         case "settings":
             _settings_command(args)
         case "worker":
-            worker_command.run(load_database_settings(os.environ, Path.cwd()), args.package, threading.Event())
+            stop = threading.Event()
+            worker_command.stop_on_signals(stop)
+            worker_command.run(load_database_settings(os.environ, Path.cwd()), args.package, stop)
         case "workers":
             settings = load_database_settings(os.environ, Path.cwd())
             worker_commands.show_list(settings, sys.stdout, as_json=args.json)

@@ -7,6 +7,7 @@ It then runs the supervisor (`fcon_server.worker.supervisor`) as `system:worker`
 tenant, until `stop` is set.
 """
 
+import signal
 import threading
 from pathlib import Path
 
@@ -25,6 +26,15 @@ from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.supervisor import run_worker
 
 ACTOR = "system:worker"
+
+# What a container or a person at a terminal sends to stop it (as `fcon server`).
+STOP_SIGNALS = [sig for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", None)) if sig is not None]
+
+
+def stop_on_signals(stop: threading.Event) -> None:
+    """Has a stop signal set `stop`, so the worker marks itself stopped and the command ends with 0."""
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, lambda _signum, _frame: stop.set())
 
 
 def _checked(store: Store, context: Context, folder: Path) -> Hosted:
