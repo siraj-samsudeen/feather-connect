@@ -57,3 +57,11 @@ fenced writes run against a real Postgres, marked as needing the database (conve
 - [x] R1.3 A header with NaN, infinity or JSON nested past Python's limit, and JSON text that does not read back, are protocol breaks; a wait over a year is refused; calls count only as a whole number of 0 or more
 - [x] R1.4 The host's output is read in bounded lines, masked before it is cut; one set-aside log line per block; a log frame's logger name masked; a lookup's answer over the block cap ends the task lasting
 - [x] R1.5 The host starts in an empty folder of its own; a host that stops talking but runs on is killed when its end is awaited; the Threats section says what the environment does not cover
+
+## R2. Review round 2 (adversarial, Sonnet; the owner's yes, 4-Dec-2026)
+
+- [x] R2.1 Level 1 (raised on triage): every ending's reason is masked before `run_read` returns (a reason can quote a forged frame's type, outcome or wait); field names are masked like values
+- [x] R2.2 `decode_block` refuses a hub-named column other than its two, a duplicate or null source key, values Python cannot hold (a date past 9999) and decimals that do not read back
+- [x] R2.3 A key holding NUL is set aside; a read cursor holding NUL ends the read lasting (Postgres text cannot keep it)
+- [x] R2.4 Any `OSError` talking to the host is a host gone (Windows gives errno 22, not a broken pipe); `close()` tolerates an input that will not close, and waits a bounded time for the host's output, whose reader closes it
+- [x] R2.5 Not in code: one host per tenant (#45, noted on #53); killing a package's child processes with its host (#76)

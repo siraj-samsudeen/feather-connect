@@ -168,6 +168,8 @@ The package host is untrusted code (`security-baseline`); this change is where i
   block's size checked again batch by batch as it is read; only the column types a host writes;
   NaN, infinities and over-deep JSON refused; frames validated by type; a protocol break is
   lasting and stops the host; its output read in bounded lines. Tested with forged frames.
+- **Frames or secrets one task leaves in a host reaching its next task:** package code shares
+  the host's process and can forge frames, so a host serves one tenant only (#45; review round 2).
 - **A host storing records of another shape or key:** the supervisor's second shape check and
   key-unchanged check; tested with a host that skips its own checks.
 - **A zombie supervisor writing a block after losing its lease:** decision 6; tested with a
