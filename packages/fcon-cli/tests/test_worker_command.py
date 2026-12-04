@@ -189,3 +189,14 @@ def test_a_worker_for_code_that_cannot_be_imported_does_not_start(database: str,
     assert code == 2
     assert output.startswith("error: the code of orders 1.0 cannot be read: ")
     assert "no_such_library" in output
+
+
+def test_a_worker_with_tasks_at_once_that_are_not_a_number_does_not_start(
+    database: str, fcon: Fcon, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("FCON_WORKER_TASKS", "many")
+
+    code, output = fcon("worker", "--package", str(package_folder(tmp_path)))
+
+    assert code == 2
+    assert output.startswith("error: FCON_WORKER_TASKS is not a number of tasks: many.")
