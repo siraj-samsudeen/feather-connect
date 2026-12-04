@@ -42,8 +42,9 @@ def queue_read(store: Store, new_partition: Callable[[Context], UUID]) -> Callab
             version = tx.insert(PACKAGE_VERSION, {**asdict(hosted), "checksum": "0" * 64})
             entry = {"kind": "flow", "name": f"{hosted.package}.copy-{hosted.version}", "package": hosted.package}
             flow = tx.insert(CATALOG_ENTRY, {**entry, "package_version_id": version["id"], "is_in_code": True})
-            run_id = add_run(tx, NewRun(flow_id=flow["id"], started_by="backfill"))
-            read = NewTask("read", flow["id"], hosted.version, run_id=run_id, partition_id=partition_id)
+            flow_id = UUID(str(flow["id"]))
+            run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="backfill"))
+            read = NewTask("read", flow_id, hosted.version, run_id=run_id, partition_id=partition_id)
             add_task(tx, read)
 
     return queue
