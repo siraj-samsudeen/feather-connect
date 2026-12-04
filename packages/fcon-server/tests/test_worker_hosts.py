@@ -4,8 +4,12 @@ The host is started with a host's environment and the package's `src` folder on 
 process group of its own so a stop signal sent to the worker's group lets the current read finish.
 """
 
+import logging
 import secrets
+import time
 from pathlib import Path
+
+import pytest
 
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import HostedCode, start_host
@@ -39,3 +43,28 @@ def test_a_started_host_answers_a_read_and_leaves_when_asked(tmp_path: Path):
 
     assert answers == [Block(records=[{"id": 1}], cursor={"offset": 1}, position={"offset": 1}), Done(records=1)]
     assert host.exit_code() == 0
+
+
+def test_a_killed_host_has_no_more_answers(tmp_path: Path):
+    host = start_host(hosted_code(tmp_path))
+
+    host.kill()
+
+    with pytest.raises(EOFError):
+        host.receive()
+    host.close()
+
+
+def test_what_a_host_writes_to_its_standard_error_goes_to_the_workers_log(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    host = start_host(hosted_code(tmp_path, "import sys\nprint('the shop says hello', file=sys.stderr)\n" + DATASETS))
+    caplog.set_level(logging.INFO, logger="fcon.worker")
+
+    host.stop()
+    for _ in range(50):  # the log's thread reads what the host wrote until it ends
+        if "the shop says hello" in caplog.text:
+            break
+        time.sleep(0.1)
+
+    assert "host orders 1.0: the shop says hello" in caplog.text
