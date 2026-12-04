@@ -93,6 +93,20 @@ class Rude(MemorySource):
 
 rude = fc.Dataset("rude", source=Rude([{"id": 1}], key="id"), key="id", change=fc.Full())
 rude_flow = fc.Flow("rude-copy", rude, to=[MemoryDestination("rude-copy-destination")])
+
+
+class Crashing(MemorySource):
+    # A source that ends its whole process after one block.
+
+    def read(self, ctx, pos, partition=None):
+        import os
+
+        yield fc.Block([{"id": 1}], cursor={"offset": 1})
+        os._exit(70)
+
+
+crashing = fc.Dataset("crashing", source=Crashing([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
+crashing_flow = fc.Flow("crashing-copy", crashing, to=[MemoryDestination("crashing-copy-destination")])
 """
 
 
@@ -239,3 +253,29 @@ def test_a_host_that_answers_what_only_a_supervisor_sends_breaks_the_protocol(
 
     with pytest.raises(ProtocolError, match="stop"):
         run_read(store, tenant, claimed, host, default_settings())
+
+
+@dataclass(frozen=True)
+class Attempt:
+    outcome: str
+    error_message: str | None
+
+
+_ATTEMPTS = """
+    SELECT outcome, error_message FROM fcon.task_attempt WHERE tenant_id = %(tenant_id)s AND task_id = %(id)s
+"""
+
+
+def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
+    store: Store, tenant: Context, recorded: Recorded, host: Host
+):
+    claimed = claimed_read(store, tenant, recorded.package, "crashing")
+
+    run_read(store, tenant, claimed, host, default_settings())
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert ended == Ended("queued", None)
+    assert attempts == [Attempt("retried", "its package crashed")]
+    assert stored_ids(store, tenant, recorded.package, "crashing") == []
