@@ -45,6 +45,24 @@ orders = fc.Dataset(
     change=fc.Full(),
 )
 flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+
+
+class Raising(MemorySource):
+    # A source whose read raises the error it was given, after one block.
+
+    def __init__(self, error):
+        super().__init__([{"id": 1}], key="id")
+        self.error = error
+
+    def read(self, ctx, pos, partition=None):
+        yield fc.Block([{"id": 1}], cursor={"offset": 1})
+        raise self.error
+
+
+busy = fc.Dataset("busy", source=Raising(fc.Retry(reason="the shop is busy")), key="id", change=fc.Full())
+busy_flow = fc.Flow("busy-copy", busy, to=[MemoryDestination("busy-copy-destination")])
+refused = fc.Dataset("refused", source=Raising(fc.Fail("the sign-in was refused")), key="id", change=fc.Full())
+refused_flow = fc.Flow("refused-copy", refused, to=[MemoryDestination("refused-copy-destination")])
 """
 
 
@@ -86,11 +104,11 @@ def recorded(store: Store, tenant: Context, tmp_path: Path) -> Recorded:
     return Recorded(package, HostedCode(Hosted(package, "1.0"), tmp_path, module))
 
 
-def claimed_read(store: Store, tenant: Context, package: str) -> ClaimedTask:
-    """A run of the package's flow with a read of the whole dataset on version 1.0, claimed."""
+def claimed_read(store: Store, tenant: Context, package: str, dataset: str = "orders") -> ClaimedTask:
+    """A run of the dataset's flow with a read of the whole dataset on version 1.0, claimed."""
     with store.transaction(tenant) as tx:
-        flow_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.orders-copy"})
-        dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.orders"})
+        flow_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}-copy"})
+        dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}"})
         assert flow_id is not None and dataset_id is not None
         partition = ensure_partition(tx, dataset_id.id, parse_scheme(""), {})
         run_id = add_run(tx, NewRun(flow_id=flow_id.id, started_by="backfill"))
@@ -125,10 +143,10 @@ def host(recorded: Recorded) -> Iterator[Host]:
     started.stop()
 
 
-def stored_ids(store: Store, tenant: Context, package: str) -> list[object]:
+def stored_ids(store: Store, tenant: Context, package: str, dataset: str = "orders") -> list[object]:
     """The ids of the records in the open versions of the package's dataset, read and not yet sealed."""
     with store.transaction(tenant) as tx:
-        dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.orders"})
+        dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}"})
         assert dataset_id is not None
         blocks = tx.fetch_all(Data, _OPEN_RECORDS, {"dataset_id": dataset_id.id})
     return sorted(record.fields["id"] for block in blocks for record in decode_records(block.data))
@@ -145,3 +163,17 @@ def test_a_read_writes_the_hosts_blocks_and_ends_done_with_its_count(
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
     assert ended == Ended("done", 3)
     assert stored_ids(store, tenant, recorded.package) == [1, 2, 3]
+
+
+@pytest.mark.parametrize(("dataset", "state"), [("busy", "queued"), ("refused", "failed")])
+def test_a_read_whose_source_fails_is_cleaned_up_and_tried_again_or_failed_as_classed(
+    store: Store, tenant: Context, recorded: Recorded, host: Host, dataset: str, state: str
+):
+    claimed = claimed_read(store, tenant, recorded.package, dataset)
+
+    run_read(store, tenant, claimed, host, default_settings())
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+    assert ended == Ended(state, None)
+    assert stored_ids(store, tenant, recorded.package, dataset) == []
