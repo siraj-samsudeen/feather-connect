@@ -65,3 +65,11 @@ fenced writes run against a real Postgres, marked as needing the database (conve
 - [x] R2.3 A key holding NUL is set aside; a read cursor holding NUL ends the read lasting (Postgres text cannot keep it)
 - [x] R2.4 Any `OSError` talking to the host is a host gone (Windows gives errno 22, not a broken pipe); `close()` tolerates an input that will not close, and waits a bounded time for the host's output, whose reader closes it
 - [x] R2.5 Not in code: one host per tenant (#45, noted on #53); killing a package's child processes with its host (#76)
+
+## R3. Review round 3 (Sonnet, 4-Dec-2026; the last of three)
+
+- [x] R3.1 A log line or a reason is cut to 8 KiB in the host, so a long one can't make its frame too large and kill the host; a block's deletes cross as a count
+- [x] R3.2 A slice another read holds ends the task passing, with what it wrote, and the host is told to stop
+- [x] R3.3 `ReadRequest` carries a slice's partition to the host
+- [x] R3.4 The child-process test runs a task first, so the child really exists (it never did)
+- [x] R3.5 Level 3 taken: the decoded cap follows the request's block cap; the session takes its request in its constructor; a description corrected

@@ -5,7 +5,7 @@
 
 ## Review Summary
 
-One new repository-level ADR, proposed for the owner to decide on the PR. It supersedes none:
+One new repository-level ADR, accepted by the owner on 4-Dec-2026 (proposed for the owner to decide on the PR). It supersedes none:
 ADR 0021 (pyarrow for the stored blocks) stays as it is; 0031 adds the flow library as a second
 user of the same locked package.
 

@@ -1,8 +1,8 @@
 # 0031. The flow library depends on pyarrow; blocks cross the host boundary as Arrow IPC
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-04
-- Decision-makers: the project owner
+- Decision-makers: the project owner (accepted 4-Dec-2026)
 - Decided in: issue #49, round 2 fix 2 and round 3's interfaces (`Block(records: Iterable[dict] | pa.Table, …)`); built in issue #53
 
 ## Context and Problem Statement
