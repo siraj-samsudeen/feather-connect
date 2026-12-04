@@ -18,3 +18,11 @@ def test_on_windows_a_host_gets_only_what_python_needs_to_start():
     environment = host_environment(worker, PACKAGE, is_windows=True)
 
     assert environment.keys() == {"PATH", "SYSTEMROOT", "TEMP", "TMP", "PYTHONPATH"}
+
+
+def test_elsewhere_a_host_gets_only_what_python_needs_to_start():
+    worker = {"PATH": "/usr/bin", "HOME": "/home/fcon", "LANG": "C.UTF-8", "SYSTEMROOT": "unused", **SECRETS}
+
+    environment = host_environment(worker, PACKAGE, is_windows=False)
+
+    assert environment.keys() == {"PATH", "HOME", "LANG", "PYTHONPATH"}
