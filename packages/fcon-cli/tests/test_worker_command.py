@@ -53,3 +53,19 @@ def test_the_list_of_workers_as_json_shows_each_worker_and_what_it_hosts(databas
         [{"package": "orders", "version": "1.0"}],
         False,
     )
+
+
+def test_the_list_of_workers_is_a_table_for_people(database: str, fcon: Fcon):
+    worker_id = start_worker(store_on(database), DEFAULT, "0.0.0", (Hosted("orders", "1.0"),))
+
+    code, output = fcon("workers")
+
+    [heading, row] = output.splitlines()
+    assert code == 0
+    assert heading.split() == ["WORKER", "CODE", "HOSTS", "LAST", "HEARD", "FROM", "STATE"]
+    assert row.split()[:4] == [str(worker_id), "0.0.0", "orders", "1.0"]
+    assert row.split()[-1] == "running"
+
+
+def test_the_list_says_when_there_are_no_workers(database: str, fcon: Fcon):
+    assert fcon("workers") == (0, "no worker is running.\n")
