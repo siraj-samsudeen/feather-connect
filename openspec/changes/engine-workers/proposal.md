@@ -21,8 +21,7 @@ worker asked to stop finishes its current task first.
   recorded one is refused. Until area 2 (D-06) builds and installs a package's environment, a
   host runs a plain local package with the worker's libraries.
 - **The supervisor** claims only tasks naming a package version it hosts, at most as many at once
-  as the operator allows (tasks per worker), and does all the database work: it calls
-  `start_run` after claiming a plan task, renews each lease every 10 s, honours a cancel flag at
+  as the operator allows (tasks per worker), and does all the database work: it renews each lease every 10 s, honours a cancel flag at
   the next renewal (at a block boundary), stops a task over its kind's time limit, and ends each
   attempt (done, retry, waiting, failed) with its attempt record.
 - **Fencing and the kill margin**: a host is killed 20 s after its task's last good renewal
