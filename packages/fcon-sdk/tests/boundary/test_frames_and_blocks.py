@@ -5,6 +5,10 @@ A frame is a JSON header and an optional body, each length-prefixed and capped b
 host's shape-check reasons (decision 4).
 """
 
+# pyarrow ships no type information; the tests build Arrow tables and streams with it.
+# pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
+# pyright: reportUnknownArgumentType=false
+
 import io
 import struct
 from datetime import UTC, date, datetime
@@ -29,7 +33,9 @@ class TestFrames:
         write_frame(stream, {"type": "ack", "cancel": True})
         stream.seek(0)
 
-        assert read_frame(stream) == Frame({"type": "block", "cursor": {"at": "2026-10-18"}, "last": False}, b"\x01\x02")
+        assert read_frame(stream) == Frame(
+            {"type": "block", "cursor": {"at": "2026-10-18"}, "last": False}, b"\x01\x02"
+        )
         assert read_frame(stream) == Frame({"type": "ack", "cancel": True})
         assert read_frame(stream) is None
 
