@@ -67,3 +67,22 @@ def test_a_line_over_the_size_limit_is_refused():
 
     with pytest.raises(ProtocolError, match="longer than"):
         decode_message(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b'{"type": "delete_everything"}\n',
+        b'{"message": "no type"}\n',
+        b'{"type": "log"}\n',
+        b'{"type": "log", "message": "hi", "extra": 1}\n',
+        b"not json\n",
+        b'["log", "a list"]\n',
+        b'{"type": "done", "records": {"$date": "not a date"}}\n',
+        b'{"type": "log", "message": "\xff"}\n',
+    ],
+    ids=["unknown type", "no type", "missing field", "extra field", "not JSON", "not an object", "bad tag", "not UTF-8"],
+)
+def test_a_line_that_is_not_a_known_message_is_refused(line: bytes):
+    with pytest.raises(ProtocolError):
+        decode_message(line)
