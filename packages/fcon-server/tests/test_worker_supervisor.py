@@ -68,3 +68,11 @@ def test_a_running_worker_beats_while_it_runs(
     force_worker(tenant, worker.id, last_heard_at=datetime.now(UTC) - timedelta(minutes=1))
 
     assert wait_for(lambda: not listed(store, tenant)[0].is_gone)
+
+
+def test_a_worker_asked_to_stop_is_no_longer_listed(store: Store, tenant: Context, running: Running):
+    assert wait_for(lambda: len(listed(store, tenant)) == 1)
+
+    running.stopped()
+
+    assert listed(store, tenant) == ()
