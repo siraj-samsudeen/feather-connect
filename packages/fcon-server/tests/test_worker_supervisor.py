@@ -6,14 +6,18 @@ to stop through the event a stop signal sets.
 
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+import psycopg
 import pytest
 
+from fcon_server.store.clock import SystemClock
+from fcon_server.store.ids import new_id
 from fcon_server.store.context import Context
-from fcon_server.store.transaction import Store
+from fcon_server.store.transaction import ConnectionSource, Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.listing import ListedWorker, list_workers
@@ -76,3 +80,43 @@ def test_a_worker_asked_to_stop_is_no_longer_listed(store: Store, tenant: Contex
     running.stopped()
 
     assert listed(store, tenant) == ()
+
+
+class Flaky:
+    """The session's connections, but the next `failures` attempts to connect fail, as with the database down."""
+
+    def __init__(self, source: ConnectionSource) -> None:
+        self.source = source
+        self.failures = 0
+
+    @contextmanager
+    def connection(self) -> Generator[psycopg.Connection[tuple[object, ...]]]:
+        if self.failures:
+            self.failures -= 1
+            raise psycopg.OperationalError("the database is down")
+        with self.source.connection() as connection:
+            yield connection
+
+
+def test_a_heartbeat_that_fails_is_tried_again_at_the_next_beat(
+    store: Store, store_source: ConnectionSource, tenant: Context, force_worker: Callable[..., None]
+):
+    flaky = Flaky(store_source)
+    stop = threading.Event()
+    worker = threading.Thread(
+        target=run_worker,
+        args=(Store(flaky, SystemClock(), new_id), tenant, (ORDERS_1,), stop),
+        kwargs={"beat_every_s": 0.05},
+    )
+    worker.start()
+    try:
+        assert wait_for(lambda: len(listed(store, tenant)) == 1)
+        flaky.failures = 1
+        assert wait_for(lambda: flaky.failures == 0)
+        [listed_worker] = listed(store, tenant)
+        force_worker(tenant, listed_worker.id, last_heard_at=datetime.now(UTC) - timedelta(minutes=1))
+
+        assert wait_for(lambda: not listed(store, tenant)[0].is_gone)
+    finally:
+        stop.set()
+        worker.join(WITHIN_S)
