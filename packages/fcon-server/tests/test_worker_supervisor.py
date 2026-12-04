@@ -11,10 +11,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 import psycopg
 import pytest
 
+from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.engine.runs import NewRun, add_run, start_run
+from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
@@ -32,6 +36,65 @@ QUICK = WorkerSettings(beat_every_s=0.05)
 WITHIN_S = 10
 
 
+DATASETS = """
+import time
+
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+
+class Slow(MemorySource):
+    # A source that takes a while over each block.
+
+    def read(self, ctx, pos, partition=None):
+        for block in super().read(ctx, pos, partition):
+            time.sleep(0.5)
+            yield block
+
+
+orders = fc.Dataset("orders", source=MemorySource([{"id": 1}, {"id": 2}], key="id"), key="id", change=fc.Full())
+orders_flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+slow = fc.Dataset("slow", source=Slow([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
+slow_flow = fc.Flow("slow-copy", slow, to=[MemoryDestination("slow-copy-destination")])
+"""
+
+
+@dataclass(frozen=True)
+class Id:
+    id: UUID
+
+
+@dataclass(frozen=True)
+class State:
+    state: str
+
+
+_ENTRY = "SELECT id FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND name = %(name)s"
+_STATE = "SELECT state FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+def queue_read(store: Store, tenant: Context, package: str, dataset: str = "orders") -> UUID:
+    """A run of the dataset's flow, started, with a read of the whole dataset on version 1.0 queued; the read's id."""
+    with store.transaction(tenant) as tx:
+        flow = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}-copy"})
+        dataset_entry = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}"})
+        assert flow is not None and dataset_entry is not None
+        partition = ensure_partition(tx, dataset_entry.id, parse_scheme(""), {})
+        run_id = add_run(tx, NewRun(flow_id=flow.id, started_by="backfill"))
+        assert run_id is not None
+        start_run(tx, run_id)
+        task_id = add_task(tx, NewTask("read", flow.id, "1.0", run_id=run_id, partition_id=partition.id))
+    assert task_id is not None
+    return task_id
+
+
+def task_state(store: Store, tenant: Context, task_id: UUID) -> str:
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(State, _STATE, {"id": task_id})
+    assert found is not None
+    return found.state
+
+
 @dataclass
 class Running:
     stop: threading.Event
@@ -40,6 +103,21 @@ class Running:
     def stopped(self) -> None:
         self.stop.set()
         self.thread.join(WITHIN_S)
+
+
+@contextmanager
+def worker_running(
+    store: Store, tenant: Context, *code: HostedCode, settings: WorkerSettings = QUICK
+) -> Generator[None]:
+    """A worker hosting `code`, run on a thread of its own while the block runs, then asked to stop."""
+    stop = threading.Event()
+    thread = threading.Thread(target=run_worker, args=(store, tenant, code, stop, settings))
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(WITHIN_S)
 
 
 def listed(store: Store, tenant: Context) -> tuple[ListedWorker, ...]:
@@ -122,3 +200,13 @@ def test_a_heartbeat_that_fails_is_tried_again_at_the_next_beat(
     finally:
         stop.set()
         worker.join(WITHIN_S)
+
+
+def test_a_worker_runs_a_read_of_a_version_it_hosts_to_its_end(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    read = queue_read(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant, code):
+        assert wait_for(lambda: task_state(store, tenant, read) == "done")
