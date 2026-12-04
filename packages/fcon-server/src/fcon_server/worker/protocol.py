@@ -4,7 +4,8 @@ The supervisor writes `Read` and `Stop` to the host's standard input; the host a
 `Block`, `Done`, `Error` and `Log` on its standard output (engine-workers, design decision 1).
 Each line is a JSON object whose `type` names the message. A value JSON has no type for is a
 one-member object naming its Python type: `{"$date": "2026-03-01"}`, `{"$datetime": ...}`,
-`{"$time": ...}` in ISO 8601, `{"$decimal": "12.00"}` as its own text. JSON is data, never code: nothing
+`{"$time": ...}` in ISO 8601, `{"$decimal": "12.00"}` as its own text. So that a record's own
+object never reads as a tag, its keys starting with `$` cross with one more `$`. JSON is data, never code: nothing
 here unpickles or runs what a package sent.
 """
 
@@ -13,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Literal
+from typing import Literal, cast
 
 from fcon_sdk.values import JsonValue
 
@@ -85,9 +86,14 @@ _DECODERS: dict[str, Callable[[str], object]] = {
 }
 
 
-def _tagged(value: object) -> dict[str, str]:
-    """The type-tagged JSON form of a value JSON has no type for."""
+def _to_json(value: object) -> object:
+    """The value in its JSON form: tagged where JSON has no type for it, its objects' `$` keys escaped."""
     match value:
+        case dict():
+            items = cast(dict[str, object], value).items()
+            return {("$" + key if key.startswith("$") else key): _to_json(each) for key, each in items}
+        case list():
+            return [_to_json(each) for each in cast(list[object], value)]
         case datetime():  # before date: a datetime is a date too
             return {"$datetime": value.isoformat()}
         case date():
@@ -97,21 +103,21 @@ def _tagged(value: object) -> dict[str, str]:
         case Decimal():
             return {"$decimal": str(value)}
         case _:
-            raise TypeError(f"a {type(value).__name__} has no form in the protocol")
+            return value
 
 
 def _untagged(body: dict[str, object]) -> object:
-    """The value a type-tagged JSON object stands for, or the object itself when it carries no tag."""
+    """The value a type-tagged JSON object stands for, or the object with its escaped `$` keys restored."""
     if len(body) == 1:
         [(key, value)] = body.items()
         if key in _DECODERS:
             return _DECODERS[key](str(value))
-    return body
+    return {(key.removeprefix("$") if key.startswith("$$") else key): each for key, each in body.items()}
 
 
 def encode_message(message: Message) -> bytes:
     """The message as one line of JSON, ending in a newline."""
-    return (json.dumps({"type": _NAMES[type(message)], **asdict(message)}, default=_tagged) + "\n").encode()
+    return (json.dumps(_to_json({"type": _NAMES[type(message)], **asdict(message)})) + "\n").encode()
 
 
 def decode_message(line: bytes) -> Message:
