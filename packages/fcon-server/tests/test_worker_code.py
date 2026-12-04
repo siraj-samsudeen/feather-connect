@@ -5,6 +5,7 @@ package code never runs beside the database address (ADR 0031), and compares the
 the one the catalog recorded.
 """
 
+import json
 import secrets
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ from fcon_server.catalog.definitions import read_definitions
 from fcon_server.store.context import Context
 from fcon_server.store.tables import PACKAGE_VERSION
 from fcon_server.store.transaction import Store
+from fcon_server.worker import describe
 from fcon_server.worker.code import CodeDiffersError, CodeNotReadError, check_code, code_checksum
 from fcon_server.worker.heartbeats import Hosted
 
@@ -79,3 +81,17 @@ def test_code_other_than_the_recorded_versions_is_refused(store: Store, tenant: 
 
     with pytest.raises(CodeDiffersError):
         check_code(store, tenant, source, module, Hosted("orders", "1.0"))
+
+
+def test_describe_prints_the_definitions_the_flow_library_writes(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    source, module = write_package(tmp_path)
+    expected = checksum_in_this_process(source, module)
+    sys.path.insert(0, str(source))
+    try:
+        describe.main([module, "orders", "1.0"])
+    finally:
+        sys.path.remove(str(source))
+        for name in [each for each in sys.modules if each.startswith(module)]:
+            del sys.modules[name]
+
+    assert read_definitions(json.loads(capsys.readouterr().out)).checksum == expected

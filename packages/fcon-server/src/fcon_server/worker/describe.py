@@ -20,5 +20,5 @@ def main(argv: Sequence[str]) -> None:
     print(json.dumps(definitions))
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover - run with a host's environment, which coverage's settings never reach
     main(sys.argv[1:])
