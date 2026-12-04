@@ -18,7 +18,7 @@ from uuid import UUID
 from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_sdk.values import JsonValue
 from fcon_server.data.reading import BLOCK_SIZE, Read, start_read
-from fcon_server.data.versions import Dataset
+from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.attempts import LastingError, PassingError, fail, finish_read, retry
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.leases import renew
@@ -133,6 +133,7 @@ def _answers_into(read: Read, host: Host, task: RunningTask) -> protocol.Done | 
 def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> None:
     """Runs the claimed read task with the host, in the task's tenant (`context`), and ends it.
 
+    A slice with a read open already is tried again later, as a passing error.
     A host that ends, or answers a line that is not a message, before its `done` or `error` has
     crashed: the read is cleaned up and the task tried again, unless the task was `given_up` (its
     lease lost, `renewal.py`), whose host is killed for it: then nothing more is written. Raises
@@ -146,7 +147,12 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> N
     assert partition is not None  # noqa: S101 - a read task's partition and version are in its tenant's catalog
     values = cast(Values, partition.values)
     complete = _is_complete(partition)
-    read = start_read(store, context, _dataset(partition), [values] if complete else None)
+    try:
+        read = start_read(store, context, _dataset(partition), [values] if complete else None)
+    except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
+        with store.transaction(context) as tx:
+            retry(tx, claimed, settings, PassingError(str(err)))
+        return
     local_name = partition.dataset_name.removeprefix(f"{partition.package}.")
     position = None if complete else partition.position
     host.send(protocol.Read(local_name, partition.values, position, BLOCK_SIZE))
