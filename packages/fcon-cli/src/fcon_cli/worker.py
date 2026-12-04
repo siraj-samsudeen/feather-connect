@@ -24,7 +24,7 @@ from fcon_server.users.tenant import request_tenant
 from fcon_server.worker.code import CodeDiffersError, CodeNotReadError, check_code
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import HostedCode
-from fcon_server.worker.supervisor import run_worker
+from fcon_server.worker.supervisor import WorkerSettings, run_worker
 
 ACTOR = "system:worker"
 
@@ -51,8 +51,8 @@ def _checked(store: Store, context: Context, folder: Path) -> HostedCode:
     return HostedCode(hosted, folder / "src", project.module)
 
 
-def run(settings: DatabaseSettings, folders: list[Path], stop: threading.Event) -> None:
-    """Runs a worker hosting the package version in each of `folders` until `stop` is set.
+def run(settings: DatabaseSettings, folders: list[Path], stop: threading.Event, tasks_at_once: int) -> None:
+    """Runs a worker hosting the package version in each of `folders`, `tasks_at_once` at most, until `stop` is set.
 
     Raises `ProblemError` for a folder whose code cannot be read or is not the recorded version, before anything
     is written.
@@ -60,4 +60,4 @@ def run(settings: DatabaseSettings, folders: list[Path], stop: threading.Event) 
     store = open_store(settings)
     context = Context(tenant_id=request_tenant(), actor=ACTOR, request_id=f"worker-{new_id()}")
     code = tuple(_checked(store, context, folder) for folder in folders)
-    run_worker(store, context, code, stop)
+    run_worker(store, context, code, stop, WorkerSettings(tasks_at_once=tasks_at_once))
