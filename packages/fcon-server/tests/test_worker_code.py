@@ -14,7 +14,11 @@ import pytest
 from fcon_sdk import import_declarations
 from fcon_sdk.catalog import catalog_definitions
 from fcon_server.catalog.definitions import read_definitions
-from fcon_server.worker.code import CodeNotReadError, code_checksum
+from fcon_server.store.context import Context
+from fcon_server.store.tables import PACKAGE_VERSION
+from fcon_server.store.transaction import Store
+from fcon_server.worker.code import CodeDiffersError, CodeNotReadError, check_code, code_checksum
+from fcon_server.worker.heartbeats import Hosted
 
 DATASETS = """
 import fcon_sdk as fc
@@ -60,3 +64,18 @@ def test_code_that_cannot_be_imported_is_refused_with_its_error(tmp_path: Path):
 
     with pytest.raises(CodeNotReadError, match="no_such_library"):
         code_checksum(source, module, package="orders", version="1.0")
+
+
+def recorded(store: Store, context: Context, checksum: str) -> None:
+    """orders 1.0 recorded in the tenant's catalog with that checksum."""
+    with store.transaction(context) as tx:
+        tx.insert(PACKAGE_VERSION, {"package": "orders", "version": "1.0", "checksum": checksum})
+
+
+@pytest.mark.database
+def test_code_other_than_the_recorded_versions_is_refused(store: Store, tenant: Context, tmp_path: Path):
+    source, module = write_package(tmp_path)
+    recorded(store, tenant, "0" * 64)
+
+    with pytest.raises(CodeDiffersError):
+        check_code(store, tenant, source, module, Hosted("orders", "1.0"))
