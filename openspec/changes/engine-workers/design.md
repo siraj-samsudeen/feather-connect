@@ -45,8 +45,8 @@ sandboxing (D-06); the scheduler (#44), budgets (#46), fault tests (#47); the wo
 
 ### 1. Host and supervisor talk in JSON lines over the host's standard input and output
 
-The supervisor starts each host as `python -m fcon_server.worker.host` with the package folder
-first on its import path. Each message is one JSON object per line: the supervisor sends
+The supervisor starts each host as `python -m fcon_server.worker.host` with the package's source
+folder (`src/` in a project's layout) first on its import path. Each message is one JSON object per line: the supervisor sends
 `read` (the task's dataset, slice values, position, block size) and `stop`; the host answers
 `block` (records, cursor, position), `done` (the read's counts), `error` (passing or lasting,
 with the connector's message) and `log`. Values that JSON lacks (dates, times, decimals) carry a

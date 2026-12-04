@@ -79,7 +79,8 @@ The system SHALL run two versions of one package side by side, each piece of wor
 
 ```gherkin
 Given a worker hosts "orders" version "1.0" and "orders" version "2.0"
-And a read of the dataset "orders" is waiting on each version
+And a read of the dataset "orders" is waiting on version "1.0"
+And a read of the dataset "returns" is waiting on version "2.0"
 When the worker runs them
 Then each read ends done, read by the code of its own version
 ```
