@@ -2,9 +2,10 @@
 
 It adds the worker's row and starts the heartbeat on a thread of its own. Until the stop event a
 stop signal sets, its main thread claims the read tasks of the package versions it hosts (design
-decision 5), across tenants, while it runs fewer than its tasks at once, and runs each on a thread of its own: a host of the task's version
-started for it, its lease renewed (`renewal.py`), its read written (`reads.py`). Once stopped, it
-lets the tasks it is running end, and marks its row stopped.
+decision 5), across tenants, while it runs fewer than its tasks at once, and runs each on a
+thread of its own: a host of the task's version started for it, its lease renewed
+(`renewal.py`), its read written (`reads.py`). Once stopped, it lets the tasks it is running
+end, and marks its row stopped.
 """
 
 import logging

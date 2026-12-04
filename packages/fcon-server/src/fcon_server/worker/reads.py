@@ -130,45 +130,60 @@ def _answers_into(read: Read, host: Host, task: RunningTask) -> protocol.Done | 
             raise protocol.ProtocolError(f"a host does not answer {protocol.encode_message(answer).decode().strip()}")
 
 
-def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> None:
-    """Runs the claimed read task with the host, in the task's tenant (`context`), and ends it.
-
-    A slice with a read open already is tried again later, as a passing error.
-    A host that ends, or answers a line that is not a message, before its `done` or `error` has
-    crashed: the read is cleaned up and the task tried again, unless the task was `given_up` (its
-    lease lost, `renewal.py`), whose host is killed for it: then nothing more is written. Raises
-    `LeaseLostError` when a block finds the task's claim lost: that block is not written.
-    """
-    claimed, settings = task.claimed, task.settings
+def _partition_of(store: Store, context: Context, claimed: ClaimedTask) -> _Partition:
+    """The claimed task's partition, with its dataset's entry and definition at the task's version."""
+    params = {"partition_id": claimed.partition_id, "version": claimed.package_version}
     with store.transaction(context) as tx:
-        partition = tx.fetch_one(
-            _Partition, _PARTITION, {"partition_id": claimed.partition_id, "version": claimed.package_version}
-        )
+        partition = tx.fetch_one(_Partition, _PARTITION, params)
     assert partition is not None  # noqa: S101 - a read task's partition and version are in its tenant's catalog
-    values = cast(Values, partition.values)
-    complete = _is_complete(partition)
+    return partition
+
+
+def _answer(read: Read, host: Host, task: RunningTask) -> protocol.Done | protocol.Error | None:
+    """The host's last answer to the read, its blocks written; a crash's passing error; None when the task was given up."""
     try:
-        read = start_read(store, context, _dataset(partition), [values] if complete else None)
-    except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
-        with store.transaction(context) as tx:
-            retry(tx, claimed, settings, PassingError(str(err)))
-        return
-    local_name = partition.dataset_name.removeprefix(f"{partition.package}.")
-    position = None if complete else partition.position
-    host.send(protocol.Read(local_name, partition.values, position, BLOCK_SIZE))
-    try:
-        answer = _answers_into(read, host, task)
+        return _answers_into(read, host, task)
     except (EOFError, protocol.ProtocolError) as err:
         if task.given_up.is_set():
-            return
-        log.warning("task %s: its package's host crashed: %s", claimed.id, err or "it ended")
-        answer = protocol.Error("passing", CRASHED)
-    if isinstance(answer, protocol.Error):
+            return None
+        log.warning("task %s: its package's host crashed: %s", task.claimed.id, err or "it ended")
+        return protocol.Error("passing", CRASHED)
+
+
+def _end(
+    store: Store, context: Context, task: RunningTask, read: Read | None, answer: protocol.Done | protocol.Error
+) -> None:
+    """Ends the task as the answer says: done with the read's counts, or tried again or failed, its read cleaned up."""
+    if read is not None and isinstance(answer, protocol.Error):
         read.clean_up()
     with store.transaction(context) as tx:
         if isinstance(answer, protocol.Done):
-            finish_read(tx, claimed, read.counts())
+            assert read is not None  # noqa: S101 - only a read that was started is done
+            finish_read(tx, task.claimed, read.counts())
         elif answer.error_class == "passing":
-            retry(tx, claimed, settings, PassingError(answer.message))
+            retry(tx, task.claimed, task.settings, PassingError(answer.message))
         else:
-            fail(tx, claimed, LastingError(answer.message))
+            fail(tx, task.claimed, LastingError(answer.message))
+
+
+def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> None:
+    """Runs the claimed read task with the host, in the task's tenant (`context`), and ends it.
+
+    A slice with a read open already is tried again later, as a passing error. A host that ends,
+    or answers a line that is not a message, before its `done` or `error` has crashed: the read is
+    cleaned up and the task tried again, unless the task was `given_up` (its lease lost,
+    `renewal.py`), whose host is killed for it: then nothing more is written. Raises
+    `LeaseLostError` when a block finds the task's claim lost: that block is not written.
+    """
+    partition = _partition_of(store, context, task.claimed)
+    complete = _is_complete(partition)
+    try:
+        read = start_read(store, context, _dataset(partition), [cast(Values, partition.values)] if complete else None)
+    except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
+        _end(store, context, task, None, protocol.Error("passing", str(err)))
+        return
+    local_name = partition.dataset_name.removeprefix(f"{partition.package}.")
+    host.send(protocol.Read(local_name, partition.values, None if complete else partition.position, BLOCK_SIZE))
+    answer = _answer(read, host, task)
+    if answer is not None:
+        _end(store, context, task, read, answer)
