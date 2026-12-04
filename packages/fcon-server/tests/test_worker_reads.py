@@ -256,3 +256,20 @@ def test_a_read_given_up_writes_nothing_when_its_host_is_killed(
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
         attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
     assert (ended, attempts) == (Ended("claimed", None), [])
+
+
+def test_a_read_of_a_slice_being_read_already_is_tried_again_later(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    first = claimed_read(store, tenant, recorded.hosted.package)
+    run_read(store, tenant, RunningTask(first, default_settings()), host)  # done, its versions open until sealed
+    second = claimed_read(store, tenant, recorded.hosted.package)
+
+    run_read(store, tenant, RunningTask(second, default_settings()), host)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": second.id})
+        [attempt] = tx.fetch_all(Attempt, _ATTEMPTS, {"id": second.id})
+    assert ended == Ended("queued", None)
+    assert attempt.outcome == "retried"
+    assert attempt.error_message is not None and "is being read already" in attempt.error_message
