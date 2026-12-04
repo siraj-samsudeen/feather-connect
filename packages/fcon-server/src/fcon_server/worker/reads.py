@@ -9,6 +9,7 @@ the read's counts go on the task in the transaction that finishes it; at `error`
 cleaned up, then the task tried again or failed, as the connector classed the error.
 """
 
+import logging
 from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
@@ -25,6 +26,8 @@ from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store, Transaction
 from fcon_server.worker import protocol
 from fcon_server.worker.hosts import Host
+
+log = logging.getLogger("fcon.worker")
 
 
 @dataclass(frozen=True)
@@ -91,11 +94,13 @@ class _Fence:
 
 
 def _answers_into(read: Read, host: Host, fence: _Fence) -> protocol.Done | protocol.Error:
-    """Writes each block the host answers into the read, until its `done` or `error`."""
+    """Writes each block the host answers into the read, and logs its log lines, until its `done` or `error`."""
     while True:
         answer = host.receive()
         if isinstance(answer, protocol.Block):
             read.add_block(answer.records, answer.cursor, answer.position, fence=fence)
+        elif isinstance(answer, protocol.Log):
+            log.info("task %s: %s", fence.claimed.id, answer.message)
         elif isinstance(answer, protocol.Done | protocol.Error):
             return answer
 
