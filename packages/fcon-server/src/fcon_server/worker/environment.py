@@ -13,9 +13,15 @@ ALLOWED_ON_WINDOWS = ("PATH", "SYSTEMROOT", "TEMP", "TMP")  # Python needs SYSTE
 ALLOWED_ELSEWHERE = ("PATH", "HOME", "LANG")  # LANG: the locale, so text is read as UTF-8
 
 
-def host_environment(worker: Mapping[str, str], package_folder: Path, *, is_windows: bool) -> dict[str, str]:
-    """The variables a host for the package in `package_folder` starts with, taken from the worker's `worker`."""
+def host_environment(
+    worker_environment: Mapping[str, str], package_folder: Path, *, is_windows: bool
+) -> dict[str, str]:
+    """The variables a host for the package in `package_folder` starts with.
+
+    Only the allowed names the worker's own environment has are copied from it (the caller passes
+    `os.environ`), and `PYTHONPATH` is the package folder, whatever the worker's was.
+    """
     allowed = ALLOWED_ON_WINDOWS if is_windows else ALLOWED_ELSEWHERE
-    environment = {name: worker[name] for name in allowed if name in worker}
+    environment = {name: worker_environment[name] for name in allowed if name in worker_environment}
     environment["PYTHONPATH"] = str(package_folder)
     return environment
