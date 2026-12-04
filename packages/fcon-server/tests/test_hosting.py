@@ -13,6 +13,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -206,6 +207,23 @@ class TestARealHost:
         assert "the package printed ****" in caplog.text
         assert TOKEN not in caplog.text
 
+    def test_a_secret_used_as_a_field_name_is_stored_masked(
+        self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(
+            source(
+                'yield fc.Block([{"order_id": 2, "amount": 1, os.environ.get("X", "") + ctx.settings.token.reveal(): 1}])'
+            ).replace(
+                "class Shop(fc.Source):",
+                "class S(fc.Settings):\n    token: fc.Secret = fc.Secret('shop_token')\n\nclass Shop(fc.Source):\n    settings = S",
+            )
+        )
+
+        run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert "****" in stored(store, tenant, read)[0]
+        assert TOKEN not in str(stored(store, tenant, read))
+
     def test_the_host_finds_no_server_variable_and_no_database_address(
         self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -349,6 +367,21 @@ class TestARealHost:
         assert f"read task {claimed.id} of tenant {claimed.tenant_id}, dataset orders, ended done" in caplog.text
         assert "2 blocks, 2 records, 1 set aside, 0 calls" in caplog.text
         assert str(claimed.claim_token) not in caplog.text
+
+
+def test_closing_a_host_whose_child_holds_its_output_does_not_wait_for_the_child(
+    package: Package, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package.write(
+        source('import subprocess, sys\nsubprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])')
+    )
+    running = start_host([str(package.folder)])
+    monkeypatch.setattr("fcon_server.hosting.process.OUTPUT_WAIT_S", 1.0)
+    started = time.monotonic()
+
+    running.close()
+
+    assert time.monotonic() - started < 10
 
 
 class TestCrashKinds:
@@ -504,6 +537,48 @@ class TestAHostThatBreaksTheRules:
 
         assert ending.calls == 0
 
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            {"type": TOKEN},
+            {"type": "end", "outcome": TOKEN},
+            {"type": "end", "outcome": "passing", "retry_after_s": TOKEN},
+        ],
+    )
+    def test_a_reason_built_from_what_the_host_sent_is_masked(
+        self, claimed: ClaimedTask, read: Read, package: Package, frame: dict[str, object]
+    ) -> None:
+        ending = run_read(ScriptedHost((frame, b"")), claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.outcome == "lasting"
+        assert TOKEN not in str(ending.reason)
+
+    def test_a_key_the_store_cannot_keep_is_set_aside_and_a_cursor_it_cannot_keep_fails_the_read(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(
+            block(CrossingRecord("a\x00b", {"order_id": "a\x00b", "amount": 1}), cursor=None),
+            block(CrossingRecord("1", {"order_id": 1, "amount": 1}), cursor="a\x00b"),
+        )
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert [(each.key, each.reason) for each in ending.set_aside] == [
+            ("a\x00b", "the key holds a NUL character, which the store cannot keep")
+        ]
+        assert (ending.outcome, ending.reason) == (
+            "lasting",
+            "the read cursor holds a NUL character, which the store cannot keep",
+        )
+
+    def test_a_host_gone_with_an_os_error_has_crashed(self, claimed: ClaimedTask, read: Read, package: Package) -> None:
+        host = ScriptedHost(block(CrossingRecord("1", {"order_id": 1, "amount": 1})))
+        host.outgoing = _Refusing(OSError(22, "Invalid argument"))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.outcome == "crashed"
+
     def test_a_log_line_is_masked_again_by_the_supervisor(
         self, claimed: ClaimedTask, read: Read, package: Package, caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -593,6 +668,17 @@ class TestAHostThatBreaksTheRules:
         ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
 
         assert ending.outcome == "lasting"
+
+
+class _Refusing(io.BytesIO):
+    """Refuses every write with the error it is given."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__()
+        self.error = error
+
+    def write(self, data: object) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]  # refuses everything
+        raise self.error
 
 
 class _BrokenAfter(io.BytesIO):

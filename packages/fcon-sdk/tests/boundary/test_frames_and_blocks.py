@@ -153,6 +153,57 @@ class TestCrossingBlocks:
             decode_block(arrow_stream(table))
 
 
+def hub_columns(rows: int, keys: Any = None) -> dict[str, Any]:
+    return {
+        "_fcon_source_key": pa.array(keys if keys is not None else [str(n) for n in range(rows)], pa.string()),
+        "_fcon_invalid": pa.nulls(rows, pa.string()),
+    }
+
+
+class TestHostileBlocks:
+    """Blocks no host writes, which a hostile package could send: each is a protocol break, never a raw error."""
+
+    @pytest.mark.parametrize(
+        ("columns", "reason"),
+        [
+            ({"_fcon_person": pa.array(["p"])}, "the block's column _fcon_person is the hub's own"),
+            ({"at": pa.array([2**62], pa.timestamp("us"))}, "the block's values do not read back"),
+            ({"day": pa.array([2**30], pa.date32())}, "the block's values do not read back"),
+        ],
+    )
+    def test_a_column_that_cannot_be_the_hubs_or_read_back_is_refused(
+        self, columns: dict[str, Any], reason: str
+    ) -> None:
+        with pytest.raises(ProtocolError, match=reason):
+            decode_block(arrow_stream(pa.table(columns | hub_columns(1))))
+
+    def test_a_record_without_its_source_key_is_refused(self) -> None:
+        with pytest.raises(ProtocolError, match="a record crossed without its source key"):
+            decode_block(arrow_stream(pa.table({"order_id": [1]} | hub_columns(1, [None]))))
+
+    def test_a_block_naming_the_source_key_twice_is_refused(self) -> None:
+        keys = pa.array(["1"], pa.string())
+        table = pa.Table.from_arrays(
+            [keys, keys, pa.nulls(1, pa.string())],
+            names=["_fcon_source_key", "_fcon_source_key", "_fcon_invalid"],
+        )
+
+        with pytest.raises(ProtocolError, match="the block has no _fcon_source_key column of texts"):
+            decode_block(arrow_stream(table))
+
+    def test_a_json_value_that_does_not_read_back_as_a_decimal_is_refused(self) -> None:
+        field = pa.field("amount", pa.string(), metadata={b"fcon.json": b"1"})
+        table = pa.Table.from_arrays(
+            [pa.array(['{"$decimal": "zz"}']), *hub_columns(1).values()],
+            schema=pa.schema(
+                [field, pa.field("_fcon_source_key", pa.string()), pa.field("_fcon_invalid", pa.string())]
+            ),
+        )
+
+        with pytest.raises(ProtocolError, match="the block's column amount does not read back"):
+            decode_block(arrow_stream(table))
+
+
 def arrow_stream(table: Any) -> bytes:
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, table.schema) as writer:
