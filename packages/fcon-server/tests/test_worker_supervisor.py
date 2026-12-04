@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
@@ -56,6 +56,8 @@ orders = fc.Dataset("orders", source=MemorySource([{"id": 1}, {"id": 2}], key="i
 orders_flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
 slow = fc.Dataset("slow", source=Slow([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
 slow_flow = fc.Flow("slow-copy", slow, to=[MemoryDestination("slow-copy-destination")])
+slower = fc.Dataset("slower", source=Slow([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
+slower_flow = fc.Flow("slower-copy", slower, to=[MemoryDestination("slower-copy-destination")])
 """
 
 
@@ -210,3 +212,19 @@ def test_a_worker_runs_a_read_of_a_version_it_hosts_to_its_end(
 
     with worker_running(store, tenant, code):
         assert wait_for(lambda: task_state(store, tenant, read) == "done")
+
+
+def test_a_worker_running_its_tasks_at_once_claims_no_more(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    reads = [queue_read(store, tenant, code.hosted.package, dataset) for dataset in ("slow", "slower")]
+
+    def states() -> list[str]:
+        return sorted(task_state(store, tenant, each) for each in reads)
+
+    with worker_running(store, tenant, code, settings=replace(QUICK, tasks_at_once=1)):
+        assert wait_for(lambda: states() == ["claimed", "queued"])
+        time.sleep(0.5)  # the first read is still at its blocks, a second apart
+        assert states() == ["claimed", "queued"]
+        assert wait_for(lambda: states() == ["done", "done"])
