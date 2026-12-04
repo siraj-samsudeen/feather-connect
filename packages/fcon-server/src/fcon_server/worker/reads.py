@@ -1,0 +1,122 @@
+"""A read task's effect, run by a worker (running-work, "Running a read"; design decision 7).
+
+The task names its partition: a slice of a dataset, the whole dataset being its one partition.
+From it come the dataset's definition at the task's package version and the slice's values. A
+`Full()` read is a complete read of the slice; any other a changes-only read from the slice's
+position. The host reads the source; each block it answers is written by `Read.add_block` in a
+transaction fenced by the task's token, so a worker that lost its claim writes nothing. At `done`
+the read's counts go on the task in the transaction that finishes it; at `error` the read is
+cleaned up and the task tried again or failed, as the connector classed the error.
+"""
+
+from dataclasses import dataclass
+from typing import Any, cast
+from uuid import UUID
+
+from fcon_sdk.core.partitions import Field, Scheme, Values
+from fcon_sdk.values import JsonValue
+from fcon_server.data.reading import BLOCK_SIZE, Read, start_read
+from fcon_server.data.versions import Dataset
+from fcon_server.engine.attempts import finish_read
+from fcon_server.engine.claims import ClaimedTask
+from fcon_server.engine.leases import renew
+from fcon_server.engine.settings import Settings
+from fcon_server.store.context import Context
+from fcon_server.store.transaction import Store, Transaction
+from fcon_server.worker import protocol
+from fcon_server.worker.hosts import Host
+
+
+@dataclass(frozen=True)
+class _Partition:
+    """The task's partition, with its dataset's catalog entry and definition at the task's version."""
+
+    dataset_id: UUID
+    dataset_name: str
+    package: str
+    values: dict[str, JsonValue]
+    position: JsonValue
+    definition: dict[str, object]
+    package_version_id: UUID
+
+
+_PARTITION = """
+    SELECT dataset.id AS dataset_id, dataset.name AS dataset_name, dataset.package, partition."values",
+        partition.position, definition.definition, version.id AS package_version_id
+    FROM fcon.partition AS partition
+    JOIN fcon.catalog_entry AS dataset
+        ON dataset.tenant_id = partition.tenant_id AND dataset.id = partition.dataset_id
+    JOIN fcon.package_version AS version
+        ON version.tenant_id = dataset.tenant_id AND version.package = dataset.package AND version.version = %(version)s
+    JOIN fcon.catalog_definition AS definition
+        ON definition.tenant_id = version.tenant_id AND definition.package_version_id = version.id
+            AND definition.entry_id = dataset.id
+    WHERE partition.tenant_id = %(tenant_id)s AND dataset.tenant_id = %(tenant_id)s
+        AND version.tenant_id = %(tenant_id)s AND definition.tenant_id = %(tenant_id)s
+        AND partition.id = %(partition_id)s
+"""
+
+
+def _dataset(partition: _Partition) -> Dataset:
+    """What the read needs to know of the dataset, from its definition."""
+    definition = partition.definition
+    shape = cast(dict[str, object] | None, definition["shape"])
+    # Any: each a Field's own attributes, as the catalog wrote them
+    fields = cast(list[dict[str, Any]], definition["partition"])
+    return Dataset(
+        id=partition.dataset_id,
+        key_field=str(definition["key"]),
+        scheme=Scheme(tuple(Field(**each) for each in fields), str(definition["time_zone"])),
+        shape=None if shape is None else tuple(shape),
+        allows_empty=bool(definition["allow_empty"]),
+        package_version_id=partition.package_version_id,
+    )
+
+
+def _is_complete(partition: _Partition) -> bool:
+    """Whether the dataset's change is found by reading it whole (`Full()`), so its read is complete."""
+    change = cast(dict[str, object] | None, partition.definition["change"])
+    return change is not None and change["kind"] == "full"
+
+
+@dataclass(frozen=True)
+class _Fence:
+    """Renews the task's lease with its token inside a block's transaction: a lost claim rolls the block back."""
+
+    claimed: ClaimedTask
+    settings: Settings
+
+    def __call__(self, tx: Transaction) -> None:
+        renew(tx, self.claimed, self.settings)
+
+
+def _answers_into(read: Read, host: Host, fence: _Fence) -> protocol.Done:
+    """Writes each block the host answers into the read, until its `done`."""
+    while True:
+        answer = host.receive()
+        if isinstance(answer, protocol.Block):
+            read.add_block(answer.records, answer.cursor, answer.position, fence=fence)
+        elif isinstance(answer, protocol.Done):
+            return answer
+
+
+def run_read(store: Store, context: Context, claimed: ClaimedTask, host: Host, settings: Settings) -> None:
+    """Runs the claimed read task with the host, in the task's tenant (`context`), and ends it.
+
+    Raises `LeaseLostError` when the task's claim is lost (nothing more is written), `EOFError`
+    when the host ends, and `ProtocolError` for a line from it that is not a message.
+    """
+    with store.transaction(context) as tx:
+        partition = tx.fetch_one(
+            _Partition, _PARTITION, {"partition_id": claimed.partition_id, "version": claimed.package_version}
+        )
+    assert partition is not None  # noqa: S101 - a read task's partition and version are in its tenant's catalog
+    values = cast(Values, partition.values)
+    complete = _is_complete(partition)
+    read = start_read(store, context, _dataset(partition), [values] if complete else None)
+    local_name = partition.dataset_name.removeprefix(f"{partition.package}.")
+    position = None if complete else partition.position
+    host.send(protocol.Read(local_name, partition.values, position, BLOCK_SIZE))
+    _answers_into(read, host, _Fence(claimed, settings))
+    with store.transaction(context) as tx:
+        finish_read(tx, claimed, read.counts())

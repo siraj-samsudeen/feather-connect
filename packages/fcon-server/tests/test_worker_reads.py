@@ -112,7 +112,7 @@ _ENDED = "SELECT state, records_read FROM fcon.task WHERE tenant_id = %(tenant_i
 _OPEN_RECORDS = """
     SELECT block.data FROM fcon.record_block AS block
     JOIN fcon.version AS version ON version.tenant_id = block.tenant_id AND version.id = block.version_id
-    WHERE block.tenant_id = %(tenant_id)s AND version.dataset_id = %(dataset_id)s
+    WHERE block.tenant_id = %(tenant_id)s AND version.tenant_id = %(tenant_id)s AND version.dataset_id = %(dataset_id)s
         AND version.state = 'open' AND block.kind = 'records'
 """
 
