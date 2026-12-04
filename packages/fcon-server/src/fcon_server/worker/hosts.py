@@ -41,7 +41,11 @@ class HostedCode:
 
 
 class Host:
-    """A running package host: send it `read` and `stop`, receive its answers, stop or kill it."""
+    """A running package host: send it `read` and `stop`, receive its answers, stop or kill it.
+
+    `kill` may come from another thread than the one receiving, which then gets `EOFError`; that
+    thread closes the host's pipes with `close` (or `stop`) once it is done with it.
+    """
 
     def __init__(self, process: subprocess.Popen[bytes], stdin: IO[bytes], stdout: IO[bytes]) -> None:
         self._process = process
@@ -68,12 +72,15 @@ class Host:
             self._process.wait(LEAVE_WITHIN_S)
         except OSError, subprocess.TimeoutExpired:
             self.kill()
-        self._stdout.close()
+        self.close()
 
     def kill(self) -> None:
         """Ends the host at once, whatever it is doing."""
         self._process.kill()
         self._process.wait()
+
+    def close(self) -> None:
+        """Closes the pipes to and from the host, once it has ended."""
         for pipe in (self._stdin, self._stdout):
             pipe.close()
 
