@@ -80,8 +80,19 @@ def test_a_line_over_the_size_limit_is_refused():
         b'["log", "a list"]\n',
         b'{"type": "done", "records": {"$date": "not a date"}}\n',
         b'{"type": "log", "message": "\xff"}\n',
+        b'{"type": "done", "records": {"$decimal": "twelve"}}\n',
     ],
-    ids=["unknown type", "no type", "missing field", "extra field", "not JSON", "not an object", "bad tag", "not UTF-8"],
+    ids=[
+        "unknown type",
+        "no type",
+        "missing field",
+        "extra field",
+        "not JSON",
+        "not an object",
+        "bad date",
+        "not UTF-8",
+        "bad decimal",
+    ],
 )
 def test_a_line_that_is_not_a_known_message_is_refused(line: bytes):
     with pytest.raises(ProtocolError):
