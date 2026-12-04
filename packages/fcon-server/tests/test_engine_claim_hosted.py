@@ -54,3 +54,12 @@ def test_a_claim_for_hosted_versions_leaves_tasks_of_other_versions(store: Store
 
     assert claimed is not None
     assert claimed.id == wanted
+
+
+def test_a_claim_for_some_kinds_leaves_tasks_of_other_kinds(store: Store, tenant: Context, flow_id: UUID):
+    add_deliver(store, tenant, flow_id, "1.0")
+
+    with store.transaction(tenant) as tx:
+        claimed = claim(tx, SETTINGS, hosted=[(package_of(store, tenant, flow_id), "1.0")], kinds=["read"])
+
+    assert claimed is None
