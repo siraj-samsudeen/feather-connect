@@ -13,15 +13,19 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from uuid import UUID
 
 import pytest
+from psycopg.types.json import Jsonb
 
+from fcon_server.engine.runs import NewRun, add_run
+from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.migrate import upgrade
 from fcon_server.store.pool import OneConnectionEach
-from fcon_server.store.tables import PACKAGE_VERSION
+from fcon_server.store.tables import CATALOG_ENTRY, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.code import code_checksum
@@ -106,6 +110,26 @@ def test_the_list_of_workers_is_a_table_for_people(database: str, fcon: Fcon):
     assert heading.split() == ["WORKER", "CODE", "HOSTS", "LAST", "HEARD", "FROM", "STATE"]
     assert row.split()[:4] == [str(worker_id), "0.0.0", "orders", "1.0"]
     assert row.split()[-1] == "running"
+
+
+def queue_read(database_url: str, version: str) -> None:
+    """A run of a flow of the package orders at `version`, with a read task queued on that version."""
+    with store_on(database_url).transaction(DEFAULT) as tx:
+        recorded_version = tx.insert(PACKAGE_VERSION, {"package": "orders", "version": version, "checksum": "0" * 64})
+        entry = {"kind": "flow", "name": "orders.orders-copy", "package": "orders", "is_in_code": True}
+        flow = tx.insert(CATALOG_ENTRY, {**entry, "package_version_id": recorded_version["id"]})
+        flow_id = UUID(str(flow["id"]))
+        partition = tx.insert(PARTITION, {"dataset_id": new_id(), "values": Jsonb({}), "values_key": "{}"})
+        run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="backfill"))
+        add_task(tx, NewTask("read", flow_id, version, run_id=run_id, partition_id=UUID(str(partition["id"]))))
+
+
+def test_the_list_names_the_versions_waiting_work_needs_and_no_worker_hosts(database: str, fcon: Fcon):
+    queue_read(database, "1.0")
+
+    code, output = fcon("workers")
+
+    assert (code, output) == (0, "no worker is running.\nno worker hosts orders 1.0, which waiting work needs.\n")
 
 
 def test_the_list_says_when_there_are_no_workers(database: str, fcon: Fcon):
