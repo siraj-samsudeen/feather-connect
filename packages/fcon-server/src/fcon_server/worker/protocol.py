@@ -18,6 +18,12 @@ from typing import Literal, cast
 
 from fcon_sdk.values import JsonValue
 
+LONGEST_LINE = 16 * 1024 * 1024  # bytes: a block of records as one line, set in this build (#45)
+
+
+class ProtocolError(Exception):
+    """A line from a host that is not a message of this protocol: the supervisor ends that host as crashed."""
+
 
 @dataclass(frozen=True)
 class Read:
@@ -121,7 +127,12 @@ def encode_message(message: Message) -> bytes:
 
 
 def decode_message(line: bytes) -> Message:
-    """The message one line of JSON holds."""
+    """The message one line of JSON holds.
+
+    Raises `ProtocolError` when the line is longer than `LONGEST_LINE`.
+    """
+    if len(line) > LONGEST_LINE:
+        raise ProtocolError(f"a line of {len(line)} bytes is longer than {LONGEST_LINE}")
     body = json.loads(line, object_hook=_untagged)
     kind = _KINDS[body.pop("type")]
     return kind(**body)
