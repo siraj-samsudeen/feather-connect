@@ -196,5 +196,8 @@ def _parsed(line: bytes) -> object:
 
 
 def log_line_from_stderr(raw: bytes) -> str:
-    """The text of one line a host wrote to its standard error, for the worker's log, cut at `LONGEST_LOG_LINE`."""
-    return raw.decode()[:LONGEST_LOG_LINE].rstrip("\r\n")
+    """The text of one line a host wrote to its standard error, for the worker's log, cut at `LONGEST_LOG_LINE`.
+
+    Bytes that are not UTF-8 (a package's own output, a Windows code page) become U+FFFD rather than an error.
+    """
+    return raw.decode(errors="replace")[:LONGEST_LOG_LINE].rstrip("\r\n")
