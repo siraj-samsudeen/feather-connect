@@ -7,11 +7,16 @@ need that no live worker hosts.
 """
 
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import pytest
 
+from fcon_server.engine.runs import NewRun, add_run
+from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
+from fcon_server.store.tables import CATALOG_ENTRY, PACKAGE_VERSION
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
@@ -24,6 +29,24 @@ ORDERS_1 = Hosted("orders", "1.0")
 
 def viewer(context: Context) -> Caller:
     return Caller(context, Role.VIEWER)
+
+
+@pytest.fixture
+def queue_read(store: Store, new_partition: Callable[[Context], UUID]) -> Callable[[Context, Hosted], None]:
+    """A queuer of reads: each a run of a flow of the package, recorded at that version, with its read task queued."""
+
+    def queue(context: Context, hosted: Hosted) -> None:
+        """Records the package version with one flow, and queues a run of it with a read on that version."""
+        partition_id = new_partition(context)
+        with store.transaction(context) as tx:
+            version = tx.insert(PACKAGE_VERSION, {**asdict(hosted), "checksum": "0" * 64})
+            entry = {"kind": "flow", "name": f"{hosted.package}.copy-{hosted.version}", "package": hosted.package}
+            flow = tx.insert(CATALOG_ENTRY, {**entry, "package_version_id": version["id"], "is_in_code": True})
+            run_id = add_run(tx, NewRun(flow_id=flow["id"], started_by="backfill"))
+            read = NewTask("read", flow["id"], hosted.version, run_id=run_id, partition_id=partition_id)
+            add_task(tx, read)
+
+    return queue
 
 
 def test_a_started_worker_is_listed_with_what_it_hosts(store: Store, tenant: Context):
@@ -62,3 +85,12 @@ def test_a_stopped_worker_is_no_longer_listed(store: Store, tenant: Context):
     stop_worker(store, tenant, worker_id)
 
     assert list_workers(store, viewer(tenant)).workers == ()
+
+
+def test_a_version_queued_reads_need_and_no_worker_hosts_is_pointed_out(
+    store: Store, tenant: Context, queue_read: Callable[[Context, Hosted], None]
+):
+    queue_read(tenant, ORDERS_1)
+    start_worker(store, tenant, "0.0.0", (Hosted("orders", "2.0"),))
+
+    assert list_workers(store, viewer(tenant)).unhosted == (ORDERS_1,)
