@@ -72,7 +72,8 @@ later the workers page; the alert for a failed task (R11.2) comes with the alert
 
 ### Modified Capabilities
 
-- `deployment`: production runs a worker beside the server, from the same image.
+- `deployment`: production runs a worker beside the server, from the same image (an added
+  requirement).
 
 ## Impact
 
