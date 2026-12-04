@@ -6,6 +6,7 @@ need that no live worker hosts.
 `fcon workers` prints it; the workers page will show the same. Each test has a tenant of its own.
 """
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -32,3 +33,14 @@ def test_a_started_worker_is_listed_with_what_it_hosts(store: Store, tenant: Con
 
     assert (listed.id, listed.code_version, listed.hosts, listed.is_gone) == (worker_id, "0.0.0", (ORDERS_1,), False)
     assert abs(datetime.now(UTC) - listed.last_heard_at) < timedelta(seconds=5)
+
+
+def test_a_worker_silent_for_over_half_a_minute_is_shown_as_gone(
+    store: Store, tenant: Context, force_worker: Callable[..., None]
+):
+    worker_id = start_worker(store, tenant, "0.0.0", (ORDERS_1,))
+    force_worker(tenant, worker_id, last_heard_at=datetime.now(UTC) - timedelta(seconds=31))
+
+    [listed] = list_workers(store, viewer(tenant)).workers
+
+    assert listed.is_gone

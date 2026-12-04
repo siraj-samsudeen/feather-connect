@@ -3,7 +3,7 @@
 `new_flow` and `new_partition`: makers of a flow in the catalog and of a partition, each of a
 tenant's own, for the engine's tests, whose runs and tasks name them by foreign key; `flow_id`:
 one flow of the test's tenant.
-`force_task` and `force_run`: set a task's or a run's columns by hand, for the engine's tests that
+`force_task`, `force_run` and `force_worker`: set a task's, a run's or a worker's columns by hand, for the engine's tests that
 need a state no move makes yet, or a time the database's clock can't be moved to (ADR 0029).
 """
 
@@ -96,6 +96,12 @@ def force_task(database_url: str) -> Callable[..., None]:
 def force_run(database_url: str) -> Callable[..., None]:
     """A setter of one run's columns, on a connection of its own, committed at once."""
     return _forcer(database_url, "run")
+
+
+@pytest.fixture
+def force_worker(database_url: str) -> Callable[..., None]:
+    """A setter of one worker's columns, on a connection of its own, committed at once."""
+    return _forcer(database_url, "worker")
 
 
 @pytest.fixture
