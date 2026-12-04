@@ -1,5 +1,7 @@
-"""The list of workers (engine-workers, design decisions 5 and 6): workers not stopped, those silent for 30 s
-shown as gone, and the package versions queued reads need that no live worker hosts.
+"""The list of workers (engine-workers, design decisions 5 and 6).
+
+Workers not stopped, those silent for 30 s shown as gone, and the package versions queued reads
+need that no live worker hosts.
 
 `fcon workers` prints it; the workers page will show the same. Each test has a tenant of its own.
 """
