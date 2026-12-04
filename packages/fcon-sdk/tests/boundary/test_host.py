@@ -22,6 +22,7 @@ from fcon_sdk.boundary.host import OUT_OF_MEMORY_EXIT, serve
 from fcon_sdk.boundary.secrets import Redactor, secrets_for_task
 from fcon_sdk.boundary.web import WebClient
 from fcon_sdk.changes import Retry
+from fcon_sdk.values import JsonValue
 
 TOKEN = "tok-3f9a-secret"
 
@@ -41,7 +42,7 @@ class Shop(fc.Source):
                         {"order_id": 2, "amount": "ten"}], cursor=2)
         yield fc.Block([{"order_id": 3, "amount": 30}], cursor=3, deletes=[fc.Deleted("9")], last=True)
 
-orders = fc.Dataset("orders", source=Shop(), key="order_id", shape={"order_id": int, "amount": int})
+orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full(), shape={"order_id": int, "amount": int})
 
 @orders.transform
 def add_region(change, ctx):
@@ -54,7 +55,7 @@ type WritePackage = Callable[[str], str]
 @pytest.fixture
 def package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WritePackage:
     """Writes a package module under a name of its own and gives the name."""
-    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.syspath_prepend(str(tmp_path))  # pyright: ignore[reportUnknownMemberType]  # pytest leaves its type open
 
     def write(code: str) -> str:
         name = f"shop_flows_{uuid.uuid4().hex}"
@@ -98,7 +99,7 @@ def without_logs(frames: list[Frame]) -> list[Frame]:
     return [frame for frame in frames if frame.type != "log"]
 
 
-def ending(frames: list[Frame]) -> dict[str, object]:
+def ending(frames: list[Frame]) -> dict[str, JsonValue]:
     (end,) = [frame for frame in frames if frame.type == "end"]
     return end.header
 
@@ -113,7 +114,11 @@ class TestARead:
         assert first.header == {"type": "block", "cursor": 2, "deletes": [], "last": False, "read": 2, "calls": 0}
         assert decode_block(first.body) == [
             CrossingRecord("1", {"order_id": 1, "amount": 10, "note": "token ****", "region": "in"}),
-            CrossingRecord("2", {"order_id": 2, "amount": "ten", "region": "in"}, "amount is a text, not a whole number"),
+            CrossingRecord(
+                "2",
+                {"order_id": 2, "amount": "ten", "note": None, "region": "in"},
+                "amount is a text, not a whole number",
+            ),
         ]
         assert (second.header["deletes"], second.header["last"]) == (["9"], True)
         assert end.header == {"type": "end", "outcome": "done", "complete": True, "calls": 0}
@@ -149,7 +154,7 @@ class TestARead:
             class Shop(fc.Source):
                 def read(self, ctx, pos, partition=None):
                     yield fc.Block([{"order_id": 1}], cursor=1)
-            orders = fc.Dataset("orders", source=Shop(), key="order_id")
+            orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
         """)
 
         assert ending(host(read_task(module), ACK))["complete"] is False
@@ -162,7 +167,7 @@ class TestARead:
             class Shop(fc.Source):
                 def read(self, ctx, pos, partition=None):
                     yield fc.Block([{"order_id": 1}, {"order_id": 2}, {"amount": 5}], last=True)
-            orders = fc.Dataset("orders", source=Shop(), key="order_id")
+            orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
             @orders.transform
             def drop_first(change, ctx):
                 return fc.Skip if change.key == "1" else change
@@ -171,8 +176,28 @@ class TestARead:
         (block, _) = host(read_task(module), ACK)
 
         assert decode_block(block.body) == [
-            CrossingRecord("2", {"order_id": 2}),
-            CrossingRecord("", {"amount": 5}, "the record has no order_id, the dataset's key"),
+            CrossingRecord("2", {"order_id": 2, "amount": None}),  # a field a record lacks is null in its row
+            CrossingRecord("", {"order_id": None, "amount": 5}, "the record has no order_id, the dataset's key"),
+        ]
+
+    def test_a_record_a_transform_cannot_take_crosses_set_aside_with_the_reason(self, package: WritePackage) -> None:
+        module = package("""
+            import fcon_sdk as fc
+            class Shop(fc.Source):
+                def read(self, ctx, pos, partition=None):
+                    yield fc.Block([{"order_id": 1, "read_at": ctx.clock().tzname()}], last=True)
+            orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
+            @orders.transform
+            def broken(change, ctx):
+                raise ValueError("no rate for " + change.record["read_at"])
+        """)
+
+        (block, _) = host(read_task(module), ACK)
+
+        assert decode_block(block.body) == [
+            CrossingRecord(
+                "1", {"order_id": 1, "read_at": "UTC"}, "a dataset transform failed: ValueError: no rate for UTC"
+            )
         ]
 
     def test_a_slice_read_gets_its_partition(self, package: WritePackage) -> None:
@@ -181,7 +206,7 @@ class TestARead:
             class Shop(fc.Source):
                 def read(self, ctx, pos, partition=None):
                     yield fc.Block([{"order_id": 1, "slice": repr(partition)}], last=True)
-            orders = fc.Dataset("orders", source=Shop(), key="order_id")
+            orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
         """)
         partition = {"values": {"day": "2026-10-18"}, "starts_at": "2026-10-18T00:00:00+00:00", "ends_at": None}
 
@@ -194,8 +219,11 @@ class TestARead:
         )
 
     def test_a_shape_check_asked_to_fail_the_version_fails_the_read(self, package: WritePackage) -> None:
-        module = package(PACKAGE.replace('shape={"order_id": int, "amount": int}', 'shape={"amount": int}, '
-                                         'on_invalid="fail_version"'))
+        module = package(
+            PACKAGE.replace(
+                'shape={"order_id": int, "amount": int}', 'shape={"amount": int}, on_invalid="fail_version"'
+            )
+        )
 
         assert ending(host(read_task(module))) == {
             "type": "end",
@@ -216,13 +244,14 @@ def failing_source(raised: str) -> str:
         from datetime import timedelta
         class Settings(fc.Settings):
             token: fc.Secret = fc.Secret("shop_token")
+            region: str = "eu"
         class Shop(fc.Source):
             settings = Settings
             def read(self, ctx, pos, partition=None):
                 secret = ctx.settings.token.reveal()
                 raise {raised}
                 yield
-        orders = fc.Dataset("orders", source=Shop(), key="order_id")
+        orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
     """
 
 
@@ -310,7 +339,7 @@ LOOKING_UP = """
         def read(self, ctx, pos, partition=None):
             yield fc.Block([{"order_id": 1, "customer": "c1"}, {"order_id": 2, "customer": "c1"}])
             yield fc.Block([{"order_id": 3, "customer": "c1"}], last=True)
-    orders = fc.Dataset("orders", source=Shop(), key="order_id")
+    orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
     @orders.transform
     def add_name(change, ctx):
         customers = ctx.lookup("customers")
@@ -387,7 +416,7 @@ class _Answers(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"answer")
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002  # the base class's name
+    def log_message(self, format: str, *args: object) -> None:  # the base class's name
         """Keeps the test's output quiet."""
 
 

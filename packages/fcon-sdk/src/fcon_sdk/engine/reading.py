@@ -101,7 +101,7 @@ def _keyed(records: Iterable[Record], key_field: str) -> tuple[list[Record], lis
     return keyed, without
 
 
-def _transformed(change: SourceChange, transform: Callable[..., object], ctx: Context) -> SourceChange | str | None:
+def transformed(change: SourceChange, transform: Callable[..., object], ctx: Context) -> SourceChange | str | None:
     """What one dataset transform makes of a change: a change, None for `Skip`, or why the record is set aside."""
     try:
         result = transform(change, ctx)
@@ -125,7 +125,7 @@ def _run_transforms(dataset: Dataset, records: Sequence[Record], ctx: Context) -
     for record in records:
         change: SourceChange | None = SourceChange(record_key(record, dataset.key_field), record)
         for transform in dataset.transforms:
-            outcome = _transformed(change, transform, ctx)
+            outcome = transformed(change, transform, ctx)
             if isinstance(outcome, str):
                 set_aside.append(SetAside(record_key(record, dataset.key_field), outcome))
             change = outcome if isinstance(outcome, SourceChange) else None

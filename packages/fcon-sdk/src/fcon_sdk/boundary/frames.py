@@ -19,8 +19,12 @@ BLOCK_CAP = 32 * 1024 * 1024  # bytes: a body's cap unless the supervisor sets a
 _LENGTH = struct.Struct(">I")
 
 
-class ProtocolError(Exception):
-    """What the other side sent, or is about to send, breaks the protocol: a cap passed, a frame cut short or malformed."""
+class ProtocolError(BaseException):
+    """What the other side sent, or is about to send, breaks the protocol: a cap passed, a frame cut short or malformed.
+
+    A `BaseException`, so package code's own `except Exception` (in a transform, say) cannot
+    swallow it and carry on talking out of turn.
+    """
 
 
 @dataclass(frozen=True)
