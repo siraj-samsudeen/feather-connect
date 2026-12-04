@@ -1,6 +1,6 @@
 """The `fcon` command.
 
-The operator commands (`server`, `db`, `users`, `catalog`, `settings`, `data`) say every problem they stop for
+The operator commands (`server`, `db`, `users`, `catalog`, `settings`, `data`, `workers`) say every problem they stop for
 through the error helper (fcon_cli.problems) on stderr, with exit code 2. The project commands (`new`, `check`, `run`,
 `test`, `build`, fcon_cli.project) print a report of findings, as text or `--json`, and end with 0, 1 or 2.
 """
@@ -18,6 +18,7 @@ from fcon_cli import data as data_commands
 from fcon_cli import operator_settings as settings_commands
 from fcon_cli import problems
 from fcon_cli import users as user_commands
+from fcon_cli import workers as worker_commands
 from fcon_cli.db import show_status, upgrade_database
 from fcon_cli.logs import configure_logging
 from fcon_cli.problems import ProblemError
@@ -98,6 +99,8 @@ def _parser() -> argparse.ArgumentParser:
     catalog_commands_parser.add_parser("list", help="list every flow, dataset and route the code declares now")
     _add_settings_parser(commands)
     _add_data_commands(commands)
+    workers = commands.add_parser("workers", help="list the workers, and the package versions no worker hosts")
+    workers.add_argument("--json", action="store_true", help="answer in JSON")
     project_commands.add_parsers(commands)
     return parser
 
@@ -221,7 +224,7 @@ def _database_command(command: str, clock: Clock) -> None:
 
 
 def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
-    """Runs `fcon db`, `users`, `data`, `catalog` or `settings`; False for `fcon server`, which `main` starts."""
+    """Runs `fcon db`, `users`, `data`, `catalog`, `settings` or `workers`; False for `fcon server`, which `main` starts."""
     match args.command:
         case "db":
             _database_command(args.db_command, clock or SystemClock())
@@ -233,6 +236,8 @@ def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
             _catalog_command(args)
         case "settings":
             _settings_command(args)
+        case "workers":
+            worker_commands.show_list(load_database_settings(os.environ, Path.cwd()), sys.stdout)
         case _:
             return False
     return True
