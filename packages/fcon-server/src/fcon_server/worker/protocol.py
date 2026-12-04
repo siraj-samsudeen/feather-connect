@@ -5,8 +5,10 @@ The supervisor writes `Read` and `Stop` to the host's standard input; the host a
 Each line is a JSON object whose `type` names the message. A value JSON has no type for is a
 one-member object naming its Python type: `{"$date": "2026-03-01"}`, `{"$datetime": ...}`,
 `{"$time": ...}` in ISO 8601, `{"$decimal": "12.00"}` as its own text. So that a record's own
-object never reads as a tag, its keys starting with `$` cross with one more `$`. JSON is data, never code: nothing
-here unpickles or runs what a package sent.
+object never reads as a tag, its keys starting with `$` cross with one more `$`.
+
+JSON is data, never code: nothing here unpickles or runs what a package sent. A line that is
+too long or not a known message is a `ProtocolError`, which ends the host as crashed.
 """
 
 import json
