@@ -5,7 +5,6 @@ catalog, and the kinds it runs. A claim given neither takes any task, as the eng
 claim. Every test starts with no other tenant's task queued (`empty_queue`).
 """
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import UUID
 
