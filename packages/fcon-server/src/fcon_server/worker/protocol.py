@@ -13,7 +13,7 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Literal, cast
 
 from fcon_sdk.values import JsonValue
@@ -149,5 +149,5 @@ def _parsed(line: bytes) -> object:
     """The JSON value of the line, its tagged values decoded; `ProtocolError` when it is not UTF-8 JSON."""
     try:
         return json.loads(line, object_hook=_untagged)
-    except ValueError as error:  # ValueError covers bad JSON, UTF-8 and ISO 8601
+    except (ValueError, InvalidOperation) as error:  # ValueError covers bad JSON, UTF-8 and ISO 8601
         raise ProtocolError(f"the line is not JSON as this protocol writes it: {error}") from error
