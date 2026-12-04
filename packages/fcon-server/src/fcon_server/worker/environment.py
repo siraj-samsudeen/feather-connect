@@ -16,6 +16,6 @@ ALLOWED_ELSEWHERE = ("PATH", "HOME", "LANG")  # LANG: the locale, so text is rea
 def host_environment(worker: Mapping[str, str], package_folder: Path, *, is_windows: bool) -> dict[str, str]:
     """The variables a host for the package in `package_folder` starts with, taken from the worker's `worker`."""
     allowed = ALLOWED_ON_WINDOWS if is_windows else ALLOWED_ELSEWHERE
-    environment = {name: worker[name] for name in allowed}
+    environment = {name: worker[name] for name in allowed if name in worker}
     environment["PYTHONPATH"] = str(package_folder)
     return environment
