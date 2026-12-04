@@ -517,6 +517,18 @@ class TestAHostThatBreaksTheRules:
         assert "x****: raw ****" in caplog.text
         assert TOKEN not in caplog.text
 
+    def test_a_lookups_answer_over_the_block_cap_ends_the_task_lasting(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(({"type": "lookup", "dataset": "customers", "keys": ["c1"]}, b""))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(block_cap=100), CHECKS, Customers())
+
+        assert (ending.outcome, ending.reason) == (
+            "lasting",
+            "the answer to a lookup of customers is over the block cap of 100 bytes",
+        )
+
     def test_a_forged_lookup_breaks_the_protocol(self, claimed: ClaimedTask, read: Read, package: Package) -> None:
         host = ScriptedHost(({"type": "lookup", "dataset": "customers", "keys": [1]}, b""))
 
@@ -554,6 +566,16 @@ class TestAHostThatBreaksTheRules:
         ending = run_read(ScriptedHost(), claimed, ENGINE, read, package.request(), CHECKS, Customers())
 
         assert (ending.outcome, ending.crash) == ("crashed", Crash("exited", caused_by_task=True, exit_status=1))
+
+    def test_a_host_gone_in_the_middle_of_a_frame_has_crashed(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost()
+        host.incoming = io.BytesIO(b"\0\0\0{")  # a header of 256 bytes, cut after one
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.outcome == "crashed"
 
     def test_a_host_gone_while_the_supervisor_talks_to_it_has_crashed(
         self, claimed: ClaimedTask, read: Read, package: Package

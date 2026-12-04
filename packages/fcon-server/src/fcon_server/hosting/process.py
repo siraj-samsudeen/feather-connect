@@ -117,10 +117,7 @@ class HostProcess:
 
     def close(self) -> None:
         """Closes the host's input, so a host between tasks ends, waits for it, and closes its other streams."""
-        try:
-            self.outgoing.close()
-        except BrokenPipeError:  # it had gone already, with something left unsent
-            pass
+        self.outgoing.close()  # every frame was flushed when it was written, so nothing is left to send
         self._process.wait()
         self._output.join()
         self.incoming.close()
