@@ -1,0 +1,439 @@
+"""The package host, served in this process from frames written ahead (host-boundary tasks 2, 3 and 4).
+
+The supervisor's answers are written into the host's input before it runs: the host reads them
+in order, as it would from a pipe. Each test writes a package module of its own. The host as a
+real process (its environment, its output, its exit) is tested with the supervisor's side.
+"""
+
+import io
+import textwrap
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from fcon_sdk.boundary.blocks import CrossingRecord, decode_block, encode_block
+from fcon_sdk.boundary.frames import Frame, ProtocolError, read_frame, write_frame
+from fcon_sdk.boundary.host import OUT_OF_MEMORY_EXIT, serve
+from fcon_sdk.boundary.secrets import Redactor, secrets_for_task
+from fcon_sdk.boundary.web import WebClient
+from fcon_sdk.changes import Retry
+
+TOKEN = "tok-3f9a-secret"
+
+PACKAGE = """
+import fcon_sdk as fc
+
+class ShopSettings(fc.Settings):
+    token: fc.Secret = fc.Secret("shop_token")
+    region: str = "eu"
+
+class Shop(fc.Source):
+    settings = ShopSettings
+
+    def read(self, ctx, pos, partition=None):
+        ctx.log.info("reading from %s with %s", pos, ctx.settings.token.reveal())
+        yield fc.Block([{"order_id": 1, "amount": 10, "note": "token " + ctx.settings.token.reveal()},
+                        {"order_id": 2, "amount": "ten"}], cursor=2)
+        yield fc.Block([{"order_id": 3, "amount": 30}], cursor=3, deletes=[fc.Deleted("9")], last=True)
+
+orders = fc.Dataset("orders", source=Shop(), key="order_id", shape={"order_id": int, "amount": int})
+
+@orders.transform
+def add_region(change, ctx):
+    return fc.SourceChange(change.key, {**change.record, "region": ctx.settings.region})
+"""
+
+type WritePackage = Callable[[str], str]
+
+
+@pytest.fixture
+def package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WritePackage:
+    """Writes a package module under a name of its own and gives the name."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    def write(code: str) -> str:
+        name = f"shop_flows_{uuid.uuid4().hex}"
+        (tmp_path / f"{name}.py").write_text(textwrap.dedent(code), encoding="utf-8")
+        return name
+
+    return write
+
+
+def read_task(module: str, **changes: object) -> dict[str, object]:
+    task: dict[str, object] = {
+        "type": "read",
+        "package": "shop-flows",
+        "contract": 1,
+        "modules": [module],
+        "dataset": "orders",
+        "position": 1,
+        "settings": {"environment": {"region": "in"}},
+        "secrets": {"shop_token": TOKEN},
+    }
+    return task | changes
+
+
+ACK: dict[str, object] = {"type": "ack", "cancel": False}
+
+
+def host(*frames: dict[str, object] | tuple[dict[str, object], bytes]) -> list[Frame]:
+    """Runs the host on these frames from the supervisor, and gives every frame it sent."""
+    incoming = io.BytesIO()
+    for frame in frames:
+        header, body = frame if isinstance(frame, tuple) else (frame, b"")
+        write_frame(incoming, header, body)
+    incoming.seek(0)
+    outgoing = io.BytesIO()
+    serve(incoming, outgoing)
+    outgoing.seek(0)
+    return list(iter(lambda: read_frame(outgoing), None))
+
+
+def without_logs(frames: list[Frame]) -> list[Frame]:
+    return [frame for frame in frames if frame.type != "log"]
+
+
+def ending(frames: list[Frame]) -> dict[str, object]:
+    (end,) = [frame for frame in frames if frame.type == "end"]
+    return end.header
+
+
+class TestARead:
+    def test_each_block_crosses_transformed_with_its_source_keys_and_the_read_ends_done(
+        self, package: WritePackage
+    ) -> None:
+        frames = without_logs(host(read_task(package(PACKAGE)), ACK, ACK))
+
+        first, second, end = frames
+        assert first.header == {"type": "block", "cursor": 2, "deletes": [], "last": False, "read": 2, "calls": 0}
+        assert decode_block(first.body) == [
+            CrossingRecord("1", {"order_id": 1, "amount": 10, "note": "token ****", "region": "in"}),
+            CrossingRecord("2", {"order_id": 2, "amount": "ten", "region": "in"}, "amount is a text, not a whole number"),
+        ]
+        assert (second.header["deletes"], second.header["last"]) == (["9"], True)
+        assert end.header == {"type": "end", "outcome": "done", "complete": True, "calls": 0}
+
+    def test_the_connectors_log_lines_reach_the_supervisor_with_the_secret_masked(self, package: WritePackage) -> None:
+        (log,) = [frame for frame in host(read_task(package(PACKAGE)), ACK, ACK) if frame.type == "log"]
+
+        assert log.header == {
+            "type": "log",
+            "level": "INFO",
+            "logger": "fcon.flow.orders",
+            "message": "reading from 1 with ****",
+        }
+
+    def test_the_host_waits_for_the_supervisors_answer_before_reading_on(self, package: WritePackage) -> None:
+        with pytest.raises(ProtocolError, match="the supervisor closed the wire"):
+            host(read_task(package(PACKAGE)))
+
+    def test_a_stop_ends_the_task_with_nothing_more_said(self, package: WritePackage) -> None:
+        frames = without_logs(host(read_task(package(PACKAGE)), {"type": "stop", "reason": "the lease was lost"}))
+
+        assert [frame.type for frame in frames] == ["block"]
+
+    def test_a_cancel_stops_the_read_at_the_block_boundary(self, package: WritePackage) -> None:
+        frames = without_logs(host(read_task(package(PACKAGE)), {"type": "ack", "cancel": True}))
+
+        assert [frame.type for frame in frames] == ["block", "end"]
+        assert ending(frames) == {"type": "end", "outcome": "cancelled", "complete": False, "calls": 0}
+
+    def test_a_read_that_ends_without_its_last_block_is_incomplete(self, package: WritePackage) -> None:
+        module = package("""
+            import fcon_sdk as fc
+            class Shop(fc.Source):
+                def read(self, ctx, pos, partition=None):
+                    yield fc.Block([{"order_id": 1}], cursor=1)
+            orders = fc.Dataset("orders", source=Shop(), key="order_id")
+        """)
+
+        assert ending(host(read_task(module), ACK))["complete"] is False
+
+    def test_a_skipped_record_does_not_cross_and_a_record_without_its_key_crosses_set_aside(
+        self, package: WritePackage
+    ) -> None:
+        module = package("""
+            import fcon_sdk as fc
+            class Shop(fc.Source):
+                def read(self, ctx, pos, partition=None):
+                    yield fc.Block([{"order_id": 1}, {"order_id": 2}, {"amount": 5}], last=True)
+            orders = fc.Dataset("orders", source=Shop(), key="order_id")
+            @orders.transform
+            def drop_first(change, ctx):
+                return fc.Skip if change.key == "1" else change
+        """)
+
+        (block, _) = host(read_task(module), ACK)
+
+        assert decode_block(block.body) == [
+            CrossingRecord("2", {"order_id": 2}),
+            CrossingRecord("", {"amount": 5}, "the record has no order_id, the dataset's key"),
+        ]
+
+    def test_a_slice_read_gets_its_partition(self, package: WritePackage) -> None:
+        module = package("""
+            import fcon_sdk as fc
+            class Shop(fc.Source):
+                def read(self, ctx, pos, partition=None):
+                    yield fc.Block([{"order_id": 1, "slice": repr(partition)}], last=True)
+            orders = fc.Dataset("orders", source=Shop(), key="order_id")
+        """)
+        partition = {"values": {"day": "2026-10-18"}, "starts_at": "2026-10-18T00:00:00+00:00", "ends_at": None}
+
+        (block, _) = host(read_task(module, partition=partition), ACK)
+
+        (record,) = decode_block(block.body)
+        assert record.record["slice"] == (
+            "Partition(values={'day': '2026-10-18'}, starts_at=datetime.datetime(2026, 10, 18, 0, 0, "
+            "tzinfo=datetime.timezone.utc), ends_at=None)"
+        )
+
+    def test_a_shape_check_asked_to_fail_the_version_fails_the_read(self, package: WritePackage) -> None:
+        module = package(PACKAGE.replace('shape={"order_id": int, "amount": int}', 'shape={"amount": int}, '
+                                         'on_invalid="fail_version"'))
+
+        assert ending(host(read_task(module))) == {
+            "type": "end",
+            "outcome": "lasting",
+            "reason": "the shape check failed the read: record 2: amount is a text, not a whole number",
+        }
+
+    def test_a_block_over_the_cap_fails_the_read_naming_the_fix(self, package: WritePackage) -> None:
+        end = ending(host(read_task(package(PACKAGE), block_cap=100)))
+
+        assert end["outcome"] == "lasting"
+        assert "bytes is over the cap of 100: yield smaller blocks" in str(end["reason"])
+
+
+def failing_source(raised: str) -> str:
+    return f"""
+        import fcon_sdk as fc
+        from datetime import timedelta
+        class Settings(fc.Settings):
+            token: fc.Secret = fc.Secret("shop_token")
+        class Shop(fc.Source):
+            settings = Settings
+            def read(self, ctx, pos, partition=None):
+                secret = ctx.settings.token.reveal()
+                raise {raised}
+                yield
+        orders = fc.Dataset("orders", source=Shop(), key="order_id")
+    """
+
+
+class TestHowAReadEnds:
+    def test_retry_is_passing_with_its_wait(self, package: WritePackage) -> None:
+        module = package(failing_source('fc.Retry(timedelta(seconds=90), "busy with " + secret)'))
+
+        assert ending(host(read_task(module))) == {
+            "type": "end",
+            "outcome": "passing",
+            "reason": "busy with ****",
+            "retry_after_s": 90.0,
+        }
+
+    def test_a_bare_retry_says_the_source_asked_to_try_again(self, package: WritePackage) -> None:
+        end = ending(host(read_task(package(failing_source("fc.Retry()")))))
+
+        assert (end["outcome"], end["reason"], end["retry_after_s"]) == (
+            "passing",
+            "the source asked to try again",
+            None,
+        )
+
+    def test_an_unclassified_error_is_passing_with_its_traceback(self, package: WritePackage) -> None:
+        end = ending(host(read_task(package(failing_source('ConnectionError("refused for " + secret)')))))
+
+        assert end["outcome"] == "passing"
+        assert "Traceback" in str(end["reason"])
+        assert "ConnectionError: refused for ****" in str(end["reason"])
+        assert TOKEN not in str(end)
+
+    def test_fail_is_lasting(self, package: WritePackage) -> None:
+        end = ending(host(read_task(package(failing_source('fc.Fail("the table is gone")')))))
+
+        assert end == {"type": "end", "outcome": "lasting", "reason": "the table is gone"}
+
+    @pytest.mark.parametrize("error", ["TypeError", "KeyError", "AttributeError", "NameError"])
+    def test_a_programming_error_is_lasting_with_its_traceback(self, package: WritePackage, error: str) -> None:
+        end = ending(host(read_task(package(failing_source(f'{error}("bad code near " + secret)')))))
+
+        assert end["outcome"] == "lasting"
+        assert f"{error}: " in str(end["reason"])
+        assert TOKEN not in str(end)
+
+    def test_a_contract_the_library_does_not_support_is_lasting(self, package: WritePackage) -> None:
+        end = ending(host(read_task(package(PACKAGE), contract=9)))
+
+        assert end["outcome"] == "lasting"
+        assert str(end["reason"]).startswith("contract-not-supported: shop-flows: the package targets contract 9")
+
+    def test_a_package_that_cannot_be_imported_is_lasting(self, package: WritePackage) -> None:
+        end = ending(host(read_task(package("import not_installed_anywhere"))))
+
+        assert str(end["reason"]).startswith("import-failed: ")
+
+    def test_a_dataset_the_package_does_not_declare_is_lasting(self, package: WritePackage) -> None:
+        end = ending(host(read_task(package(PACKAGE), dataset="invoices")))
+
+        assert end["reason"] == (
+            "dataset-not-declared: shop-flows: the package declares no dataset invoices. "
+            "Install the package version that declares it."
+        )
+
+    def test_a_secret_not_handed_over_is_lasting(self, package: WritePackage) -> None:
+        end = ending(host(read_task(package(PACKAGE), secrets={})))
+
+        assert str(end["reason"]).startswith("secret-without-value: ")
+
+    def test_running_out_of_memory_is_reported_as_a_crash_before_the_host_exits(self, package: WritePackage) -> None:
+        incoming, outgoing = io.BytesIO(), io.BytesIO()
+        write_frame(incoming, read_task(package(failing_source("MemoryError()"))))
+        incoming.seek(0)
+
+        with pytest.raises(SystemExit) as exited:
+            serve(incoming, outgoing)
+
+        outgoing.seek(0)
+        assert read_frame(outgoing) == Frame({"type": "crash", "kind": "out_of_memory"})
+        assert exited.value.code == OUT_OF_MEMORY_EXIT
+
+
+LOOKING_UP = """
+    import fcon_sdk as fc
+    class Shop(fc.Source):
+        def read(self, ctx, pos, partition=None):
+            yield fc.Block([{"order_id": 1, "customer": "c1"}, {"order_id": 2, "customer": "c1"}])
+            yield fc.Block([{"order_id": 3, "customer": "c1"}], last=True)
+    orders = fc.Dataset("orders", source=Shop(), key="order_id")
+    @orders.transform
+    def add_name(change, ctx):
+        customers = ctx.lookup("customers")
+        found = customers.get_many(["c1", "c2"])
+        name = customers.get(change.record["customer"])["name"]
+        return fc.SourceChange(change.key, {**change.record, "name": name, "c2": found["c2"]})
+"""
+
+
+def found_customers() -> tuple[dict[str, object], bytes]:
+    return {"type": "lookup_result"}, encode_block([CrossingRecord("c1", {"id": "c1", "name": "Ada"})])
+
+
+class TestLookups:
+    def test_a_lookup_asks_once_per_block_and_keeps_the_answers_until_the_boundary(self, package: WritePackage) -> None:
+        frames = host(read_task(package(LOOKING_UP)), found_customers(), ACK, found_customers(), ACK)
+
+        assert [frame.type for frame in frames] == ["lookup", "block", "lookup", "block", "end"]
+        assert frames[0].header == {"type": "lookup", "dataset": "customers", "keys": ["c1", "c2"]}
+        assert [each.record["name"] for each in decode_block(frames[1].body)] == ["Ada", "Ada"]
+        assert decode_block(frames[1].body)[0].record["c2"] is None
+
+    def test_a_lookup_answered_with_anything_else_breaks_the_protocol(self, package: WritePackage) -> None:
+        with pytest.raises(ProtocolError, match="a lookup was answered with ack"):
+            host(read_task(package(LOOKING_UP)), ACK)
+
+
+class TestTheProtocol:
+    def test_a_first_frame_that_is_not_a_task_is_refused(self) -> None:
+        with pytest.raises(ProtocolError, match="the host was asked for ack, not a task"):
+            host(ACK)
+
+    def test_a_block_answered_with_anything_else_breaks_the_protocol(self, package: WritePackage) -> None:
+        with pytest.raises(ProtocolError, match="a block was answered with lookup_result"):
+            host(read_task(package(PACKAGE)), {"type": "lookup_result"})
+
+    def test_the_host_serves_tasks_one_after_another(self, package: WritePackage) -> None:
+        module = package(PACKAGE)
+
+        frames = without_logs(host(read_task(module), ACK, ACK, read_task(module), ACK, ACK))
+
+        assert [frame.type for frame in frames] == ["block", "block", "end", "block", "block", "end"]
+
+
+class TestSecrets:
+    def test_each_exact_value_is_masked_in_texts_and_records(self) -> None:
+        redactor = Redactor(["s3cr3t-value", "s3cr3t", "abc"])
+
+        assert redactor.text("a s3cr3t-value and a s3cr3t, abc") == "a **** and a ****, abc"
+        assert redactor.value({"s3cr3t": ["x s3cr3t", ("s3cr3t",)], "n": 5}) == {"****": ["x ****", ["****"]], "n": 5}
+
+    def test_with_no_secrets_a_value_is_left_as_it_is(self) -> None:
+        record = {"note": ("a", "b")}
+
+        assert Redactor().value(record) is record
+
+    def test_a_task_gets_only_the_secrets_its_connectors_schema_names(self) -> None:
+        schema = {"properties": {"token": {"type": "string", "x-fcon-secret": "shop_token"}, "region": {}}}
+        values = {"shop_token": "a", "crm_token": "b"}
+
+        assert secrets_for_task(schema, values) == {"shop_token": "a"}
+        assert secrets_for_task(schema, {}) == {}
+        assert secrets_for_task(None, values) == {}
+
+
+class _Answers(BaseHTTPRequestHandler):
+    """Answers each path with the status it names: `/status/429`."""
+
+    def do_GET(self) -> None:
+        status = int(self.path.rsplit("/", 1)[1])
+        self.send_response(status)
+        if status == 429:
+            self.send_header("Retry-After", "7")
+        self.end_headers()
+        self.wfile.write(b"answer")
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002  # the base class's name
+        """Keeps the test's output quiet."""
+
+
+@pytest.fixture
+def web_api() -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Answers)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+class TestTheSharedWebClient:
+    def test_an_answer_comes_back_and_its_cost_is_counted(self, web_api: str) -> None:
+        client = WebClient()
+
+        answer = client.request("GET", f"{web_api}/status/200", cost=3)
+        client.request("GET", f"{web_api}/status/404")
+
+        assert (answer.status, answer.body) == (200, b"answer")
+        assert client.take_calls() == 4
+        assert client.take_calls() == 0
+
+    def test_a_client_error_that_wont_change_is_returned(self, web_api: str) -> None:
+        assert WebClient().request("GET", f"{web_api}/status/404").status == 404
+
+    @pytest.mark.parametrize("status", [408, 425, 503])
+    def test_an_answer_that_may_change_is_a_retry(self, web_api: str, status: int) -> None:
+        with pytest.raises(Retry, match=f"GET 127.0.0.1 answered {status}"):
+            WebClient().request("GET", f"{web_api}/status/{status}")
+
+    def test_too_many_requests_is_a_retry_after_the_wait_asked_for(self, web_api: str) -> None:
+        with pytest.raises(Retry) as retried:
+            WebClient().request("GET", f"{web_api}/status/429")
+
+        assert retried.value.after == timedelta(seconds=7)
+
+    def test_a_system_that_cannot_be_reached_is_a_retry(self, free_port: int) -> None:
+        with pytest.raises(Retry, match="GET 127.0.0.1 could not be reached"):
+            WebClient().request("GET", f"http://127.0.0.1:{free_port}/", timeout_s=2)
+
+    def test_only_http_and_https_are_called(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="only http and https addresses, not file"):
+            WebClient().request("GET", (tmp_path / "x").as_uri())
+
+    def test_a_cost_below_zero_is_refused(self, web_api: str) -> None:
+        with pytest.raises(ValueError, match="a whole number of 0 or more, not -1"):
+            WebClient().request("GET", web_api, cost=-1)
