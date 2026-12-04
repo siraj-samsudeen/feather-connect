@@ -571,7 +571,7 @@ class TestAHostThatBreaksTheRules:
         self, claimed: ClaimedTask, read: Read, package: Package
     ) -> None:
         host = ScriptedHost()
-        host.incoming = io.BytesIO(b"\0\0\0{")  # a header of 256 bytes, cut after one
+        host.incoming = io.BytesIO((256).to_bytes(4, "big") + b"{")  # a header of 256 bytes, cut after one
 
         ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
 
