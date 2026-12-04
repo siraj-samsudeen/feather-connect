@@ -5,7 +5,8 @@ the supervisor's lines on standard input (`fcon_server.worker.protocol`): a `rea
 dataset's source block by block, as the flow library's engine does, answering a `block` line
 each and `done` at the end, or `error` classed as the flow library classes a connector's error
 (`Retry` and an unclassed error pass; `Fail` and a mistake in the code last); `stop` ends it.
-What a connector logs (`ctx.log`, under `fcon.flow`) is answered as `log` lines. It runs with a
+What a connector logs (`ctx.log`, under `fcon.flow`) is answered as `log` lines; what package
+code prints goes to standard error, so to the worker's log. It runs with a
 host's environment (`environment.py`): no database address, no secret key.
 """
 
@@ -87,4 +88,6 @@ def serve(module: str, stdin: BinaryIO, stdout: BinaryIO) -> None:
 
 
 if __name__ == "__main__":  # pragma: no cover  # runs only as the worker's child process, tested through it
-    serve(sys.argv[1], sys.stdin.buffer, sys.stdout.buffer)
+    answers = sys.stdout.buffer
+    sys.stdout = sys.stderr  # what package code prints goes to the log, never between the answers
+    serve(sys.argv[1], sys.stdin.buffer, answers)
