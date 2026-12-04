@@ -103,9 +103,7 @@ def test_the_list_says_when_there_are_no_workers(database: str, fcon: Fcon):
     assert fcon("workers") == (0, "no worker is running.\n")
 
 
-def test_a_worker_for_code_other_than_the_recorded_versions_does_not_start(
-    database: str, fcon: Fcon, tmp_path: Path
-):
+def test_a_worker_for_code_other_than_the_recorded_versions_does_not_start(database: str, fcon: Fcon, tmp_path: Path):
     recorded(database, "0" * 64)
 
     code, output = fcon("worker", "--package", str(package_folder(tmp_path)))

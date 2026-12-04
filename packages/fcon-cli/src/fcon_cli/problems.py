@@ -634,3 +634,18 @@ def not_in_code(reason: str) -> Problem:
 def needs_a_reason(reason: str) -> Problem:
     """The problem when a protected environment refuses a change without a reason; `reason` says which."""
     return Problem(Level.ERROR, f"{reason}.", ("Say why with --reason.",))
+
+
+# -- workers (fcon worker) ---------------------------------------------------
+
+
+def code_differs(package: str, version: str) -> Problem:
+    """The problem when a package folder's code is not what the catalog recorded as that version."""
+    return Problem(
+        Level.ERROR,
+        f"the code of {package} differs from version {version} in the catalog.",
+        (
+            f"Record it first: fcon build, then fcon catalog record dist/{package}-{version}.catalog.json",
+            "A recorded version never changes: changed code needs a new version.",
+        ),
+    )

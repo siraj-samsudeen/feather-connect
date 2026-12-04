@@ -1,0 +1,49 @@
+"""`fcon worker --package <dir> ...`: a worker hosting those package folders (running-work; ADR 0031).
+
+Each folder is laid out as `fcon new` lays out a project; its package's name and version are its
+`pyproject.toml`'s. Before it starts, the worker checks each folder's code is the version the
+catalog recorded (`fcon_server.worker.code`), and refuses through the error helper when it is not.
+It then runs the supervisor (`fcon_server.worker.supervisor`) as `system:worker` in the request's
+tenant, until `stop` is set.
+"""
+
+import threading
+from pathlib import Path
+
+from fcon_cli import problems
+from fcon_cli.problems import ProblemError
+from fcon_cli.project.findings import Report
+from fcon_cli.project.layout import load
+from fcon_cli.services import open_store
+from fcon_cli.settings import DatabaseSettings
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import Store
+from fcon_server.users.tenant import request_tenant
+from fcon_server.worker.code import CodeDiffersError, check_code
+from fcon_server.worker.heartbeats import Hosted
+from fcon_server.worker.supervisor import run_worker
+
+ACTOR = "system:worker"
+
+
+def _checked(store: Store, context: Context, folder: Path) -> Hosted:
+    """The package version in `folder`, once its code is found to be what the catalog recorded."""
+    project = load(folder, Report("worker"))
+    hosted = Hosted(project.package, project.version)
+    try:
+        check_code(store, context, folder / "src", project.module, hosted)
+    except CodeDiffersError:
+        raise ProblemError(problems.code_differs(hosted.package, hosted.version)) from None
+    return hosted
+
+
+def run(settings: DatabaseSettings, folders: list[Path], stop: threading.Event) -> None:
+    """Runs a worker hosting the package version in each of `folders` until `stop` is set.
+
+    Raises `ProblemError` for a folder whose code is not the recorded version, before anything is written.
+    """
+    store = open_store(settings)
+    context = Context(tenant_id=request_tenant(), actor=ACTOR, request_id=f"worker-{new_id()}")
+    hosted = tuple(_checked(store, context, folder) for folder in folders)
+    run_worker(store, context, hosted, stop)
