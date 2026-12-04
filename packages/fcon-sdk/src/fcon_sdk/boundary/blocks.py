@@ -17,7 +17,7 @@ from typing import Any
 
 import pyarrow as pa
 
-from fcon_sdk.boundary.columns import column, refuse_hub_names, value_of
+from fcon_sdk.boundary.columns import HUB_PREFIX, column, refuse_hub_names, value_of
 from fcon_sdk.boundary.frames import BLOCK_CAP, ProtocolError
 
 SOURCE_KEY = "_fcon_source_key"
@@ -65,9 +65,11 @@ def encode_block(records: Sequence[CrossingRecord]) -> bytes:
     return sink.getvalue().to_pybytes()
 
 
-def _refuse_unsent_types(schema: Any) -> None:
-    """Raises `ProtocolError` for a column of a type no host writes, such as null, whose rows cost nothing to claim."""
+def _refuse_unsent_columns(schema: Any) -> None:
+    """Raises `ProtocolError` for a column no host writes: one named like the hub's own, or of a type such as null."""
     for field in schema:
+        if field.name.startswith(HUB_PREFIX) and field.name not in (SOURCE_KEY, INVALID):
+            raise ProtocolError(f"the block's column {field.name} is the hub's own")
         if not any(is_type(field.type) for is_type in _SENT_TYPES):
             raise ProtocolError(f"the block's column {field.name} is {field.type}, a type the hub never sends")
 
@@ -80,7 +82,7 @@ def _table(data: bytes, cap: int) -> Any:
     """
     try:
         reader = pa.ipc.open_stream(pa.py_buffer(data))
-        _refuse_unsent_types(reader.schema)
+        _refuse_unsent_columns(reader.schema)
         batches: list[Any] = []
         for batch in reader:
             batches.append(batch)
@@ -91,8 +93,7 @@ def _table(data: bytes, cap: int) -> Any:
     except pa.ArrowException as err:
         raise ProtocolError("the block is not Arrow IPC") from err
     for name in (SOURCE_KEY, INVALID):
-        found = table.schema.field(name) if name in table.schema.names else None
-        if found is None or found.type != pa.string():
+        if table.schema.names.count(name) != 1 or table.schema.field(name).type != pa.string():
             raise ProtocolError(f"the block has no {name} column of texts")
     return table
 
@@ -101,8 +102,24 @@ def _value(field: Any, value: Any) -> Any:
     """A column's value as it went in; raises `ProtocolError` for JSON text that does not read back."""
     try:
         return value_of(field, value)
-    except (ValueError, TypeError, RecursionError) as err:
+    except (ValueError, TypeError, ArithmeticError, RecursionError) as err:
         raise ProtocolError(f"the block's column {field.name} does not read back") from err
+
+
+def _rows(table: Any) -> list[dict[str, Any]]:
+    """The table's rows; raises `ProtocolError` for values Python cannot hold, such as a date past the year 9999."""
+    try:
+        return table.to_pylist()
+    except (pa.ArrowException, ArithmeticError, ValueError) as err:
+        raise ProtocolError("the block's values do not read back") from err
+
+
+def _source_key(row: Mapping[str, Any]) -> str:
+    """A row's source key; raises `ProtocolError` for a row without one."""
+    key = row[SOURCE_KEY]
+    if key is None:
+        raise ProtocolError("a record crossed without its source key")
+    return key
 
 
 def decode_block(data: bytes, cap: int = DECODED_CAP) -> list[CrossingRecord]:
@@ -117,9 +134,9 @@ def decode_block(data: bytes, cap: int = DECODED_CAP) -> list[CrossingRecord]:
     fields = {field.name: field for field in table.schema if field.name not in (SOURCE_KEY, INVALID)}
     return [
         CrossingRecord(
-            source_key=row[SOURCE_KEY],
+            source_key=_source_key(row),
             record={name: _value(field, row[name]) for name, field in fields.items()},
             invalid=row[INVALID],
         )
-        for row in table.to_pylist()
+        for row in _rows(table)
     ]

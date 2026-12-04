@@ -10,6 +10,7 @@ in the `ack`. The task's end is given to the caller, the workers (#45), as a `Re
 into the engine's finish, retry, fail or cancel.
 """
 
+import json
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -132,6 +133,8 @@ def _checked(
             if each.invalid is not None:
                 raise ValueError(each.invalid)
             key = record_key(each.record, dataset.key_field)
+            if "\x00" in key:
+                raise ValueError("the key holds a NUL character, which the store cannot keep")
             slice_values(dataset.scheme, each.record, key)
             if key != each.source_key:
                 raise ValueError(f"a dataset transform changed the key from {each.source_key} to {key}")
@@ -178,6 +181,8 @@ class _Session:
             cancel.append(renew(tx, self.claimed, self.engine))
 
         cursor = frame.header.get("cursor")
+        if "\\u0000" in json.dumps(cursor):
+            raise _Lasting("the read cursor holds a NUL character, which the store cannot keep")
         self.read.add_block(passing, cursor, cursor, fence)
         if set_aside:  # one line per block, so a source whose every record misfits can't flood the log
             first = set_aside[0]
@@ -295,8 +300,10 @@ def run_read(  # noqa: PLR0913  # what one read task needs: the host, the claim,
     except ProtocolError as err:
         host.stop("protocol")
         ending = replace(session.done, outcome="lasting", reason=f"the package host broke the protocol: {err}")
-    except BrokenPipeError:  # the host went while the supervisor was talking to it
+    except OSError:  # the host went while the supervisor was talking to it (a broken pipe; on Windows, errno 22)
         ending = replace(session.done, outcome="crashed", crash=host.ended())
+    if ending.reason is not None:  # a reason can quote what the host sent, which may hold a secret
+        ending = replace(ending, reason=session.redactor.text(ending.reason))
     _log_ending(claimed, request, ending)
     return ending
 
@@ -319,7 +326,7 @@ def _stopped(session: _Session, ending: ReadEnding) -> ReadEnding:
     """Tells the host to stop its task, with the ending's reason, and gives the ending; a host already gone is left."""
     try:
         session.send("stop", reason=ending.reason)
-    except BrokenPipeError:
+    except OSError:
         pass
     return ending
 

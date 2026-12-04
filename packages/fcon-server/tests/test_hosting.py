@@ -384,6 +384,30 @@ def test_closing_a_host_whose_child_holds_its_output_does_not_wait_for_the_child
     assert time.monotonic() - started < 10
 
 
+def test_closing_a_host_whose_input_cannot_be_closed_still_ends_it(package: Package) -> None:
+    running = start_host([str(package.folder)])
+    real_input = running.outgoing
+    running.outgoing = _Unclosable()
+    running.stop("worker_stopping")
+
+    running.close()
+
+    assert running.ended().kind == "stopped"
+    real_input.close()
+
+
+class _Unclosable(io.BytesIO):
+    """An input whose first closing fails, as a pipe does on Windows with a frame left in it."""
+
+    failed = False
+
+    def close(self) -> None:
+        if not self.failed:
+            self.failed = True
+            raise OSError(22, "Invalid argument")
+        super().close()
+
+
 class TestCrashKinds:
     @pytest.mark.parametrize(
         ("status", "stopped_for", "crash"),

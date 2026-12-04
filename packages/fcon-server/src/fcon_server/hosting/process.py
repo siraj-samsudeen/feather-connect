@@ -28,6 +28,7 @@ _log = logging.getLogger("fcon.hosting")
 _KEPT = frozenset({"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "HOME"})
 _LONGEST_LINE = 4_096  # characters of one line of the host's output that are logged
 _NEWLINE = b"\n"
+OUTPUT_WAIT_S = 5.0  # how long closing a host waits for its output to end; a child of the package may hold it open
 
 
 def host_environment(parent: Mapping[str, str], package_paths: Sequence[str]) -> dict[str, str]:
@@ -77,7 +78,6 @@ class HostProcess:
         assert process.stdin is not None and process.stdout is not None and process.stderr is not None  # noqa: S101  # started with pipes
         self.outgoing: IO[bytes] = process.stdin
         self.incoming: IO[bytes] = process.stdout
-        self._errors: IO[bytes] = process.stderr
         self._output = threading.Thread(target=self._log_output, args=(process.stderr,), daemon=True)
         self._output.start()
 
@@ -88,6 +88,11 @@ class HostProcess:
         masked whole (a secret is shorter than a line); the rest of a longer line is skipped, so a
         host can't fill the supervisor's memory with one endless line.
         """
+        with stream:  # closed here, once the output ends, so `close` need not wait for a child holding it
+            self._log_lines(stream)
+
+    def _log_lines(self, stream: IO[bytes]) -> None:
+        """Logs the lines of the host's standard error until it ends (`_log_output`)."""
         while line := stream.readline(2 * _LONGEST_LINE):
             if not line.endswith(_NEWLINE):
                 while (rest := stream.readline(_LONGEST_LINE)) and not rest.endswith(_NEWLINE):
@@ -117,11 +122,13 @@ class HostProcess:
 
     def close(self) -> None:
         """Closes the host's input, so a host between tasks ends, waits for it, and closes its other streams."""
-        self.outgoing.close()  # every frame was flushed when it was written, so nothing is left to send
+        try:
+            self.outgoing.close()
+        except OSError:  # a frame the host never read is left over: it has gone
+            pass
         self._process.wait()
-        self._output.join()
+        self._output.join(OUTPUT_WAIT_S)
         self.incoming.close()
-        self._errors.close()
         self._folder.cleanup()
 
 
@@ -132,7 +139,9 @@ def start_host(package_paths: Sequence[str], parent: Mapping[str, str] | None = 
     keeping it from the worker's files and processes needs a user or container of its own, which
     the deployment provides (#45).
     """
-    folder = tempfile.TemporaryDirectory(prefix="fcon-host-")  # removed by `close`, once the host has ended
+    folder = tempfile.TemporaryDirectory(
+        prefix="fcon-host-", ignore_cleanup_errors=True
+    )  # removed by `close`, once the host has ended
     process = subprocess.Popen(  # this Python, a fixed module: no input from a package or a person
         [sys.executable, "-m", "fcon_sdk.boundary"],
         stdin=subprocess.PIPE,

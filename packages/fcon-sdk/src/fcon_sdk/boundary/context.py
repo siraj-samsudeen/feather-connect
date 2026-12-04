@@ -127,5 +127,5 @@ def masked_record(redactor: Redactor, crossing: CrossingRecord) -> CrossingRecor
 
 
 def masked(redactor: Redactor, mapping: Mapping[str, object]) -> dict[str, object]:
-    """The mapping with every secret value in it masked (#49 round 1: never in a log, an error or a payload)."""
-    return {key: redactor.value(value) for key, value in mapping.items()}
+    """The mapping with every secret value in it masked, field names too (#49 round 1: never in a log, an error or a payload)."""
+    return {redactor.text(key): redactor.value(value) for key, value in mapping.items()}
