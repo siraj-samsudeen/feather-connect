@@ -39,17 +39,24 @@ class ClaimedTask:
     claimed_at: datetime
 
 
-def claim(tx: Transaction, settings: Settings, hosted: Sequence[tuple[str, str]] | None = None) -> ClaimedTask | None:
+def claim(
+    tx: Transaction,
+    settings: Settings,
+    hosted: Sequence[tuple[str, str]] | None = None,
+    kinds: Sequence[str] | None = None,
+) -> ClaimedTask | None:
     """Claims the next task any tenant has to do, or gives None when there is none.
 
     Fair between flows (design decision 6): each flow's oldest task in turn, high priority first,
     none of a flow with `settings.cap_per_flow` tasks claimed. The claim gets a new token and a
     lease of `settings.lease` from the database's clock. A worker gives the (package, version)
-    pairs it `hosted`, so it claims only their tasks (engine-workers, design decision 5).
+    pairs it `hosted` and the `kinds` it runs, so it claims only those tasks (engine-workers, design
+    decision 5).
     """
     params = {
         "packages": None if hosted is None else [package for package, _ in hosted],
         "versions": None if hosted is None else [version for _, version in hosted],
+        "kinds": None if kinds is None else list(kinds),
         "claim_token": new_id(),
         "lease": settings.lease,
         "cap_per_flow": settings.cap_per_flow,
