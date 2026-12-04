@@ -63,6 +63,24 @@ _PARTITION = """
 """
 
 
+@dataclass(frozen=True)
+class _Package:
+    """The package a task's flow is in."""
+
+    package: str
+
+
+_FLOW_PACKAGE = "SELECT package FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND id = %(flow_id)s"
+
+
+def package_of(store: Store, context: Context, claimed: ClaimedTask) -> str:
+    """The package of the claimed task's flow, whose code at the task's version runs it."""
+    with store.transaction(context) as tx:
+        found = tx.fetch_one(_Package, _FLOW_PACKAGE, {"flow_id": claimed.flow_id})
+    assert found is not None  # noqa: S101 - a task's flow is in its tenant's catalog (a foreign key)
+    return found.package
+
+
 def _dataset(partition: _Partition) -> Dataset:
     """What the read needs to know of the dataset, from its definition."""
     definition = partition.definition
