@@ -192,3 +192,8 @@ def _parsed(line: bytes) -> object:
         return json.loads(line, object_hook=_untagged)
     except (ValueError, InvalidOperation) as error:  # ValueError covers bad JSON, UTF-8 and ISO 8601
         raise ProtocolError(f"the line is not JSON as this protocol writes it: {error}") from error
+
+
+def log_line_from_stderr(raw: bytes) -> str:
+    """The text of one line a host wrote to its standard error, for the worker's log."""
+    return raw.decode().rstrip("\r\n")
