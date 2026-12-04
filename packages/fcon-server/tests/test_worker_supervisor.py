@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -57,3 +58,13 @@ def running(store: Store, tenant: Context) -> Iterator[Running]:
 
 def test_a_running_worker_is_listed_with_what_it_hosts(store: Store, tenant: Context, running: Running):
     assert wait_for(lambda: [each.hosts for each in listed(store, tenant)] == [(ORDERS_1,)])
+
+
+def test_a_running_worker_beats_while_it_runs(
+    store: Store, tenant: Context, running: Running, force_worker: Callable[..., None]
+):
+    assert wait_for(lambda: len(listed(store, tenant)) == 1)
+    [worker] = listed(store, tenant)
+    force_worker(tenant, worker.id, last_heard_at=datetime.now(UTC) - timedelta(minutes=1))
+
+    assert wait_for(lambda: not listed(store, tenant)[0].is_gone)
