@@ -11,7 +11,7 @@ queued (`empty_queue`).
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -19,7 +19,7 @@ import pytest
 
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run, start_run
-from fcon_server.engine.settings import Settings, default_settings
+from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store
@@ -27,7 +27,7 @@ from fcon_server.worker.renewal import Renewal
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
-QUICK = Settings(**{**vars(default_settings()), "lease": timedelta(milliseconds=300), "renew_every": timedelta(milliseconds=50)})
+QUICK = replace(default_settings(), lease=timedelta(milliseconds=300), renew_every=timedelta(milliseconds=50))
 WITHIN_S = 5
 
 
@@ -50,7 +50,9 @@ def claimed_task(store: Store, tenant: Context, flow_id: UUID, partition_id: UUI
 def lease_ends_at(store: Store, tenant: Context, task_id: UUID) -> datetime:
     with store.transaction(tenant) as tx:
         lease = tx.fetch_one(
-            Lease, "SELECT lease_ends_at FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": task_id}
+            Lease,
+            "SELECT lease_ends_at FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": task_id},
         )
     assert lease is not None
     return lease.lease_ends_at
