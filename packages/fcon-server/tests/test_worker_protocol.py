@@ -4,6 +4,9 @@ Messages cross the host's standard input and output as one JSON object per line;
 lacks carry a type tag; a line too long, or not a known message, is a `ProtocolError`.
 """
 
+from datetime import UTC, date, datetime, time
+from decimal import Decimal
+
 import pytest
 
 from fcon_server.worker.protocol import Block, Done, Error, Log, Message, Read, Stop, decode_message, encode_message
@@ -22,3 +25,20 @@ EVERY_KIND: list[Message] = [
 @pytest.mark.parametrize("sent", EVERY_KIND, ids=lambda message: type(message).__name__)
 def test_each_kind_of_message_arrives_as_it_was_sent(sent: Message):
     assert decode_message(encode_message(sent)) == sent
+
+
+def test_a_records_dates_times_and_decimals_keep_their_types():
+    record: dict[str, object] = {
+        "ordered_on": date(2026, 3, 1),
+        "paid_at": datetime(2026, 3, 1, 9, 30, tzinfo=UTC),
+        "opens": time(8, 0),
+        "total": Decimal("12.00"),
+        "lines": [{"price": Decimal("0.10")}],
+    }
+    sent = Block(records=[record], cursor=None, position=None)
+
+    received = decode_message(encode_message(sent))
+
+    assert received == sent
+    assert isinstance(received, Block)
+    assert str(received.records[0]["total"]) == "12.00"
