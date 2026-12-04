@@ -21,6 +21,7 @@ from fcon_server.worker.protocol import (
     Stop,
     decode_message,
     encode_message,
+    log_line_from_stderr,
 )
 
 EVERY_KIND: list[Message] = [
@@ -128,3 +129,7 @@ def test_a_line_that_is_not_a_known_message_is_refused(line: bytes):
 def test_a_message_whose_field_has_the_wrong_type_is_refused(line: bytes):
     with pytest.raises(ProtocolError):
         decode_message(line)
+
+
+def test_a_line_of_a_hosts_standard_error_is_logged_without_its_line_ending():
+    assert log_line_from_stderr(b"Traceback (most recent call last):\r\n") == "Traceback (most recent call last):"
