@@ -3,12 +3,15 @@
 `new_flow` and `new_partition`: makers of a flow in the catalog and of a partition, each of a
 tenant's own, for the engine's tests, whose runs and tasks name them by foreign key; `flow_id`:
 one flow of the test's tenant.
+`record_package`: a recorder of a package of a test's own, from its code, as a worker hosts it.
 `force_task`, `force_run` and `force_worker`: set a task's, a run's or a worker's columns by hand, for the engine's tests that
 need a state no move makes yet, or a time the database's clock can't be moved to (ADR 0029).
 """
 
 import secrets
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from uuid import UUID
 
 import psycopg
@@ -16,10 +19,17 @@ import pytest
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
+from fcon_sdk import import_declarations
+from fcon_sdk.catalog import catalog_definitions
+from fcon_server.catalog.definitions import read_definitions
+from fcon_server.catalog.recording import record
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.tables import CATALOG_ENTRY, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store
+from fcon_server.users.rights import Caller, Role
+from fcon_server.worker.heartbeats import Hosted
+from fcon_server.worker.hosts import HostedCode
 
 
 @pytest.fixture
@@ -63,6 +73,30 @@ def new_partition(store: Store) -> Callable[[Context], UUID]:
             key = tx.insert(PARTITION, {"dataset_id": new_id(), "values": Jsonb({}), "values_key": "{}"})
         assert isinstance(key["id"], UUID)
         return key["id"]
+
+    return make
+
+
+@pytest.fixture
+def record_package(store: Store, tenant: Context, tmp_path: Path) -> Callable[[str], HostedCode]:
+    """A recorder of a package of a name of its own, in the test's tenant, from the code of its datasets module."""
+
+    def make(code: str) -> HostedCode:
+        """Writes the package's code under the test's folder, records it at version 1.0, and gives where it is."""
+        package = f"shop-{secrets.token_hex(3)}"
+        module = package.replace("-", "_")
+        (tmp_path / module).mkdir()
+        (tmp_path / module / "__init__.py").write_text('"""A test package."""' + chr(10), encoding="utf-8")
+        (tmp_path / module / "datasets.py").write_text(code, encoding="utf-8")
+        sys.path.insert(0, str(tmp_path))
+        try:
+            definitions = catalog_definitions(import_declarations(module), package=package, version="1.0")
+        finally:
+            sys.path.remove(str(tmp_path))
+            for name in [each for each in sys.modules if each.startswith(module)]:
+                del sys.modules[name]
+        record(store, Caller(tenant, Role.DEVELOPER), read_definitions(definitions))
+        return HostedCode(Hosted(package, "1.0"), tmp_path, module)
 
     return make
 

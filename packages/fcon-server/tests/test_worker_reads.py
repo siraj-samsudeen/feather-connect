@@ -7,20 +7,13 @@ starts with no other tenant's task queued (`empty_queue`).
 """
 
 import logging
-import secrets
-import sys
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from pathlib import Path
 from uuid import UUID
 
 import pytest
 
-from fcon_sdk import import_declarations
-from fcon_sdk.catalog import catalog_definitions
-from fcon_server.catalog.definitions import read_definitions
-from fcon_server.catalog.recording import record
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.partitions import ensure_partition, parse_scheme
 from fcon_server.engine.claims import ClaimedTask, claim
@@ -31,8 +24,6 @@ from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
-from fcon_server.users.rights import Caller, Role
-from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import Host, HostedCode, start_host
 from fcon_server.worker.reads import RunningTask, run_read
 
@@ -121,31 +112,10 @@ class Data:
     data: bytes
 
 
-@dataclass(frozen=True)
-class Recorded:
-    """A package recorded in the tenant's catalog, and its code as the worker hosts it."""
-
-    package: str
-    code: HostedCode
-
-
 @pytest.fixture
-def recorded(store: Store, tenant: Context, tmp_path: Path) -> Recorded:
+def recorded(record_package: Callable[[str], HostedCode]) -> HostedCode:
     """A package of a name of its own, its code written from `DATASETS`, recorded at version 1.0."""
-    package = f"shop-{secrets.token_hex(3)}"
-    module = package.replace("-", "_")
-    (tmp_path / module).mkdir()
-    (tmp_path / module / "__init__.py").write_text('"""A test package."""\n', encoding="utf-8")
-    (tmp_path / module / "datasets.py").write_text(DATASETS, encoding="utf-8")
-    sys.path.insert(0, str(tmp_path))
-    try:
-        definitions = catalog_definitions(import_declarations(module), package=package, version="1.0")
-    finally:
-        sys.path.remove(str(tmp_path))
-        for name in [each for each in sys.modules if each.startswith(module)]:
-            del sys.modules[name]
-    record(store, Caller(tenant, Role.DEVELOPER), read_definitions(definitions))
-    return Recorded(package, HostedCode(Hosted(package, "1.0"), tmp_path, module))
+    return record_package(DATASETS)
 
 
 def claimed_read(store: Store, tenant: Context, package: str, dataset: str = "orders") -> ClaimedTask:
@@ -180,9 +150,9 @@ _OPEN_RECORDS = """
 
 
 @pytest.fixture
-def host(recorded: Recorded) -> Iterator[Host]:
+def host(recorded: HostedCode) -> Iterator[Host]:
     """A host of the recorded package's code, stopped after the test."""
-    started = start_host(recorded.code)
+    started = start_host(recorded)
     yield started
     started.stop()
 
@@ -197,48 +167,48 @@ def stored_ids(store: Store, tenant: Context, package: str, dataset: str = "orde
 
 
 def test_a_read_writes_the_hosts_blocks_and_ends_done_with_its_count(
-    store: Store, tenant: Context, recorded: Recorded, host: Host
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
 ):
-    claimed = claimed_read(store, tenant, recorded.package)
+    claimed = claimed_read(store, tenant, recorded.hosted.package)
 
     run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
     assert ended == Ended("done", 3)
-    assert stored_ids(store, tenant, recorded.package) == [1, 2, 3]
+    assert stored_ids(store, tenant, recorded.hosted.package) == [1, 2, 3]
 
 
 @pytest.mark.parametrize(("dataset", "state"), [("busy", "queued"), ("refused", "failed")])
 def test_a_read_whose_source_fails_is_cleaned_up_and_tried_again_or_failed_as_classed(
-    store: Store, tenant: Context, recorded: Recorded, host: Host, dataset: str, state: str
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, dataset: str, state: str
 ):
-    claimed = claimed_read(store, tenant, recorded.package, dataset)
+    claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
 
     run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
     assert ended == Ended(state, None)
-    assert stored_ids(store, tenant, recorded.package, dataset) == []
+    assert stored_ids(store, tenant, recorded.hosted.package, dataset) == []
 
 
 def test_a_worker_that_lost_its_claim_writes_no_block(
-    store: Store, tenant: Context, recorded: Recorded, host: Host, force_task: Callable[..., None]
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, force_task: Callable[..., None]
 ):
-    claimed = claimed_read(store, tenant, recorded.package)
+    claimed = claimed_read(store, tenant, recorded.hosted.package)
     force_task(tenant, claimed.id, claim_token=new_id())  # another worker claimed it since
 
     with pytest.raises(LeaseLostError):
         run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
-    assert stored_ids(store, tenant, recorded.package) == []
+    assert stored_ids(store, tenant, recorded.hosted.package) == []
 
 
 def test_what_the_connector_logs_goes_to_the_workers_log(
-    store: Store, tenant: Context, recorded: Recorded, host: Host, caplog: pytest.LogCaptureFixture
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, caplog: pytest.LogCaptureFixture
 ):
-    claimed = claimed_read(store, tenant, recorded.package, "chatty")
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "chatty")
     caplog.set_level(logging.INFO, logger="fcon.worker")
 
     run_read(store, tenant, RunningTask(claimed, default_settings()), host)
@@ -259,9 +229,9 @@ _ATTEMPTS = """
 
 @pytest.mark.parametrize("dataset", ["crashing", "rude"])  # ends its process; breaks the protocol
 def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
-    store: Store, tenant: Context, recorded: Recorded, host: Host, dataset: str
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, dataset: str
 ):
-    claimed = claimed_read(store, tenant, recorded.package, dataset)
+    claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
 
     run_read(store, tenant, RunningTask(claimed, default_settings()), host)
 
@@ -270,13 +240,13 @@ def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
         attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
     assert ended == Ended("queued", None)
     assert attempts == [Attempt("retried", "its package crashed")]
-    assert stored_ids(store, tenant, recorded.package, dataset) == []
+    assert stored_ids(store, tenant, recorded.hosted.package, dataset) == []
 
 
 def test_a_read_given_up_writes_nothing_when_its_host_is_killed(
-    store: Store, tenant: Context, recorded: Recorded, host: Host
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
 ):
-    claimed = claimed_read(store, tenant, recorded.package, "crashing")
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "crashing")
     given_up = threading.Event()
     given_up.set()  # the lease's renewals failed for 20 s, and the host was killed
 
