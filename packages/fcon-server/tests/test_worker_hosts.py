@@ -68,3 +68,13 @@ def test_what_a_host_writes_to_its_standard_error_goes_to_the_workers_log(
         time.sleep(0.1)
 
     assert "host orders 1.0: the shop says hello" in caplog.text
+
+
+def test_what_package_code_prints_does_not_break_the_hosts_answers(tmp_path: Path):
+    host = start_host(hosted_code(tmp_path, "print('the shop says hello', flush=True)\n" + DATASETS))
+
+    host.send(Read(dataset="orders", slice_values={}, position=None, block_size=5_000))
+    answers = [host.receive(), host.receive()]
+    host.stop()
+
+    assert answers == [Block(records=[{"id": 1}], cursor={"offset": 1}, position={"offset": 1}), Done(records=1)]
