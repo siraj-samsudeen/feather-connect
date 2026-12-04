@@ -9,8 +9,6 @@ import secrets
 import sys
 from pathlib import Path
 
-import pytest
-
 from fcon_sdk import import_declarations
 from fcon_sdk.catalog import catalog_definitions
 from fcon_server.catalog.definitions import read_definitions
@@ -35,20 +33,21 @@ def write_package(folder: Path, code: str = DATASETS) -> tuple[Path, str]:
     return source, module
 
 
-def checksum_in_this_process(source: Path, module: str, monkeypatch: pytest.MonkeyPatch) -> str:
+def checksum_in_this_process(source: Path, module: str) -> str:
     """The checksum `fcon catalog record` gives the definitions the flow library writes for the package."""
-    monkeypatch.syspath_prepend(str(source))
+    sys.path.insert(0, str(source))
     try:
         definitions = catalog_definitions(import_declarations(module), package="orders", version="1.0")
     finally:
+        sys.path.remove(str(source))
         for name in [each for each in sys.modules if each.startswith(module)]:
             del sys.modules[name]
     return read_definitions(definitions).checksum
 
 
-def test_the_codes_checksum_is_the_one_recording_its_definitions_gives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_the_codes_checksum_is_the_one_recording_its_definitions_gives(tmp_path: Path):
     source, module = write_package(tmp_path)
 
     found = code_checksum(source, module, package="orders", version="1.0")
 
-    assert found == checksum_in_this_process(source, module, monkeypatch)
+    assert found == checksum_in_this_process(source, module)
