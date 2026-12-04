@@ -28,6 +28,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+import psycopg
+
 from pages.database_commands import Result
 from support import stack
 
@@ -139,6 +141,22 @@ _CHANGE = '''
 returns = fc.Dataset("returns", source=MemorySource([], key="id"), key="id", change=fc.Full())
 '''
 
+# The engine's work and the stored records, through the product's own functions.
+ENGINE_WORK = stack.ACCEPTANCE / "support" / "engine_work.py"
+
+# A task's row (#43's fcon.task), and the read's counts this change adds to it.
+WAITING_STATES = ("queued",)  # waiting to run: no worker has claimed it
+ENDED_STATES = ("done", "failed", "cancelled")
+DONE = "done"
+READ_COUNT_COLUMN = "records_read"  # records read, on the task, written at its end
+READ_ENDS_WITHIN_S = 90  # a worker's start (uv may sync), its host's start, and the read
+
+_TASK = "SELECT state FROM fcon.task WHERE id = %(id)s"
+_READ_COUNT = "SELECT " + READ_COUNT_COLUMN + " FROM fcon.task WHERE id = %(id)s"
+_LAST_ERROR = """
+    SELECT error_message FROM fcon.task_attempt WHERE task_id = %(id)s ORDER BY attempt DESC, ended_at DESC LIMIT 1
+"""
+
 _CATALOG_SCRIPT = """
 import sys
 import fcon_sdk as fc
@@ -159,8 +177,11 @@ class Workers:
         self.world = world
         self.catalog = catalog
         self._parent = None
-        self.folders = {}  # "orders" -> the latest folder written for the package
-        self.versions = {}  # "orders" -> the version that folder holds
+        self.folders = {}  # ("orders", "1.0") -> the folder written for that package version
+        self.latest = {}  # "orders" -> the version written last
+        self.record_counts = {}  # ("orders", "1.0") -> the records its source holds
+        self.tasks = {}  # ("orders", "1.0") -> the latest read task queued on that version
+        self.last_read = None  # (package, version, task id) of the latest read queued
         self.process = None  # the latest worker started
         self.log = None  # where it writes what it prints
         self.exit_code = None
@@ -170,16 +191,16 @@ class Workers:
 
     # -- the scenario's packages ---------------------------------------------
 
-    def _folder(self, package, version):
-        """Where that package version is written, in the scenario's own folder."""
+    def _scenario_folder(self):
+        """The scenario's own folder: its packages, definitions files and workers' output."""
         if self._parent is None:
             self._parent = Path(tempfile.mkdtemp(prefix="fcon-workers-"))
-        return self._parent / ("%s-%s" % (package, version))
+        return self._parent
 
     def write_package(self, package, version, records=3, behaviour=READS):
-        """The package's folder, its dataset (named as the package) holding
-        `records` records and doing what `behaviour` says."""
-        folder = self._folder(package, version)
+        """The package version's folder, its dataset (named as the package)
+        holding `records` records and doing what `behaviour` says."""
+        folder = self._scenario_folder() / ("%s-%s" % (package, version))
         names = {
             "package": package, "version": version, "dataset": package, "records": records,
             "behaviour": behaviour, "hangs": HANGS, "crashes": CRASHES, "slow": SLOW,
@@ -192,39 +213,53 @@ class Workers:
         (folder / "fcon.toml").write_text(_FCON_TOML, encoding="utf-8")
         (code / "__init__.py").write_text(_INIT % names, encoding="utf-8")
         (code / "datasets.py").write_text(_MODULE % names, encoding="utf-8")
-        self.folders[package] = folder
-        self.versions[package] = version
+        self.folders[(package, version)] = folder
+        self.latest[package] = version
+        self.record_counts[(package, version)] = records
         return folder
 
-    def _definitions(self, package):
-        """The package version's definitions, written by the flow library from its code."""
-        folder = self.folders[package]
-        path = folder / "definitions.json"
-        script = folder / "write_definitions.py"
-        script.write_text(_CATALOG_SCRIPT, encoding="utf-8")
+    def records_of(self, package, version):
+        """How many records that package version's source holds."""
+        return self.record_counts[(package, version)]
+
+    def _workspace_python(self, script, arguments, env, stdin_text=""):
+        """`uv run --project <repo> python <script> <arguments>`: the workspace's
+        Python, with the flow library and the product; its finished process."""
         command = [shutil.which("uv") or "uv", "run", "--project", str(stack.REPO_ROOT), "python", str(script),
-                   str(path), _module(package), package, self.versions[package]]  # fmt: skip
-        env = stack.fcon_environment({"PYTHONPATH": str(folder / "src"), "PYTHONIOENCODING": "utf-8"})
-        done = subprocess.run(  # noqa: S603 - our own uv, our own script
-            command, cwd=str(folder), env=env, capture_output=True, text=True, encoding="utf-8",
-            timeout=stack.COMMAND_TIMEOUT_S)  # fmt: skip
-        script.unlink()
+                   *arguments]  # fmt: skip
+        env = stack.fcon_environment({"PYTHONIOENCODING": "utf-8", **env})
+        return subprocess.run(  # noqa: S603 - our own uv, our own script
+            command, cwd=str(self._scenario_folder()), env=env, input=stdin_text, capture_output=True,
+            text=True, encoding="utf-8", timeout=stack.COMMAND_TIMEOUT_S)  # fmt: skip
+
+    def _definitions(self, package, version):
+        """The package version's definitions, written by the flow library from its code."""
+        folder = self.folders[(package, version)]
+        path = self._scenario_folder() / ("%s-%s.definitions.json" % (package, version))
+        script = self._scenario_folder() / "write_definitions.py"
+        script.write_text(_CATALOG_SCRIPT, encoding="utf-8")
+        done = self._workspace_python(script, [str(path), _module(package), package, version],
+                                      {"PYTHONPATH": str(folder / "src")})  # fmt: skip
         if done.returncode != 0:
-            raise AssertionError("the flow library did not write the definitions of %s:\n%s%s"
-                                 % (package, done.stdout, done.stderr))  # fmt: skip
+            raise AssertionError("the flow library did not write the definitions of %s %s:\n%s%s"
+                                 % (package, version, done.stdout, done.stderr))  # fmt: skip
         return json.loads(path.read_text(encoding="utf-8"))
 
     def in_catalog(self, package, version, records=3, behaviour=READS):
         """The package version written and recorded in the catalog; None, or why not."""
         self.write_package(package, version, records, behaviour)
-        result = self.catalog.record(self._definitions(package))
+        result = self.catalog.record(self._definitions(package, version))
         return None if result.ended_well() else "%s %s was not recorded: %r" % (package, version, result)
 
+    def ensure_in_catalog(self, package, version):
+        """The package version in the catalog, unless the scenario has written it already; None, or why not."""
+        return None if (package, version) in self.folders else self.in_catalog(package, version)
+
     def change_code(self):
-        """The developer's change to the latest package's code, not recorded."""
-        package = next(reversed(self.folders))
-        module = self.folders[package] / "src" / _module(package) / "datasets.py"
-        with module.open("a", encoding="utf-8") as file:
+        """The developer's change to the latest package version's code, not recorded."""
+        package = next(reversed(self.latest))
+        folder = self.folders[(package, self.latest[package])]
+        with (folder / "src" / _module(package) / "datasets.py").open("a", encoding="utf-8") as file:
             file.write(_CHANGE)
 
     # -- a worker ---------------------------------------------------------------
@@ -234,20 +269,24 @@ class Workers:
         return {DATABASE_SETTING: self.world.scenario_database, stack.SECRET_KEY_SETTING: stack.SECRET_KEY}
 
     def start(self, *packages):
-        """`fcon worker --package <dir> ...` in the background, its output in a file."""
+        """A worker for the latest version written of each package."""
+        return self.start_versions(*((package, self.latest[package]) for package in packages))
+
+    def start_versions(self, *package_versions):
+        """`fcon worker --package <dir> ...` for each (package, version), in the background, its output in a file."""
         arguments = [WORKER]
-        for package in packages:
-            arguments += [PACKAGE_FLAG, str(self.folders[package])]
+        for package_version in package_versions:
+            arguments += [PACKAGE_FLAG, str(self.folders[package_version])]
         command = [shutil.which("uv") or "uv", "run", "--project", str(stack.REPO_ROOT), "fcon", *arguments]
         own_group = (
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
             if sys.platform == "win32"
             else {"start_new_session": True}
         )
-        self.log = self._parent / ("worker-%d.log" % len(self._processes))
+        self.log = self._scenario_folder() / ("worker-%d.log" % len(self._processes))
         with self.log.open("wb") as output:
             self.process = subprocess.Popen(  # noqa: S603 - our own uv, our own command
-                command, cwd=str(self._parent), env=stack.fcon_environment(self._settings()),
+                command, cwd=str(self._scenario_folder()), env=stack.fcon_environment(self._settings()),
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, **own_group)  # fmt: skip
         stack.track(self.process, "fcon " + " ".join(arguments))
         self._processes.append(self.process)
@@ -344,10 +383,18 @@ class Workers:
             self.worker_id = self._live(self.listing)[0][WORKER_ID]
         return why
 
-    def running(self, package):
-        """A worker started for the package, and seen in the list; None, or why not."""
-        self.start(package)
-        return self.shows_one_worker_hosting(package, self.versions[package])
+    def running(self, *package_versions):
+        """A worker started for these (package, version) pairs, and seen hosting them; None, or why not."""
+        self.start_versions(*package_versions)
+
+        def found(listing):
+            live = self._live(listing)
+            return len(live) == 1 and set(package_versions) <= set(self._hosts(live[0]))
+
+        why = self._wait_for(found, START_TIMEOUT_S, "one worker hosting %r" % (package_versions,))
+        if why is None:
+            self.worker_id = self._live(self.listing)[0][WORKER_ID]
+        return why
 
     def heard_from_within(self, seconds):
         """Why the watched worker was not last heard from within `seconds`, if it was not."""
@@ -363,6 +410,89 @@ class Workers:
             return any(each[WORKER_ID] == self.worker_id and each[GONE] for each in listing[WORKERS_KEY])
 
         return self._wait_for(found, GONE_AFTER_S + GONE_MARGIN_S, "worker %s shown as gone" % self.worker_id)
+
+    def says_unhosted(self, package, version):
+        """Why the latest list does not say no worker hosts that version, if it does not."""
+        listing = self.listing
+        if listing is None:
+            return "the workers could not be listed"
+        unhosted = [(each[UNHOSTED_PACKAGE], each[UNHOSTED_VERSION]) for each in listing[UNHOSTED_KEY]]
+        return None if (package, version) in unhosted else "%s %s is not among %r: %r" % (
+            package, version, unhosted, listing)  # fmt: skip
+
+    def look_at_list(self):
+        """The operator lists the workers."""
+        return self.list_workers()
+
+    # -- reads, queued and ended ------------------------------------------------
+
+    def _engine_work(self, what, asked):
+        """support/engine_work.py: what it answered, as JSON."""
+        asked = {"database_url": self.world.scenario_database, **asked}
+        done = self._workspace_python(ENGINE_WORK, [what], {}, json.dumps(asked))
+        if done.returncode != 0:
+            raise AssertionError("engine_work.py %s failed:\n%s%s" % (what, done.stdout, done.stderr))
+        return json.loads(done.stdout)
+
+    def queue_read(self, dataset, package, version):
+        """A read of the package's dataset, waiting to run on that version: its task's id."""
+        if dataset != package:
+            raise AssertionError("the test package's dataset is named as the package: %s, not %s" % (package, dataset))
+        task_id = self._engine_work("queue-read", {"package": package, "version": version})["task_id"]
+        self.tasks[(package, version)] = task_id
+        self.last_read = (package, version, task_id)
+        self.world.screen.note("a read of %s waiting to run on %s %s (task %s)" % (package, package, version, task_id))
+        return task_id
+
+    def _query(self, query, task_id):
+        """One row of a plain read on the scenario's database, about that task."""
+        with psycopg.connect(self.world.scenario_database, autocommit=True) as connection:
+            return connection.execute(query, {"id": task_id}).fetchone()
+
+    def task_state(self, task_id):
+        """The task's state, as its row holds it now."""
+        return self._query(_TASK, task_id)[0]
+
+    def still_waiting(self, task_id):
+        """Why the task is no longer waiting to run, if it is not."""
+        state = self.task_state(task_id)
+        return None if state in WAITING_STATES else "the read is %s, not waiting" % state
+
+    def ended_done(self, task_id):
+        """Why the task did not end done within the time a read takes, if it did not."""
+        deadline = time.monotonic() + READ_ENDS_WITHIN_S
+        state = self.task_state(task_id)
+        while state not in ENDED_STATES and time.monotonic() < deadline and self.process.poll() is None:
+            time.sleep(POLL_S)
+            state = self.task_state(task_id)
+        if state == DONE:
+            return None
+        error = self._query(_LAST_ERROR, task_id)
+        return "the read is %s, waited %d s at most (last error: %s); the worker printed:\n%s" % (
+            state, READ_ENDS_WITHIN_S, error[0] if error else None, self.output())  # fmt: skip
+
+    def records_read(self, task_id):
+        """The read's count of records read, as its task holds it."""
+        return self._query(_READ_COUNT, task_id)[0]
+
+    def stored_records(self, package):
+        """The records stored in the open versions of the package's dataset: read, ready to be sealed."""
+        return self._engine_work("stored", {"package": package})["records"]
+
+    def read_by_versions(self, package):
+        """How many stored records each version's code read: {"1.0": 3, ...}."""
+        counts = {}
+        for record in self.stored_records(package):
+            counts[record.get(CODE_FIELD)] = counts.get(record.get(CODE_FIELD), 0) + 1
+        return counts
+
+    def found_in_environment(self, package):
+        """What the package's code found, over every stored record: (a database address?, a secret key?)."""
+        records = self.stored_records(package)
+        if not records:
+            raise AssertionError("no records stored for %s" % package)
+        return (any(record.get(DATABASE_ADDRESS_FIELD) for record in records),
+                any(record.get(SECRET_KEY_FIELD) for record in records))  # fmt: skip
 
     # -- a worker that does not start ----------------------------------------
 

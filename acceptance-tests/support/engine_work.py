@@ -1,0 +1,101 @@
+"""Test support run with the workspace's Python, never imported by the suite:
+the engine's work a scenario needs before the scheduler (#44) exists, and the
+records a read stored, which only the product's block format can decode.
+
+    uv run --project <repo> python acceptance-tests/support/engine_work.py <what>
+
+reads one JSON object on its standard input and prints one on its standard
+output. `queue-read` adds a run of the package's flow and a read task of its
+dataset's whole partition on a package version, through the engine's own
+functions (`add_run`, `start_run`, `add_task`, `ensure_partition`), in the
+default tenant, as the scheduler will. `stored` gives the records in the
+dataset's open versions: read, not yet sealed.
+"""
+
+import json
+import sys
+from dataclasses import dataclass
+from uuid import UUID, uuid4
+
+from fcon_server.data.blocks import decode_records
+from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.engine.runs import NewRun, add_run, start_run
+from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.store.clock import SystemClock
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.pool import OneConnectionEach
+from fcon_server.store.transaction import Store
+from fcon_server.users.tenant import DEFAULT_TENANT
+
+
+@dataclass(frozen=True)
+class _Id:
+    """A catalog entry's id."""
+
+    id: UUID
+
+
+@dataclass(frozen=True)
+class _Data:
+    """A block's bytes."""
+
+    data: bytes
+
+
+_ENTRY = """
+    SELECT id FROM fcon.catalog_entry
+    WHERE tenant_id = %(tenant_id)s AND package = %(package)s AND kind = %(kind)s AND is_in_code
+"""
+
+_OPEN_BLOCKS = """
+    SELECT block.data FROM fcon.record_block AS block
+    JOIN fcon.version AS version ON version.tenant_id = block.tenant_id AND version.id = block.version_id
+    JOIN fcon.catalog_entry AS dataset ON dataset.tenant_id = version.tenant_id AND dataset.id = version.dataset_id
+    WHERE block.tenant_id = %(tenant_id)s AND dataset.package = %(package)s AND dataset.kind = 'dataset'
+        AND version.state = 'open' AND block.kind = 'records'
+    ORDER BY version.id, block.number
+"""
+
+
+def _entry_id(tx, package, kind):
+    """The id of the package's one catalog entry of that kind."""
+    rows = tx.fetch_all(_Id, _ENTRY, {"package": package, "kind": kind})
+    if len(rows) != 1:
+        raise SystemExit("expected one %s of %s in the catalog, found %d" % (kind, package, len(rows)))
+    return rows[0].id
+
+
+def queue_read(store, context, asked):
+    """A run of the package's flow, started, with a read of its dataset's whole partition on the version."""
+    with store.transaction(context) as tx:
+        flow_id = _entry_id(tx, asked["package"], "flow")
+        dataset_id = _entry_id(tx, asked["package"], "dataset")
+        run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="backfill"))
+        start_run(tx, run_id)
+        partition = ensure_partition(tx, dataset_id, parse_scheme(""), {})
+        task_id = add_task(tx, NewTask(kind="read", flow_id=flow_id, package_version=asked["version"],
+                                       run_id=run_id, partition_id=partition.id))  # fmt: skip
+    return {"task_id": str(task_id), "run_id": str(run_id)}
+
+
+def stored(store, context, asked):
+    """The records in the open versions of the package's dataset, each a dict of its fields."""
+    with store.transaction(context) as tx:
+        blocks = [row.data for row in tx.fetch_all(_Data, _OPEN_BLOCKS, {"package": asked["package"]})]
+    return {"records": [record.fields for data in blocks for record in decode_records(data)]}
+
+
+WORK = {"queue-read": queue_read, "stored": stored}
+
+
+def main():
+    """Does what argv[1] names with the JSON on standard input; prints the answer as JSON."""
+    asked = json.loads(sys.stdin.read())
+    store = Store(OneConnectionEach(asked["database_url"], "fcon-acceptance"), SystemClock(), new_id)
+    context = Context(tenant_id=DEFAULT_TENANT, actor="system:acceptance", request_id=str(uuid4()))
+    print(json.dumps(WORK[sys.argv[1]](store, context, asked), default=str))
+
+
+if __name__ == "__main__":
+    main()
