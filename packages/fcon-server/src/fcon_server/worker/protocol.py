@@ -14,9 +14,9 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
-from fcon_sdk.values import JsonValue
+from fcon_sdk.values import JsonValue, is_count
 
 LONGEST_LINE = 16 * 1024 * 1024  # bytes: a block of records as one line, set in this build (#45)
 
@@ -84,6 +84,42 @@ _KINDS: dict[str, type[Message]] = {
 _NAMES = {kind: name for name, kind in _KINDS.items()}
 
 
+def _is_text(value: object) -> bool:
+    """Whether the value is a text."""
+    return isinstance(value, str)
+
+
+def _is_object(value: object) -> bool:
+    """Whether the value is a JSON object."""
+    return isinstance(value, dict)
+
+
+def _is_any_json(value: object) -> bool:
+    """Always true: a position or a cursor is the connector's own JSON value."""
+    return True
+
+
+def _are_records(value: object) -> bool:
+    """Whether the value is a list of records, each a JSON object."""
+    return isinstance(value, list) and all(_is_object(each) for each in cast(list[object], value))
+
+
+# Each message's fields and what a field must hold, checked before a message is made from a line.
+_FIELDS: dict[type[Message], dict[str, Callable[[object], bool]]] = {
+    Read: {
+        "dataset": _is_text,
+        "slice_values": _is_object,
+        "position": _is_any_json,
+        "block_size": lambda value: is_count(value, 1),
+    },
+    Stop: {},
+    Block: {"records": _are_records, "cursor": _is_any_json, "position": _is_any_json},
+    Done: {"records": lambda value: is_count(value, 0)},
+    Error: {"error_class": lambda value: value in ("passing", "lasting"), "message": _is_text},
+    Log: {"message": _is_text},
+}
+
+
 _DECODERS: dict[str, Callable[[str], object]] = {
     "$date": date.fromisoformat,
     "$datetime": datetime.fromisoformat,
@@ -130,19 +166,24 @@ def decode_message(line: bytes) -> Message:
     """The message one line of JSON holds.
 
     Raises `ProtocolError` when the line is longer than `LONGEST_LINE`, is not UTF-8 JSON, or is
-    not an object naming a known message with exactly that message's fields.
+    not an object naming a known message with exactly that message's fields, each of its type.
     """
     if len(line) > LONGEST_LINE:
         raise ProtocolError(f"a line of {len(line)} bytes is longer than {LONGEST_LINE}")
     body = _parsed(line)
-    if not isinstance(body, dict) or body.get("type") not in _KINDS:
-        raise ProtocolError("the line is not an object naming a known message")
+    if not isinstance(body, dict):
+        raise ProtocolError("the line is not a JSON object")
     fields = cast(dict[str, object], body)
-    kind = _KINDS[str(fields.pop("type"))]
-    try:
-        return kind(**fields)
-    except TypeError as error:  # a field missing, or one the message does not have
-        raise ProtocolError(f"the {_NAMES[kind]} message's fields are not its own: {error}") from error
+    kind = _KINDS.get(str(fields.pop("type", None)))
+    if kind is None:
+        raise ProtocolError("the line does not name a known message")
+    checks = _FIELDS[kind]
+    if fields.keys() != checks.keys():
+        raise ProtocolError(f"a {_NAMES[kind]} message has the fields {sorted(checks)}, not {sorted(fields)}")
+    for name, holds in checks.items():
+        if not holds(fields[name]):
+            raise ProtocolError(f"a {_NAMES[kind]} message's {name} is not of its type")
+    return kind(**cast(dict[str, Any], fields))  # Any: each field was checked against its type above
 
 
 def _parsed(line: bytes) -> object:

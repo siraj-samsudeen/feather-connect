@@ -23,7 +23,6 @@ from fcon_server.worker.protocol import (
     encode_message,
 )
 
-
 EVERY_KIND: list[Message] = [
     Read(dataset="orders", slice_values={"region": "north"}, position={"page": 3}, block_size=500),
     Stop(),
