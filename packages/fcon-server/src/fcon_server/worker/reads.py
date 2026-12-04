@@ -103,6 +103,8 @@ def _answers_into(read: Read, host: Host, fence: _Fence) -> protocol.Done | prot
             log.info("task %s: %s", fence.claimed.id, answer.message)
         elif isinstance(answer, protocol.Done | protocol.Error):
             return answer
+        else:
+            raise protocol.ProtocolError(f"a host does not answer {protocol.encode_message(answer).decode().strip()}")
 
 
 def run_read(store: Store, context: Context, claimed: ClaimedTask, host: Host, settings: Settings) -> None:
