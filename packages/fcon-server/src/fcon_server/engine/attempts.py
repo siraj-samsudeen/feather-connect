@@ -13,6 +13,7 @@ from datetime import timedelta
 from typing import Literal
 from uuid import UUID
 
+from fcon_server.data.reading import ReadCounts
 from fcon_server.engine import ENGINE
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.errors import LeaseLostError
@@ -113,6 +114,25 @@ def finish(tx: Transaction, claimed: ClaimedTask) -> None:
     Raises `LeaseLostError` when the claim's token is no longer the task's. The raise rolls back
     the caller's transaction, and with it the effect written there.
     """
+    _end(tx, claimed, "done")
+
+
+# A read's counts (engine-workers, design decision 7), fenced by the claim's token; `_end` then
+# moves the task and its row version, in the same transaction.
+_READ_COUNTS = """
+    UPDATE fcon.task
+    SET records_read = %(records_read)s, records_unchanged = %(unchanged)s, records_candidate = %(candidates)s
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
+"""
+
+
+def finish_read(tx: Transaction, claimed: ClaimedTask, counts: ReadCounts) -> None:
+    """Marks the claimed read task done, with its attempt and the read's counts.
+
+    Raises `LeaseLostError` when the claim's token is no longer the task's: then nothing is written.
+    """
+    params = {"id": claimed.id, "claim_token": claimed.claim_token, **vars(counts)}
+    tx.execute(_READ_COUNTS, params)
     _end(tx, claimed, "done")
 
 
