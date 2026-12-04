@@ -62,6 +62,15 @@ class ReadSettings:
 
 
 @dataclass(frozen=True)
+class ReadCounts:
+    """What a read has done so far: records read, those unchanged from their state, and the candidates' keys."""
+
+    records_read: int
+    unchanged: int
+    candidates: int
+
+
+@dataclass(frozen=True)
 class _Record:
     """One record read: its fields, key, fingerprint, and the values of its slice."""
 
@@ -150,6 +159,8 @@ class Read:
         self._candidates: set[str] = set()
         self._blocks = 0
         self._is_complete = False
+        self._records_read = 0
+        self._unchanged = 0
 
     def add(self, records: Iterable[Mapping[str, object]]) -> None:
         """Adds the records in blocks of the settings' size, each with no cursor of its own."""
@@ -188,9 +199,15 @@ class Read:
             write_blocks(tx, [block for part in slices.values() for block in part.blocks])
             self._renew(tx, slices.values(), cursor, position)
         self._candidates |= new_candidates
+        self._records_read += sum(part.records_read for part in slices.values())
+        self._unchanged += sum(part.unchanged for part in slices.values())
         self.cursor = cursor if cursor is not None else self.cursor
         if not self._is_complete and len(self._candidates) >= self._settings.seal_every:
             self.results += self._seal(position)
+
+    def counts(self) -> ReadCounts:
+        """The read's counts so far, from its start in this process: a worker writes them on its task."""
+        return ReadCounts(self._records_read, self._unchanged, len(self._candidates))
 
     def seal(self, position: object = None) -> list[sealing.SliceResult]:
         """Seals the read's open versions in one transaction; gives every seal's results of the read.
