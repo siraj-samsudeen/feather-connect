@@ -5,7 +5,7 @@ records a read stored, which only the product's block format can decode.
     uv run --project <repo> python acceptance-tests/support/engine_work.py <what>
 
 reads one JSON object on its standard input and prints one on its standard
-output. `queue-read` adds a run of the package's flow and a read task of its
+output. `queue-read` adds a run of a dataset's flow and a read task of the
 dataset's whole partition on a package version, through the engine's own
 functions (`add_run`, `start_run`, `add_task`, `ensure_partition`), in the
 default tenant, as the scheduler will. `stored` gives the records in the
@@ -45,32 +45,33 @@ class _Data:
 
 _ENTRY = """
     SELECT id FROM fcon.catalog_entry
-    WHERE tenant_id = %(tenant_id)s AND package = %(package)s AND kind = %(kind)s AND is_in_code
+    WHERE tenant_id = %(tenant_id)s AND name = %(name)s AND kind = %(kind)s
 """
 
 _OPEN_BLOCKS = """
     SELECT block.data FROM fcon.record_block AS block
     JOIN fcon.version AS version ON version.tenant_id = block.tenant_id AND version.id = block.version_id
     JOIN fcon.catalog_entry AS dataset ON dataset.tenant_id = version.tenant_id AND dataset.id = version.dataset_id
-    WHERE block.tenant_id = %(tenant_id)s AND dataset.package = %(package)s AND dataset.kind = 'dataset'
+    WHERE block.tenant_id = %(tenant_id)s AND dataset.name = %(name)s AND dataset.kind = 'dataset'
         AND version.state = 'open' AND block.kind = 'records'
     ORDER BY version.id, block.number
 """
 
 
-def _entry_id(tx, package, kind):
-    """The id of the package's one catalog entry of that kind."""
-    rows = tx.fetch_all(_Id, _ENTRY, {"package": package, "kind": kind})
+def _entry_id(tx, package, local_name, kind):
+    """The id of the catalog entry of that kind named `<package>.<local_name>`."""
+    name = "%s.%s" % (package, local_name)
+    rows = tx.fetch_all(_Id, _ENTRY, {"name": name, "kind": kind})
     if len(rows) != 1:
-        raise SystemExit("expected one %s of %s in the catalog, found %d" % (kind, package, len(rows)))
+        raise SystemExit("expected the %s %s in the catalog, found %d" % (kind, name, len(rows)))
     return rows[0].id
 
 
 def queue_read(store, context, asked):
-    """A run of the package's flow, started, with a read of its dataset's whole partition on the version."""
+    """A run of the dataset's flow, started, with a read of the dataset's whole partition on the version."""
     with store.transaction(context) as tx:
-        flow_id = _entry_id(tx, asked["package"], "flow")
-        dataset_id = _entry_id(tx, asked["package"], "dataset")
+        flow_id = _entry_id(tx, asked["package"], asked["flow"], "flow")
+        dataset_id = _entry_id(tx, asked["package"], asked["dataset"], "dataset")
         run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="backfill"))
         start_run(tx, run_id)
         partition = ensure_partition(tx, dataset_id, parse_scheme(""), {})
@@ -80,9 +81,10 @@ def queue_read(store, context, asked):
 
 
 def stored(store, context, asked):
-    """The records in the open versions of the package's dataset, each a dict of its fields."""
+    """The records in the open versions of the dataset, each a dict of its fields."""
+    name = "%s.%s" % (asked["package"], asked["dataset"])
     with store.transaction(context) as tx:
-        blocks = [row.data for row in tx.fetch_all(_Data, _OPEN_BLOCKS, {"package": asked["package"]})]
+        blocks = [row.data for row in tx.fetch_all(_Data, _OPEN_BLOCKS, {"name": name})]
     return {"records": [record.fields for data in blocks for record in decode_records(data)]}
 
 
