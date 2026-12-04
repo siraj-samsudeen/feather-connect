@@ -223,6 +223,12 @@ class _Recording:
         return tuple(FlaggedValue(row.name, row.setting) for row in found)
 
 
+def recorded_checksum(tx: Transaction, package: str, version: str) -> str | None:
+    """The checksum the package version was recorded with in the tenant's catalog; None when it is not recorded."""
+    recorded = tx.fetch_one(_Checksum, _CHECKSUM, {"package": package, "version": version})
+    return None if recorded is None else recorded.checksum
+
+
 def _record(tx: Transaction, definitions: PackageDefinitions) -> Recorded:
     """Records the package version in `tx`, holding the package's lock."""
     package, version = definitions.package, definitions.version
@@ -231,8 +237,7 @@ def _record(tx: Transaction, definitions: PackageDefinitions) -> Recorded:
     values = {"package": package, "version": version, "checksum": definitions.checksum}
     key = tx.insert_if_absent(PACKAGE_VERSION, values)
     if key is None:
-        recorded = tx.fetch_one(_Checksum, _CHECKSUM, {"package": package, "version": version})
-        if recorded is None or recorded.checksum != definitions.checksum:
+        if recorded_checksum(tx, package, version) != definitions.checksum:
             raise ChangedDefinitionsError(package, version)
         return Recorded(package, version, already=True, counts=dict(counts))
     recording = _Recording(tx, definitions, cast(UUID, key["id"]))
