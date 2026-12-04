@@ -34,3 +34,16 @@ def start_worker(store: Store, context: Context, code_version: str, hosted: tupl
         values = {"code_version": code_version, "hosts": hosts_json(hosted), "started_at": tx.now()}
         key = tx.insert(WORKER, values)
     return UUID(str(key["id"]))
+
+
+# Only when it was last heard from moves: no new row version, no audit record (see above).
+_BEAT = """
+    UPDATE fcon.worker SET last_heard_at = statement_timestamp()
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s
+"""
+
+
+def beat(store: Store, context: Context, worker_id: UUID) -> None:
+    """Marks the worker as heard from now, by the database's clock, in a short transaction of its own."""
+    with store.transaction(context) as tx:
+        tx.execute(_BEAT, {"id": worker_id})
