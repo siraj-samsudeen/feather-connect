@@ -5,13 +5,17 @@ event a stop signal sets, and marks the row stopped. Claiming tasks and starting
 (tasks 3.3 to 3.5).
 """
 
+import logging
 import threading
 from importlib.metadata import version
 from uuid import UUID
 
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
 from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
+
+log = logging.getLogger("fcon.worker")
 
 CODE_VERSION = version("fcon-server")  # the product's code a worker runs, shown in the list of workers
 BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
@@ -21,9 +25,16 @@ STOP_CHECK_S = 0.5
 
 
 def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading.Event, beat_every_s: float) -> None:
-    """Marks the worker as heard from every `beat_every_s` until `stop` is set: the heartbeat thread's work."""
+    """Marks the worker as heard from every `beat_every_s` until `stop` is set: the heartbeat thread's work.
+
+    A beat that fails (the database out of reach) is logged and tried again at the next one, so a
+    worker that is running is not shown as gone once the database is back.
+    """
     while not stop.wait(beat_every_s):
-        beat(store, context, worker_id)
+        try:
+            beat(store, context, worker_id)
+        except StoreError as err:
+            log.warning("worker %s: a heartbeat failed, tried again in %.0f s: %s", worker_id, beat_every_s, err)
 
 
 def run_worker(
