@@ -4,10 +4,12 @@
 the supervisor's lines on standard input (`fcon_server.worker.protocol`): a `read` reads the
 dataset's source block by block, as the flow library's engine does, answering a `block` line
 each and `done` at the end, or `error` classed as the flow library classes a connector's error
-(`Retry` and an unclassed error pass; `Fail` and a mistake in the code last); `stop` ends it. It runs with a host's environment (`environment.py`):
-no database address, no secret key.
+(`Retry` and an unclassed error pass; `Fail` and a mistake in the code last); `stop` ends it.
+What a connector logs (`ctx.log`, under `fcon.flow`) is answered as `log` lines. It runs with a
+host's environment (`environment.py`): no database address, no secret key.
 """
 
+import logging
 import sys
 import traceback
 from collections.abc import Iterator
@@ -20,7 +22,7 @@ from fcon_sdk.engine.clock import ControlledClock
 from fcon_sdk.engine.context import context_for
 from fcon_sdk.engine.delivering import PROGRAMMING_ERRORS
 from fcon_sdk.values import Partition
-from fcon_server.worker.protocol import Block, Done, Error, Message, Read, Stop, decode_message, encode_message
+from fcon_server.worker.protocol import Block, Done, Error, Log, Message, Read, decode_message, encode_message
 
 
 def _error(err: Exception) -> Error:
@@ -48,17 +50,40 @@ def _read(dataset: Dataset, asked: Read) -> Iterator[Message]:
     yield Done(records=count)
 
 
+class _LogLines(logging.Handler):
+    """Answers each line a connector logs as a `log` line on the host's standard output."""
+
+    def __init__(self, stdout: BinaryIO) -> None:
+        super().__init__(logging.INFO)
+        self._stdout = stdout
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Writes the record's message as a `log` line."""
+        _answer(self._stdout, Log(message=record.getMessage()))
+
+
+def _answer(stdout: BinaryIO, message: Message) -> None:
+    """Writes one answer line to the supervisor at once."""
+    stdout.write(encode_message(message))
+    stdout.flush()
+
+
 def serve(module: str, stdin: BinaryIO, stdout: BinaryIO) -> None:
-    """Answers the supervisor's lines on `stdin` with the package `module`'s code, until `stop` or the end of input."""
+    """Answers the supervisor's `read` lines on `stdin` with the package `module`'s code, until `stop` or the end of input."""
     datasets = {dataset.name: dataset for dataset in import_declarations(module).datasets}
-    for line in stdin:
-        asked = decode_message(line)
-        if isinstance(asked, Stop):
-            return
-        if isinstance(asked, Read):
+    flow_log = logging.getLogger("fcon.flow")
+    handler = _LogLines(stdout)
+    flow_log.addHandler(handler)
+    flow_log.setLevel(logging.INFO)
+    try:
+        for line in stdin:
+            asked = decode_message(line)
+            if not isinstance(asked, Read):
+                return  # a stop: the supervisor sends nothing else
             for answer in _read(datasets[asked.dataset], asked):
-                stdout.write(encode_message(answer))
-                stdout.flush()
+                _answer(stdout, answer)
+    finally:
+        flow_log.removeHandler(handler)
 
 
 if __name__ == "__main__":  # pragma: no cover  # runs only as the worker's child process, tested through it
