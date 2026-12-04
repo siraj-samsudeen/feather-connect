@@ -2,7 +2,7 @@
 
 It adds the worker's row and starts the heartbeat on a thread of its own. Until the stop event a
 stop signal sets, its main thread claims the read tasks of the package versions it hosts (design
-decision 5), across tenants, and runs each on a thread of its own: a host of the task's version
+decision 5), across tenants, while it runs fewer than its tasks at once, and runs each on a thread of its own: a host of the task's version
 started for it, its lease renewed (`renewal.py`), its read written (`reads.py`). Once stopped, it
 lets the tasks it is running end, and marks its row stopped.
 """
@@ -27,6 +27,7 @@ from fcon_server.worker.renewal import Renewal
 log = logging.getLogger("fcon.worker")
 
 CODE_VERSION = version("fcon-server")  # the product's code a worker runs, shown in the list of workers
+TASKS_AT_ONCE = 4  # an operator's setting, FCON_WORKER_TASKS (design decision 3)
 BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
 # On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
 # stop signal's handler, which sets `stop`, would never run: the main thread waits in slices.
@@ -35,8 +36,9 @@ STOP_CHECK_S = 0.5
 
 @dataclass(frozen=True)
 class WorkerSettings:
-    """How a worker runs: its heartbeat's period, and the engine's numbers (its leases, its tries)."""
+    """How a worker runs: how many tasks at once, its heartbeat's period, and the engine's numbers (leases, tries)."""
 
+    tasks_at_once: int = TASKS_AT_ONCE
     beat_every_s: float = BEAT_EVERY_S
     engine: Settings = field(default_factory=default_settings)
 
@@ -111,7 +113,8 @@ def run_worker(
     running: list[threading.Thread] = []
     while not stop.is_set():
         running = [each for each in running if each.is_alive()]
-        claimed = _claimed(store, context, code_of, settings.engine)
+        is_full = len(running) >= settings.tasks_at_once
+        claimed = None if is_full else _claimed(store, context, code_of, settings.engine)
         if claimed is None:
             stop.wait(STOP_CHECK_S)
             continue
