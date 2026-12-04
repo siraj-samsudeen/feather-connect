@@ -47,3 +47,15 @@ def beat(store: Store, context: Context, worker_id: UUID) -> None:
     """Marks the worker as heard from now, by the database's clock, in a short transaction of its own."""
     with store.transaction(context) as tx:
         tx.execute(_BEAT, {"id": worker_id})
+
+
+_STOP = """
+    UPDATE fcon.worker SET stopped_at = statement_timestamp()
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s
+"""
+
+
+def stop_worker(store: Store, context: Context, worker_id: UUID) -> None:
+    """Marks the worker as stopped cleanly now: the list of workers leaves it out."""
+    with store.transaction(context) as tx:
+        tx.execute(_STOP, {"id": worker_id})
