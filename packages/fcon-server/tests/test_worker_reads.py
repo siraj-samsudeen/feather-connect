@@ -9,6 +9,7 @@ starts with no other tenant's task queued (`empty_queue`).
 import logging
 import secrets
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -270,3 +271,18 @@ def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
     assert ended == Ended("queued", None)
     assert attempts == [Attempt("retried", "its package crashed")]
     assert stored_ids(store, tenant, recorded.package, dataset) == []
+
+
+def test_a_read_given_up_writes_nothing_when_its_host_is_killed(
+    store: Store, tenant: Context, recorded: Recorded, host: Host
+):
+    claimed = claimed_read(store, tenant, recorded.package, "crashing")
+    given_up = threading.Event()
+    given_up.set()  # the lease's renewals failed for 20 s, and the host was killed
+
+    run_read(store, tenant, claimed, host, default_settings(), given_up)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert (ended, attempts) == (Ended("claimed", None), [])
