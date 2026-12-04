@@ -11,6 +11,7 @@ import pytest
 
 from fcon_server.worker.protocol import (
     LONGEST_LINE,
+    LONGEST_LOG_LINE,
     Block,
     Done,
     Error,
@@ -133,3 +134,7 @@ def test_a_message_whose_field_has_the_wrong_type_is_refused(line: bytes):
 
 def test_a_line_of_a_hosts_standard_error_is_logged_without_its_line_ending():
     assert log_line_from_stderr(b"Traceback (most recent call last):\r\n") == "Traceback (most recent call last):"
+
+
+def test_a_long_line_of_a_hosts_standard_error_is_cut_at_the_cap():
+    assert log_line_from_stderr(b"x" * (LONGEST_LOG_LINE + 10)) == "x" * LONGEST_LOG_LINE
