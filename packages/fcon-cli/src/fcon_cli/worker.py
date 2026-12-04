@@ -21,7 +21,7 @@ from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 from fcon_server.users.tenant import request_tenant
-from fcon_server.worker.code import CodeDiffersError, check_code
+from fcon_server.worker.code import CodeDiffersError, CodeNotReadError, check_code
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.supervisor import run_worker
 
@@ -45,13 +45,16 @@ def _checked(store: Store, context: Context, folder: Path) -> Hosted:
         check_code(store, context, folder / "src", project.module, hosted)
     except CodeDiffersError:
         raise ProblemError(problems.code_differs(hosted.package, hosted.version)) from None
+    except CodeNotReadError as err:
+        raise ProblemError(problems.code_not_read(hosted.package, hosted.version, err.reason)) from None
     return hosted
 
 
 def run(settings: DatabaseSettings, folders: list[Path], stop: threading.Event) -> None:
     """Runs a worker hosting the package version in each of `folders` until `stop` is set.
 
-    Raises `ProblemError` for a folder whose code is not the recorded version, before anything is written.
+    Raises `ProblemError` for a folder whose code cannot be read or is not the recorded version, before anything
+    is written.
     """
     store = open_store(settings)
     context = Context(tenant_id=request_tenant(), actor=ACTOR, request_id=f"worker-{new_id()}")

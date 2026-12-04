@@ -649,3 +649,12 @@ def code_differs(package: str, version: str) -> Problem:
             "A recorded version never changes: changed code needs a new version.",
         ),
     )
+
+
+def code_not_read(package: str, version: str, reason: str) -> Problem:
+    """The problem when a package folder's code cannot be imported, or declares something wrong; `reason` says what."""
+    return Problem(
+        Level.ERROR,
+        f"the code of {package} {version} cannot be read: {reason}",
+        ("Run fcon check in the package's folder, correct what it finds, then start the worker again.",),
+    )
