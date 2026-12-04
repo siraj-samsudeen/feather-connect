@@ -138,3 +138,7 @@ def test_a_line_of_a_hosts_standard_error_is_logged_without_its_line_ending():
 
 def test_a_long_line_of_a_hosts_standard_error_is_cut_at_the_cap():
     assert log_line_from_stderr(b"x" * (LONGEST_LOG_LINE + 10)) == "x" * LONGEST_LOG_LINE
+
+
+def test_a_line_of_a_hosts_standard_error_that_is_not_utf8_is_still_logged():
+    assert log_line_from_stderr(b"caf\xe9") == "caf\ufffd"
