@@ -9,7 +9,19 @@ from decimal import Decimal
 
 import pytest
 
-from fcon_server.worker.protocol import Block, Done, Error, Log, Message, Read, Stop, decode_message, encode_message
+from fcon_server.worker.protocol import (
+    LONGEST_LINE,
+    Block,
+    Done,
+    Error,
+    Log,
+    Message,
+    ProtocolError,
+    Read,
+    Stop,
+    decode_message,
+    encode_message,
+)
 
 
 EVERY_KIND: list[Message] = [
@@ -48,3 +60,10 @@ def test_a_records_own_object_shaped_like_a_type_tag_stays_an_object():
     sent = Block(records=[{"note": {"$date": "2026-03-01"}, "$$price": "$1"}], cursor=None, position=None)
 
     assert decode_message(encode_message(sent)) == sent
+
+
+def test_a_line_over_the_size_limit_is_refused():
+    line = encode_message(Log(message="x" * LONGEST_LINE))
+
+    with pytest.raises(ProtocolError, match="longer than"):
+        decode_message(line)
