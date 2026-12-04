@@ -95,6 +95,15 @@ def log_format_unknown(text: str) -> Problem:
     )
 
 
+def worker_tasks_not_a_number(text: str) -> Problem:
+    """The problem when FCON_WORKER_TASKS is not a whole number from 1 up."""
+    return Problem(
+        Level.ERROR,
+        f"FCON_WORKER_TASKS is not a number of tasks: {text}.",
+        ("Use a whole number from 1 up, or leave it unset for 4.",),
+    )
+
+
 def pool_size_not_a_number(text: str) -> Problem:
     """The problem when FCON_DATABASE_POOL_SIZE is not a whole number from 1 up."""
     return Problem(
