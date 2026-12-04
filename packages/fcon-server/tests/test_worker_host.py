@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from fcon_server.worker.host import serve
-from fcon_server.worker.protocol import Block, Done, Error, Message, Read, Stop, decode_message, encode_message
+from fcon_server.worker.protocol import Block, Done, Error, Log, Message, Read, Stop, decode_message, encode_message
 
 DATASETS = """
 import fcon_sdk as fc
@@ -46,6 +46,17 @@ busy = fc.Dataset("busy", source=Raising(fc.Retry(reason="the shop is busy")), k
 refused = fc.Dataset("refused", source=Raising(fc.Fail("the sign-in was refused")), key="id", change=fc.Full())
 mistaken = fc.Dataset("mistaken", source=Raising(KeyError("total")), key="id", change=fc.Full())
 broken = fc.Dataset("broken", source=Raising(OSError("the line dropped")), key="id", change=fc.Full())
+
+
+class Chatty(MemorySource):
+    # A source that logs a line as it reads.
+
+    def read(self, ctx, pos, partition=None):
+        ctx.log.info("reading %d records", len(self.records))
+        yield from super().read(ctx, pos, partition)
+
+
+chatty = fc.Dataset("chatty", source=Chatty([{"id": 1}], key="id"), key="id", change=fc.Full())
 """
 
 
@@ -101,3 +112,13 @@ def test_a_failed_read_answers_an_error_of_the_connectors_class(
     assert isinstance(last, Error)
     assert last.error_class == error_class
     assert says in last.message
+
+
+def test_what_a_connector_logs_is_answered_as_a_log_line(package: str):
+    read = Read(dataset="chatty", slice_values={}, position=None, block_size=2)
+
+    assert answers(package, read, Stop()) == [
+        Log(message="reading 1 records"),
+        Block(records=[{"id": 1}], cursor={"offset": 1}, position={"offset": 1}),
+        Done(records=1),
+    ]
