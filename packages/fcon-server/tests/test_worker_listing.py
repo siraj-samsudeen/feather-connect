@@ -14,7 +14,7 @@ import pytest
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
-from fcon_server.worker.heartbeats import Hosted, beat, start_worker
+from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
 from fcon_server.worker.listing import list_workers
 
 pytestmark = pytest.mark.database
@@ -54,3 +54,11 @@ def test_a_heartbeat_shows_the_worker_heard_from_now(store: Store, tenant: Conte
 
     [listed] = list_workers(store, viewer(tenant)).workers
     assert not listed.is_gone
+
+
+def test_a_stopped_worker_is_no_longer_listed(store: Store, tenant: Context):
+    worker_id = start_worker(store, tenant, "0.0.0", (ORDERS_1,))
+
+    stop_worker(store, tenant, worker_id)
+
+    assert list_workers(store, viewer(tenant)).workers == ()
