@@ -6,6 +6,11 @@ workers and the versions no live worker hosts. They act in the tenant `default`.
 """
 
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -18,13 +23,17 @@ from fcon_server.store.migrate import upgrade
 from fcon_server.store.pool import OneConnectionEach
 from fcon_server.store.tables import PACKAGE_VERSION
 from fcon_server.store.transaction import Store
+from fcon_server.users.rights import Caller, Role
+from fcon_server.worker.code import code_checksum
 from fcon_server.worker.heartbeats import Hosted, start_worker
+from fcon_server.worker.listing import list_workers
 
 pytestmark = pytest.mark.database
 
 type Fcon = Callable[..., tuple[int, str]]  # the `fcon` fixture (conftest.py)
 
 DEFAULT = Context("default", "system:test", "test-1")
+WITHIN_S = 60  # a worker's start: its code read in a process of its own
 
 
 @pytest.fixture
@@ -112,3 +121,35 @@ def test_a_worker_for_code_other_than_the_recorded_versions_does_not_start(datab
     assert output.startswith("error: the code of orders differs from version 1.0 in the catalog.")
     assert "Record it first" in output
     assert fcon("workers") == (0, "no worker is running.\n")
+
+
+def stop_signal(process: subprocess.Popen[bytes]) -> None:
+    """Asks the process to stop as a container or a person at a terminal does."""
+    if sys.platform == "win32":
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+    else:
+        process.send_signal(signal.SIGTERM)
+
+
+def test_a_worker_runs_listed_until_a_stop_signal_then_ends_well(database: str, tmp_path: Path):
+    folder = package_folder(tmp_path)
+    recorded(database, code_checksum(folder / "src", "orders", package="orders", version="1.0"))
+    store, viewer = store_on(database), Caller(DEFAULT, Role.VIEWER)
+    process = subprocess.Popen(
+        [sys.executable, "-m", "fcon_cli", "worker", "--package", str(folder)],
+        cwd=tmp_path,
+        env={**os.environ, "FCON_DATABASE_URL": database},
+        stdin=subprocess.DEVNULL,
+        # Its own process group, so the stop signal reaches it alone.
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        start_new_session=sys.platform != "win32",
+    )
+    deadline = time.monotonic() + WITHIN_S
+    while not list_workers(store, viewer).workers and process.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert [each.hosts for each in list_workers(store, viewer).workers] == [(Hosted("orders", "1.0"),)]
+
+    stop_signal(process)
+
+    assert process.wait(timeout=WITHIN_S) == 0
+    assert list_workers(store, viewer).workers == ()
