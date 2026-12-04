@@ -25,9 +25,9 @@ from fcon_sdk.core.keys import record_key
 from fcon_sdk.core.partitions import slice_values
 from fcon_sdk.core.shape import Shape, invalid_reasons
 from fcon_sdk.engine.results import SetAside
-from fcon_sdk.values import JsonValue, is_count
+from fcon_sdk.values import JsonValue, Partition, is_count
 from fcon_server.data.reading import Read
-from fcon_server.data.versions import Dataset
+from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.leases import renew
@@ -38,6 +38,7 @@ from fcon_server.store.transaction import Transaction
 type Outcome = Literal["done", "cancelled", "passing", "lasting", "lease_lost", "crashed"]
 
 _log = logging.getLogger("fcon.hosting")
+DECODED_PER_BODY = 4  # a block may hold this many times its body's cap once read (room for typed columns)
 _OUTCOMES = frozenset({"done", "cancelled", "passing", "lasting"})
 _LONGEST_WAIT_S = 366 * 24 * 3600  # a wait a host may ask for: a year; the engine caps it far lower anyway
 
@@ -83,6 +84,7 @@ class ReadRequest:
     settings: Mapping[str, Mapping[str, object]] = field(default_factory=dict[str, Mapping[str, object]])
     secrets: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
     block_cap: int = BLOCK_CAP
+    partition: Partition | None = None  # a slice, for a `Full()` read split by slice; None for the whole dataset
 
 
 @dataclass(frozen=True)
@@ -152,14 +154,14 @@ def _checked(
 class _Session:
     """The supervisor's half of one read task: its host, its read, its claim, and what it has done so far."""
 
-    def __init__(self, host: Host, read: Read, claimed: ClaimedTask, engine: Settings, block_cap: int) -> None:
+    def __init__(self, host: Host, read: Read, claimed: ClaimedTask, engine: Settings, request: ReadRequest) -> None:
         self.host = host
-        self.block_cap = block_cap
+        self.block_cap = request.block_cap
         self.read = read
         self.claimed = claimed
         self.engine = engine
         self.done = ReadEnding("done")
-        self.redactor = Redactor()
+        self.redactor = Redactor(request.secrets.values())
 
     def send(self, kind: str, body: bytes = b"", /, **fields: object) -> None:
         """Sends the host one frame."""
@@ -173,7 +175,9 @@ class _Session:
         """
         if frame.header.get("deletes"):
             raise _Lasting("the source reported deletes; storing them from a read is not built yet")
-        records = [masked_record(self.redactor, each) for each in decode_block(frame.body)]
+        records = [
+            masked_record(self.redactor, each) for each in decode_block(frame.body, DECODED_PER_BODY * self.block_cap)
+        ]
         passing, set_aside = _checked(dataset, checks, records)
         cancel: list[bool] = []
 
@@ -203,7 +207,7 @@ class _Session:
         self.send("ack", cancel=cancel[0])
 
     def answer_lookup(self, lookups: Lookups, frame: Frame) -> None:
-        """Answers a lookup with the records found, masked as a block; raises `ProtocolError` for a malformed one."""
+        """Answers a lookup with the records found, as a block; raises `ProtocolError` for a malformed one."""
         name, keys = frame.header.get("dataset"), frame.header.get("keys")
         if not isinstance(name, str) or not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
             raise ProtocolError("a lookup must name a dataset and give keys as texts")
@@ -287,14 +291,18 @@ def run_read(  # noqa: PLR0913  # what one read task needs: the host, the claim,
     broke the protocol is stopped. Raises what writing a block raises otherwise (such as another
     read holding a slice); the host is then waiting for an answer, so the caller stops it.
     """
-    session = _Session(host, read, claimed, engine, request.block_cap)
-    session.redactor = Redactor(request.secrets.values())
+    session = _Session(host, read, claimed, engine, request)
     host.redactor = host.redactor.joined(request.secrets.values())
     try:
         session.send("read", **_task(request))
         ending = _converse(session, request, read.dataset, checks, lookups)
     except LeaseLostError:
         ending = _stopped(session, replace(session.done, outcome="lease_lost", reason="the task's lease was lost"))
+    except ReadInProgressError as err:  # a passing error: the other read ends, then this one can go on
+        ending = _stopped(
+            session,
+            replace(session.done, outcome="passing", reason=f"another read holds a slice of the dataset: {err}"),
+        )
     except _Lasting as err:
         ending = _stopped(session, replace(session.done, outcome="lasting", reason=str(err)))
     except ProtocolError as err:
@@ -319,6 +327,17 @@ def _task(request: ReadRequest) -> dict[str, object]:
         "settings": {layer: dict(values) for layer, values in request.settings.items()},
         "secrets": dict(request.secrets),
         "block_cap": request.block_cap,
+        "partition": None if request.partition is None else _spelled(request.partition),
+    }
+
+
+def _spelled(partition: Partition) -> dict[str, object]:
+    """A partition as the host reads it back: its values, and its range in ISO 8601."""
+    starts, ends = partition.starts_at, partition.ends_at
+    return {
+        "values": dict(partition.values),
+        "starts_at": None if starts is None else starts.isoformat(),
+        "ends_at": None if ends is None else ends.isoformat(),
     }
 
 

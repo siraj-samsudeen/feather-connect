@@ -20,6 +20,13 @@ from fcon_sdk.settings import Settings
 
 type Record = Mapping[str, object]
 
+LONGEST_TEXT = 8_192  # characters of a log line or a reason sent: a header must stay under its cap
+
+
+def cut(text: str) -> str:
+    """`text` cut to `LONGEST_TEXT` characters, so a long message never makes its frame too large to send."""
+    return text[:LONGEST_TEXT]
+
 
 class Wire:
     """The host's end of the frames: what it sends goes out with secrets stripped from the header's texts."""
@@ -54,7 +61,7 @@ class _ToSupervisor(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         """Sends the line; the wire strips the secrets."""
-        self._wire.send("log", level=record.levelname, logger=record.name, message=record.getMessage())
+        self._wire.send("log", level=record.levelname, logger=cut(record.name), message=cut(record.getMessage()))
 
 
 class Lookup:

@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import IO, cast
 
 from fcon_sdk.boundary.blocks import CrossingRecord, encode_block
-from fcon_sdk.boundary.context import HostContext, Wire, masked_record
+from fcon_sdk.boundary.context import HostContext, Wire, cut, masked_record
 from fcon_sdk.boundary.frames import BLOCK_CAP, ProtocolError, read_frame
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Block, Fail, Record, Retry, SourceChange
@@ -122,13 +122,12 @@ def _read(task: ReadTask, dataset: Dataset, ctx: HostContext, wire: Wire) -> dic
             body = _block_body(dataset, block, ctx, wire.redactor)
             if len(body) > task.block_cap:
                 raise Fail(f"a block of {len(body)} bytes is over the cap of {task.block_cap}: yield smaller blocks")
-            deletes = [each.key for each in block.deletes]
             calls = ctx.http.take_calls()
             wire.send(
                 "block",
                 body,
                 cursor=block.cursor,
-                deletes=deletes,
+                deletes=len(block.deletes),  # a count: the supervisor cannot store them yet (#53)
                 last=block.last,
                 read=len(block.records),
                 calls=calls,
@@ -217,7 +216,8 @@ def serve(incoming: IO[bytes], outgoing: IO[bytes]) -> None:
         try:
             ending = _run_read(task, wire)
             if ending is not None:
-                wire.send("end", **ending)
+                reason = ending.get("reason")
+                wire.send("end", **ending | ({} if reason is None else {"reason": cut(str(reason))}))
         except MemoryError:
             wire.send("crash", kind="out_of_memory")
             raise SystemExit(OUT_OF_MEMORY_EXIT) from None
