@@ -9,10 +9,12 @@ import secrets
 import sys
 from pathlib import Path
 
+import pytest
+
 from fcon_sdk import import_declarations
 from fcon_sdk.catalog import catalog_definitions
 from fcon_server.catalog.definitions import read_definitions
-from fcon_server.worker.code import code_checksum
+from fcon_server.worker.code import CodeNotReadError, code_checksum
 
 DATASETS = """
 import fcon_sdk as fc
@@ -51,3 +53,10 @@ def test_the_codes_checksum_is_the_one_recording_its_definitions_gives(tmp_path:
     found = code_checksum(source, module, package="orders", version="1.0")
 
     assert found == checksum_in_this_process(source, module)
+
+
+def test_code_that_cannot_be_imported_is_refused_with_its_error(tmp_path: Path):
+    source, module = write_package(tmp_path, "import no_such_library")
+
+    with pytest.raises(CodeNotReadError, match="no_such_library"):
+        code_checksum(source, module, package="orders", version="1.0")
