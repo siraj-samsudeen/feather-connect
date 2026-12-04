@@ -6,6 +6,7 @@ the read's counts, or as its error says. The package's code runs in a real host;
 starts with no other tenant's task queued (`empty_queue`).
 """
 
+import logging
 import secrets
 import sys
 from collections.abc import Callable, Iterator
@@ -65,6 +66,18 @@ busy = fc.Dataset("busy", source=Raising(fc.Retry(reason="the shop is busy")), k
 busy_flow = fc.Flow("busy-copy", busy, to=[MemoryDestination("busy-copy-destination")])
 refused = fc.Dataset("refused", source=Raising(fc.Fail("the sign-in was refused")), key="id", change=fc.Full())
 refused_flow = fc.Flow("refused-copy", refused, to=[MemoryDestination("refused-copy-destination")])
+
+
+class Chatty(MemorySource):
+    # A source that logs a line as it reads.
+
+    def read(self, ctx, pos, partition=None):
+        ctx.log.info("reading %d records", len(self.records))
+        yield from super().read(ctx, pos, partition)
+
+
+chatty = fc.Dataset("chatty", source=Chatty([{"id": 1}], key="id"), key="id", change=fc.Full())
+chatty_flow = fc.Flow("chatty-copy", chatty, to=[MemoryDestination("chatty-copy-destination")])
 """
 
 
@@ -191,3 +204,14 @@ def test_a_worker_that_lost_its_claim_writes_no_block(
         run_read(store, tenant, claimed, host, default_settings())
 
     assert stored_ids(store, tenant, recorded.package) == []
+
+
+def test_what_the_connector_logs_goes_to_the_workers_log(
+    store: Store, tenant: Context, recorded: Recorded, host: Host, caplog: pytest.LogCaptureFixture
+):
+    claimed = claimed_read(store, tenant, recorded.package, "chatty")
+    caplog.set_level(logging.INFO, logger="fcon.worker")
+
+    run_read(store, tenant, claimed, host, default_settings())
+
+    assert "reading 1 records" in caplog.text
