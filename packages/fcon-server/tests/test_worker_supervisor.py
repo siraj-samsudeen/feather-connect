@@ -15,8 +15,8 @@ import psycopg
 import pytest
 
 from fcon_server.store.clock import SystemClock
-from fcon_server.store.ids import new_id
 from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import ConnectionSource, Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
