@@ -42,3 +42,9 @@ def test_a_records_dates_times_and_decimals_keep_their_types():
     assert received == sent
     assert isinstance(received, Block)
     assert str(received.records[0]["total"]) == "12.00"
+
+
+def test_a_records_own_object_shaped_like_a_type_tag_stays_an_object():
+    sent = Block(records=[{"note": {"$date": "2026-03-01"}, "$$price": "$1"}], cursor=None, position=None)
+
+    assert decode_message(encode_message(sent)) == sent
