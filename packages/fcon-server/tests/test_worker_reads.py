@@ -1,0 +1,147 @@
+"""A read task run by a worker (running-work, "Running a read"; design decision 7).
+
+The task's partition gives the dataset and its slice; the read is started on it, the host's
+blocks are written each in a transaction fenced by the task's token, and the task ends done with
+the read's counts, or as its error says. The package's code runs in a real host; every test
+starts with no other tenant's task queued (`empty_queue`).
+"""
+
+import secrets
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from fcon_sdk import import_declarations
+from fcon_sdk.catalog import catalog_definitions
+from fcon_server.catalog.definitions import read_definitions
+from fcon_server.catalog.recording import record
+from fcon_server.data.blocks import decode_records
+from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.runs import NewRun, add_run, start_run
+from fcon_server.engine.settings import default_settings
+from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.store.context import Context
+from fcon_server.store.transaction import Store
+from fcon_server.users.rights import Caller, Role
+from fcon_server.worker.heartbeats import Hosted
+from fcon_server.worker.hosts import Host, HostedCode, start_host
+from fcon_server.worker.reads import run_read
+
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
+
+DATASETS = """
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+orders = fc.Dataset(
+    "orders",
+    source=MemorySource([{"id": 1}, {"id": 2}, {"id": 3}], key="id", block_size=1),
+    key="id",
+    change=fc.Full(),
+)
+flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+"""
+
+
+@dataclass(frozen=True)
+class Ended:
+    state: str
+    records_read: int | None
+
+
+@dataclass(frozen=True)
+class Data:
+    data: bytes
+
+
+@dataclass(frozen=True)
+class Recorded:
+    """A package recorded in the tenant's catalog, and its code as the worker hosts it."""
+
+    package: str
+    code: HostedCode
+
+
+@pytest.fixture
+def recorded(store: Store, tenant: Context, tmp_path: Path) -> Recorded:
+    """A package of a name of its own, its code written from `DATASETS`, recorded at version 1.0."""
+    package = f"shop-{secrets.token_hex(3)}"
+    module = package.replace("-", "_")
+    (tmp_path / module).mkdir()
+    (tmp_path / module / "__init__.py").write_text('"""A test package."""\n', encoding="utf-8")
+    (tmp_path / module / "datasets.py").write_text(DATASETS, encoding="utf-8")
+    sys.path.insert(0, str(tmp_path))
+    try:
+        definitions = catalog_definitions(import_declarations(module), package=package, version="1.0")
+    finally:
+        sys.path.remove(str(tmp_path))
+        for name in [each for each in sys.modules if each.startswith(module)]:
+            del sys.modules[name]
+    record(store, Caller(tenant, Role.DEVELOPER), read_definitions(definitions))
+    return Recorded(package, HostedCode(Hosted(package, "1.0"), tmp_path, module))
+
+
+def claimed_read(store: Store, tenant: Context, package: str) -> ClaimedTask:
+    """A run of the package's flow with a read of the whole dataset on version 1.0, claimed."""
+    with store.transaction(tenant) as tx:
+        flow_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.orders-copy"})
+        dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.orders"})
+        assert flow_id is not None and dataset_id is not None
+        partition = ensure_partition(tx, dataset_id.id, parse_scheme(""), {})
+        run_id = add_run(tx, NewRun(flow_id=flow_id.id, started_by="backfill"))
+        assert run_id is not None
+        start_run(tx, run_id)
+        add_task(tx, NewTask("read", flow_id.id, "1.0", run_id=run_id, partition_id=partition.id))
+        claimed = claim(tx, default_settings())
+    assert claimed is not None
+    return claimed
+
+
+@dataclass(frozen=True)
+class Id:
+    id: UUID
+
+
+_ENTRY = "SELECT id FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND name = %(name)s"
+_ENDED = "SELECT state, records_read FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+_OPEN_RECORDS = """
+    SELECT block.data FROM fcon.record_block AS block
+    JOIN fcon.version AS version ON version.tenant_id = block.tenant_id AND version.id = block.version_id
+    WHERE block.tenant_id = %(tenant_id)s AND version.dataset_id = %(dataset_id)s
+        AND version.state = 'open' AND block.kind = 'records'
+"""
+
+
+@pytest.fixture
+def host(recorded: Recorded) -> Iterator[Host]:
+    """A host of the recorded package's code, stopped after the test."""
+    started = start_host(recorded.code)
+    yield started
+    started.stop()
+
+
+def stored_ids(store: Store, tenant: Context, package: str) -> list[object]:
+    """The ids of the records in the open versions of the package's dataset, read and not yet sealed."""
+    with store.transaction(tenant) as tx:
+        dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.orders"})
+        assert dataset_id is not None
+        blocks = tx.fetch_all(Data, _OPEN_RECORDS, {"dataset_id": dataset_id.id})
+    return sorted(record.fields["id"] for block in blocks for record in decode_records(block.data))
+
+
+def test_a_read_writes_the_hosts_blocks_and_ends_done_with_its_count(
+    store: Store, tenant: Context, recorded: Recorded, host: Host
+):
+    claimed = claimed_read(store, tenant, recorded.package)
+
+    run_read(store, tenant, claimed, host, default_settings())
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+    assert ended == Ended("done", 3)
+    assert stored_ids(store, tenant, recorded.package) == [1, 2, 3]
