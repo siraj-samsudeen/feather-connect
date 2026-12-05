@@ -28,8 +28,8 @@ SQL, read-only, with no database password and no way to see another tenant's dat
 - **The API:** a JSON API under `/api/v1/` on the server, answered only to a valid token, every
   route checking the token's role through the one rights check; refusals are audited.
 - **Environments on the command line:** a server command takes `--env <name>`; the address and
-  token come from environment variables or the project's files (the token never from
-  `fcon.toml`); a token is never sent over plain http except to the developer's own machine.
+  token come from environment variables or the developer's local settings file, never
+  from the project's shared files; a token is never sent over plain http except to the developer's own machine.
 - **`fcon status`:** the environment's name, whether it is protected, its workers, and each
   flow's last run.
 - **`fcon runs`:** the latest runs, of every flow or one, with their failed tasks.
@@ -43,9 +43,9 @@ SQL, read-only, with no database password and no way to see another tenant's dat
   its datasets and versions with the tenant fixed in them; both are created at upgrade for every
   tenant, and the login's password is derived from the server's secret key and changed at every
   upgrade. The server opens one new connection per query as that login, decodes the datasets the
-  query names into temporary tables, masking personal fields unless the token has the grant,
-  checks with Postgres's own parser that the text is one query using only allowed tables and
-  functions, runs it read-only with a time limit, returns at most a capped number of rows, and
+  query reads into temporary tables, masking personal fields unless the token has the grant,
+  checks that the text parses as one select using only allowed tables, functions and casts,
+  runs the query as rewritten from that checked form, runs it read-only with a time limit, returns at most a capped number of rows, and
   records the query in the audit log.
 - Every server command answers as text or `--json`, with the exit codes of the project commands.
 
@@ -83,10 +83,11 @@ server command's promise (`server-commands`).
   per tenant and database. Adds only (convention 15).
 - Deployment: the upgrade step also needs `FCON_SECRET_KEY` (and `FCON_SECRET_KEY_PREVIOUS`);
   the owner user needs the right to create roles; `docs/deploy.md` says so.
-- Dependencies: none new. The command line calls the API with the standard library.
+- Dependencies: sqlglot (MIT, pure Python) in `fcon-server`, to parse and check a query (ADR
+  0034). The command line calls the API with the standard library.
 - Docs: `docs/server-commands.md` (new: commands, environments, JSON, exit codes, the query
   tables and functions), `docs/architecture.md`, `docs/deploy.md`, `docs/runbook.md`; ADRs 0032
-  (API tokens and the API) and 0033 (query logins and checking a query), proposed.
+  (API tokens and the API), 0033 (query logins and views) and 0034 (sqlglot), proposed.
 - Not in this change (owner, 5-Dec-2026): `publish`, `install`, `switch` and `promote` (issues
   65, 67, 68, 69); `fcon holds`, the token's approver right and the query views of deliveries and
   cross-references (issue 36); making tokens on the dashboard.
