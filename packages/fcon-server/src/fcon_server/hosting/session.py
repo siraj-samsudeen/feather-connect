@@ -1,0 +1,366 @@
+"""One read task through a package host: hand it over, check each block again, write it fenced, class how it ended.
+
+Host-boundary decisions 3, 5, 6 and 7. The supervisor sends the host the task with the settings
+values read at the claim and the secrets chosen for it, then answers frame by frame: a log line
+is masked again and logged; a lookup is answered through `Lookups`; a block is checked a second
+time (#49 round 4: package code could skip the host's checks), each failing record set aside
+with its reason, and the rest written through #35's `Read.add_block` in a transaction that first
+renews the task's lease (#42 round 2: fencing covers every write), whose cancel flag goes back
+in the `ack`. The task's end is given to the caller, the workers (#45), as a `ReadEnding` to turn
+into the engine's finish, retry, fail or cancel.
+"""
+
+import json
+import logging
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import timedelta
+from typing import IO, Literal, Protocol, cast
+
+from fcon_sdk.boundary.blocks import CrossingRecord, decode_block, encode_block
+from fcon_sdk.boundary.context import masked_record
+from fcon_sdk.boundary.frames import BLOCK_CAP, Frame, ProtocolError, StreamEndedError, read_frame, write_frame
+from fcon_sdk.boundary.secrets import Redactor
+from fcon_sdk.core.keys import record_key
+from fcon_sdk.core.partitions import slice_values
+from fcon_sdk.core.shape import Shape, invalid_reasons
+from fcon_sdk.engine.results import SetAside
+from fcon_sdk.values import JsonValue, Partition, is_count
+from fcon_server.data.reading import Read
+from fcon_server.data.versions import Dataset, ReadInProgressError
+from fcon_server.engine.claims import ClaimedTask
+from fcon_server.engine.errors import LeaseLostError
+from fcon_server.engine.leases import renew
+from fcon_server.engine.settings import Settings
+from fcon_server.hosting.process import Crash, StopReason
+from fcon_server.store.transaction import Transaction
+
+type Outcome = Literal["done", "cancelled", "passing", "lasting", "lease_lost", "crashed"]
+
+_log = logging.getLogger("fcon.hosting")
+DECODED_PER_BODY = 4  # a block may hold this many times its body's cap once read (room for typed columns)
+_OUTCOMES = frozenset({"done", "cancelled", "passing", "lasting"})
+_LONGEST_WAIT_S = 366 * 24 * 3600  # a wait a host may ask for: a year; the engine caps it far lower anyway
+
+
+def _count(value: JsonValue) -> int:
+    """A count of calls the host reported; anything but a whole number of 0 or more counts nothing."""
+    return value if is_count(value, 0) else 0  # type: ignore[return-value]
+
+
+class Host(Protocol):
+    """A package host as a session talks to it (`HostProcess`): its frames' streams, its redactor, stopping it, its end."""
+
+    incoming: IO[bytes]
+    outgoing: IO[bytes]
+    redactor: Redactor
+
+    def stop(self, why: StopReason) -> None:
+        """Kills the host, remembering why."""
+        ...
+
+    def ended(self, timeout_s: float = 10.0) -> Crash:
+        """Waits for the host to end, and classes its end."""
+        ...
+
+
+class Lookups(Protocol):
+    """Where the supervisor finds the records a host looks up: by dataset name and keys, as of the pinned state (build 6)."""
+
+    def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
+        """The records of `keys` the dataset has, by key; a key it has none of is left out."""
+        ...
+
+
+@dataclass(frozen=True)
+class ReadRequest:
+    """What the host is handed for a read task: the package, the dataset, where to read from, the claim's settings, the secrets."""
+
+    package: str
+    contract: int
+    modules: tuple[str, ...]
+    dataset: str
+    position: JsonValue = None
+    settings: Mapping[str, Mapping[str, object]] = field(default_factory=dict[str, Mapping[str, object]])
+    secrets: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
+    block_cap: int = BLOCK_CAP
+    partition: Partition | None = None  # a slice, for a `Full()` read split by slice; None for the whole dataset
+
+
+@dataclass(frozen=True)
+class DatasetChecks:
+    """What the supervisor checks each record against, from the catalog: the declared shape, and whether a misfit fails the read."""
+
+    shape: Shape | None = None
+    fail_version: bool = False
+
+
+@dataclass(frozen=True)
+class ReadEnding:
+    """How a read task ended, with what it did: its blocks and records written, its set-aside records, its counted calls.
+
+    `retry_after` is the wait a passing end asked for; `crash` says how a host that ended
+    without saying so ended; `complete` whether the read reached its last block.
+    """
+
+    outcome: Outcome
+    reason: str | None = None
+    retry_after: timedelta | None = None
+    crash: Crash | None = None
+    complete: bool = False
+    blocks: int = 0
+    records: int = 0
+    calls: int = 0
+    set_aside: tuple[SetAside, ...] = ()
+
+
+class _Lasting(Exception):
+    """A read that can't go on whatever is tried: its reason becomes the task's lasting error."""
+
+
+def _checked(
+    dataset: Dataset, checks: DatasetChecks, records: Sequence[CrossingRecord]
+) -> tuple[list[dict[str, object]], list[SetAside]]:
+    """The block's records that pass the second checks, and those set aside with their reasons.
+
+    The host's reason sets a record aside as it is; then the key, its slice's fields, the key
+    unchanged from the source's (#49 round 6) and the shape. Raises `_Lasting` for a misfit
+    when the dataset asks a misfit to fail the read.
+    """
+    passing: list[dict[str, object]] = []
+    set_aside: list[SetAside] = []
+    for each in records:
+        key = each.source_key or "(no key)"
+        try:
+            if each.invalid is not None:
+                raise ValueError(each.invalid)
+            key = record_key(each.record, dataset.key_field)
+            if "\x00" in key:
+                raise ValueError("the key holds a NUL character, which the store cannot keep")
+            slice_values(dataset.scheme, each.record, key)
+            if key != each.source_key:
+                raise ValueError(f"a dataset transform changed the key from {each.source_key} to {key}")
+            if reasons := ([] if checks.shape is None else invalid_reasons(checks.shape, each.record)):
+                if checks.fail_version:
+                    raise _Lasting(f"the shape check failed the read: record {key}: {'; '.join(reasons)}")
+                raise ValueError("; ".join(reasons))
+        except ValueError as err:
+            set_aside.append(SetAside(key, str(err)))
+            continue
+        passing.append(dict(each.record))
+    return passing, set_aside
+
+
+class _Session:
+    """The supervisor's half of one read task: its host, its read, its claim, and what it has done so far."""
+
+    def __init__(self, host: Host, read: Read, claimed: ClaimedTask, engine: Settings, request: ReadRequest) -> None:
+        self.host = host
+        self.block_cap = request.block_cap
+        self.read = read
+        self.claimed = claimed
+        self.engine = engine
+        self.done = ReadEnding("done")
+        self.redactor = Redactor(request.secrets.values())
+
+    def send(self, kind: str, body: bytes = b"", /, **fields: object) -> None:
+        """Sends the host one frame."""
+        write_frame(self.host.outgoing, {"type": kind, **fields}, body, self.block_cap)
+
+    def write_block(self, dataset: Dataset, checks: DatasetChecks, frame: Frame) -> None:
+        """Checks a block again and writes what passes, fenced by the task's lease; answers the host with the cancel flag.
+
+        Raises `LeaseLostError` (nothing written), `_Lasting`, and `ProtocolError` for a block
+        that does not decode.
+        """
+        if frame.header.get("deletes"):
+            raise _Lasting("the source reported deletes; storing them from a read is not built yet")
+        records = [
+            masked_record(self.redactor, each) for each in decode_block(frame.body, DECODED_PER_BODY * self.block_cap)
+        ]
+        passing, set_aside = _checked(dataset, checks, records)
+        cancel: list[bool] = []
+
+        def fence(tx: Transaction) -> None:
+            cancel.append(renew(tx, self.claimed, self.engine))
+
+        cursor = frame.header.get("cursor")
+        if "\\u0000" in json.dumps(cursor):
+            raise _Lasting("the read cursor holds a NUL character, which the store cannot keep")
+        self.read.add_block(passing, cursor, cursor, fence)
+        if set_aside:  # one line per block, so a source whose every record misfits can't flood the log
+            first = set_aside[0]
+            _log.warning(
+                "task %s set %d records aside in a block; the first: key %s, %s",
+                self.claimed.id,
+                len(set_aside),
+                first.key,
+                first.reason,
+            )
+        self.done = replace(
+            self.done,
+            blocks=self.done.blocks + 1,
+            records=self.done.records + len(passing),
+            calls=self.done.calls + _count(frame.header.get("calls")),
+            set_aside=self.done.set_aside + tuple(set_aside),
+        )
+        self.send("ack", cancel=cancel[0])
+
+    def answer_lookup(self, lookups: Lookups, frame: Frame) -> None:
+        """Answers a lookup with the records found, as a block; raises `ProtocolError` for a malformed one."""
+        name, keys = frame.header.get("dataset"), frame.header.get("keys")
+        if not isinstance(name, str) or not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+            raise ProtocolError("a lookup must name a dataset and give keys as texts")
+        found = lookups.records(name, cast(list[str], keys))
+        answer = encode_block([CrossingRecord(key, record) for key, record in found.items()])
+        if len(answer) > self.block_cap:
+            raise _Lasting(f"the answer to a lookup of {name} is over the block cap of {self.block_cap} bytes")
+        self.send("lookup_result", answer)
+
+    def log(self, frame: Frame) -> None:
+        """Logs a line the package logged, masked again: package code can bypass the host's own masking."""
+        level = logging.getLevelNamesMapping().get(str(frame.header.get("level")), logging.WARNING)
+        _log.log(
+            level,
+            "task %s, %s: %s",
+            self.claimed.id,
+            self.redactor.text(str(frame.header.get("logger"))),
+            self.redactor.text(str(frame.header.get("message"))),
+        )
+
+    def ended(self, frame: Frame) -> ReadEnding:
+        """The task's end as the host said it; raises `ProtocolError` for an outcome it does not know."""
+        outcome, wait = frame.header.get("outcome"), frame.header.get("retry_after_s")
+        if outcome not in _OUTCOMES:
+            raise ProtocolError(f"a task cannot end {outcome}")
+        if wait is not None and not (isinstance(wait, int | float) and 0 <= wait <= _LONGEST_WAIT_S):
+            raise ProtocolError(f"a wait of {wait} seconds is not one a task can ask for")
+        reason = frame.header.get("reason")
+        return replace(
+            self.done,
+            outcome=cast(Outcome, outcome),
+            reason=None if reason is None else self.redactor.text(str(reason)),
+            retry_after=None if wait is None else timedelta(seconds=wait),
+            complete=frame.header.get("complete") is True,
+            calls=self.done.calls + _count(frame.header.get("calls")),
+        )
+
+
+def _next_frame(session: _Session, block_cap: int) -> Frame | None:
+    """The host's next frame; None when the host has gone (its stream ended, even inside a frame)."""
+    try:
+        return read_frame(session.host.incoming, block_cap)
+    except StreamEndedError:
+        return None
+
+
+def _converse(
+    session: _Session, request: ReadRequest, dataset: Dataset, checks: DatasetChecks, lookups: Lookups
+) -> ReadEnding:
+    """Answers the host frame by frame until the task ends; raises `ProtocolError`, `LeaseLostError` and `_Lasting`."""
+    while (frame := _next_frame(session, request.block_cap)) is not None:
+        match frame.type:
+            case "block":
+                session.write_block(dataset, checks, frame)
+            case "lookup":
+                session.answer_lookup(lookups, frame)
+            case "log":
+                session.log(frame)
+            case "end":
+                return session.ended(frame)
+            case "crash":
+                return replace(session.done, outcome="crashed", crash=session.host.ended())
+            case other:
+                raise ProtocolError(f"the host sent {other}")
+    return replace(session.done, outcome="crashed", crash=session.host.ended())
+
+
+def run_read(  # noqa: PLR0913  # what one read task needs: the host, the claim, the read, and what to check and look up
+    host: Host,
+    claimed: ClaimedTask,
+    engine: Settings,
+    read: Read,
+    request: ReadRequest,
+    checks: DatasetChecks,
+    lookups: Lookups,
+) -> ReadEnding:
+    """Runs one read task through `host` into `read`, and gives how it ended.
+
+    A lost lease is told to the host (`stop`) and nothing more is written; a block the dataset
+    asks to fail the read, or a host that breaks the protocol, ends it lasting, and a host that
+    broke the protocol is stopped. Raises what writing a block raises otherwise (such as another
+    read holding a slice); the host is then waiting for an answer, so the caller stops it.
+    """
+    session = _Session(host, read, claimed, engine, request)
+    host.redactor = host.redactor.joined(request.secrets.values())
+    try:
+        session.send("read", **_task(request))
+        ending = _converse(session, request, read.dataset, checks, lookups)
+    except LeaseLostError:
+        ending = _stopped(session, replace(session.done, outcome="lease_lost", reason="the task's lease was lost"))
+    except ReadInProgressError as err:  # a passing error: the other read ends, then this one can go on
+        ending = _stopped(
+            session,
+            replace(session.done, outcome="passing", reason=f"another read holds a slice of the dataset: {err}"),
+        )
+    except _Lasting as err:
+        ending = _stopped(session, replace(session.done, outcome="lasting", reason=str(err)))
+    except ProtocolError as err:
+        host.stop("protocol")
+        ending = replace(session.done, outcome="lasting", reason=f"the package host broke the protocol: {err}")
+    except OSError:  # the host went while the supervisor was talking to it (a broken pipe; on Windows, errno 22)
+        ending = replace(session.done, outcome="crashed", crash=host.ended())
+    if ending.reason is not None:  # a reason can quote what the host sent, which may hold a secret
+        ending = replace(ending, reason=session.redactor.text(ending.reason))
+    _log_ending(claimed, request, ending)
+    return ending
+
+
+def _task(request: ReadRequest) -> dict[str, object]:
+    """The `read` frame's fields for the request."""
+    return {
+        "package": request.package,
+        "contract": request.contract,
+        "modules": list(request.modules),
+        "dataset": request.dataset,
+        "position": request.position,
+        "settings": {layer: dict(values) for layer, values in request.settings.items()},
+        "secrets": dict(request.secrets),
+        "block_cap": request.block_cap,
+        "partition": None if request.partition is None else _spelled(request.partition),
+    }
+
+
+def _spelled(partition: Partition) -> dict[str, object]:
+    """A partition as the host reads it back: its values, and its range in ISO 8601."""
+    starts, ends = partition.starts_at, partition.ends_at
+    return {
+        "values": dict(partition.values),
+        "starts_at": None if starts is None else starts.isoformat(),
+        "ends_at": None if ends is None else ends.isoformat(),
+    }
+
+
+def _stopped(session: _Session, ending: ReadEnding) -> ReadEnding:
+    """Tells the host to stop its task, with the ending's reason, and gives the ending; a host already gone is left."""
+    try:
+        session.send("stop", reason=ending.reason)
+    except OSError:
+        pass
+    return ending
+
+
+def _log_ending(claimed: ClaimedTask, request: ReadRequest, ending: ReadEnding) -> None:
+    """One line per read task that ends, naming the tenant, task and dataset; never a secret or the claim's token."""
+    _log.info(
+        "read task %s of tenant %s, dataset %s, ended %s%s: %d blocks, %d records, %d set aside, %d calls",
+        claimed.id,
+        claimed.tenant_id,
+        request.dataset,
+        ending.outcome,
+        "" if ending.crash is None else f" ({ending.crash.kind})",
+        ending.blocks,
+        ending.records,
+        len(ending.set_aside),
+        ending.calls,
+    )
