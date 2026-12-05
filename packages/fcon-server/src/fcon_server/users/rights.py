@@ -35,6 +35,11 @@ class Action(StrEnum):
     SEE_SETTINGS = "see settings"
     CHANGE_SETTINGS = "change settings"
     RECORD_CATALOG = "record the catalog"
+    # The server commands (server-commands, design decisions 1, 5 and 6).
+    SEE_RUNS = "see runs"
+    RETRY_TASKS = "retry tasks"
+    CHECK_PROJECT = "check a project"
+    MANAGE_TOKENS = "manage API tokens"
 
 
 RIGHTS = {
@@ -43,15 +48,23 @@ RIGHTS = {
     Action.SEE_SETTINGS: Role.VIEWER,
     Action.CHANGE_SETTINGS: Role.OPERATOR,
     Action.RECORD_CATALOG: Role.DEVELOPER,
+    Action.SEE_RUNS: Role.VIEWER,
+    Action.RETRY_TASKS: Role.OPERATOR,
+    Action.CHECK_PROJECT: Role.DEVELOPER,
+    Action.MANAGE_TOKENS: Role.ADMINISTRATOR,
 }
 
 
 @dataclass(frozen=True)
 class Caller:
-    """Who asks: the request's or command's context, and the role it acts with."""
+    """Who asks: the request's or command's context, the role it acts with, and whether it may see personal data.
+
+    `may_see_personal_data` is an API token's grant (server-commands, design decision 1).
+    """
 
     context: Context
     role: Role
+    may_see_personal_data: bool = False
 
 
 class NotAllowedError(Exception):
@@ -60,6 +73,13 @@ class NotAllowedError(Exception):
     def __init__(self, action: Action) -> None:
         super().__init__(f"not allowed to {action}")
         self.action = action
+
+    @property
+    def needs(self) -> str:
+        """The least role the action needs, as a sentence: "only an operator or above may retry tasks"."""
+        least = RIGHTS[self.action]
+        article = "an" if least.value[0] in "aeiou" else "a"
+        return f"only {article} {least} or above may {self.action}"
 
 
 def require(store: Store, caller: Caller, action: Action) -> None:

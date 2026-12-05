@@ -6,28 +6,36 @@ one flow of the test's tenant.
 `record_package`: a recorder of a package of a test's own, from its code, as a worker hosts it.
 `force_task`, `force_run` and `force_worker`: set a task's, a run's or a worker's columns by hand, for the engine's tests that
 need a state no move makes yet, or a time the database's clock can't be moved to (ADR 0029).
+`api`: a client of the whole app, the environment "staging", on the session's database; `make_token`: a maker of API
+tokens in the tenant `default`, where the API's requests work, each named of its own.
 """
 
 import secrets
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from uuid import UUID
 
 import psycopg
 import pytest
+from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from fcon_sdk import import_declarations
 from fcon_sdk.catalog import catalog_definitions
+from fcon_server.app import create_app
 from fcon_server.catalog.definitions import read_definitions
 from fcon_server.catalog.recording import record
+from fcon_server.signing import SecretKeys
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.tables import CATALOG_ENTRY, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
+from fcon_server.users.tenant import request_tenant
+from fcon_server.users.tokens import NewToken
+from fcon_server.users.tokens import make_token as make_api_token
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import HostedCode
 
@@ -146,3 +154,30 @@ def empty_queue(database_url: str) -> None:
     """
     with psycopg.connect(database_url) as connection:
         connection.execute("UPDATE fcon.task SET state = 'cancelled' WHERE state = 'queued'")
+
+
+KEYS = SecretKeys("a-test-secret-key-of-32-characters-or-more")
+
+
+@pytest.fixture
+def api(database_url: str) -> Iterator[TestClient]:
+    """A client of the whole app, the environment "staging", on the session's database, its pool open."""
+    with TestClient(create_app(database_url, keys=KEYS, environment="staging", pool_size=1)) as client:
+        yield client
+
+
+def _administrator() -> Caller:
+    """An administrator of the tenant the API's requests work in, as the tokens command acts."""
+    return Caller(Context(request_tenant(), "system:fcon-tokens", "test-tokens"), Role.ADMINISTRATOR)
+
+
+@pytest.fixture
+def make_token(store: Store) -> Callable[..., str]:
+    """A maker of API tokens of the tenant the API's requests work in."""
+
+    def make(role: Role, *, name: str | None = None, may_see_personal_data: bool = False) -> str:
+        """Makes a token with `role`, named `name` or a name of its own, and gives the token."""
+        new = NewToken(name or f"test-{secrets.token_hex(4)}", role, may_see_personal_data)
+        return make_api_token(store, _administrator(), new).token
+
+    return make

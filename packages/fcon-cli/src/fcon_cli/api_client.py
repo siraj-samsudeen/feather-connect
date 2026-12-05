@@ -1,0 +1,126 @@
+"""Calling a server's JSON API from the command line (server-commands, design decisions 2 and 4; ADR 0032).
+
+The standard library's `urllib`, the environment's token as `Authorization: Bearer`, and no
+redirect followed: a redirect would carry the token to another address, so it is refused. A call
+waits at most `WAIT_S` seconds. Every way a call fails (a token refused, a refusal of the server,
+an answer not of the API's form, a server out of reach or silent) is a `UsedWronglyError`: a
+finding a person can act on, never a traceback. The token is never in a finding.
+"""
+
+import json
+import urllib.error
+import urllib.request
+from typing import Any, cast
+
+from fcon_cli.environments import Environment
+from fcon_cli.project.findings import UsedWronglyError
+
+WAIT_S = 60.0  # seconds: the longest a command waits for the server's answer (design decision 4)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect: the answer stays the 3xx it was, so the token goes nowhere else."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        """No new request for a redirect."""
+        return
+
+
+_OPENER = urllib.request.build_opener(_NoRedirects())
+
+
+def _refused(environment: Environment, code: str, message: str, fix: str) -> UsedWronglyError:
+    """A finding about a call to the environment."""
+    return UsedWronglyError(code, f"environment {environment.name}", message, fix)
+
+
+def _unexpected(environment: Environment, status: int) -> UsedWronglyError:
+    """The finding for an answer not of the API's form."""
+    return _refused(
+        environment,
+        "unexpected-answer",
+        f"{environment.name} answered {status}, not as Feather Connect's API does",
+        f"Check that {environment.url} is the address of a Feather Connect server of this version.",
+    )
+
+
+def _object(body: bytes) -> dict[str, object] | None:
+    """The body as a JSON object, or None when it is not one."""
+    try:
+        data: object = json.loads(body)
+    except ValueError:
+        return None
+    return cast(dict[str, object], data) if isinstance(data, dict) else None
+
+
+def _refusal(environment: Environment, err: urllib.error.HTTPError) -> UsedWronglyError:
+    """The finding for the server's refusal `err`: a redirect, a token refused, or the server's own words."""
+    if 300 <= err.code < 400:
+        return _refused(
+            environment,
+            "redirect-refused",
+            f"{environment.name} answered with a redirect, which is never followed, so the token goes nowhere else",
+            f"Give the address the server answers at itself, such as {environment.url} with https://.",
+        )
+    if err.code == 401:
+        variable = f"FCON_ENV_{environment.name.upper().replace('-', '_')}_TOKEN"
+        return _refused(
+            environment,
+            "token-not-valid",
+            f"the token is not valid for {environment.name}",
+            f"Ask an administrator of {environment.name} for a new token (fcon tokens add, on its server), "
+            f"then set {variable}.",
+        )
+    error = (_object(err.read()) or {}).get("error")
+    if not isinstance(error, dict):
+        return _unexpected(environment, err.code)
+    said = cast(dict[str, object], error)
+    return _refused(environment, str(said.get("code")), str(said.get("message")), str(said.get("fix")))
+
+
+def call(
+    environment: Environment,
+    method: str,
+    path: str,
+    body: dict[str, object] | None = None,
+    *,
+    timeout_s: float = WAIT_S,
+) -> dict[str, object]:
+    """The JSON object the environment's API answers `method path` with, sending `body` as JSON.
+
+    Raises `UsedWronglyError` for every way the call fails.
+    """
+    request = urllib.request.Request(  # noqa: S310 - the address is checked: https, or http to this machine
+        environment.url.rstrip("/") + path,
+        data=None if body is None else json.dumps(body).encode(),
+        method=method,
+        headers={
+            "Authorization": f"Bearer {environment.token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with _OPENER.open(request, timeout=timeout_s) as answer:
+            status, raw = answer.status, answer.read()
+    except urllib.error.HTTPError as err:
+        with err:  # its body is read, then closed
+            raise _refusal(environment, err) from None
+    except (TimeoutError, urllib.error.URLError) as err:
+        if isinstance(err, TimeoutError) or isinstance(err.reason, TimeoutError):
+            raise _refused(
+                environment,
+                "no-answer",
+                f"{environment.name} did not answer within {timeout_s:g} seconds",
+                "Try again; if it keeps happening, ask whoever runs the server.",
+            ) from None
+        raise _refused(
+            environment,
+            "cannot-reach",
+            f"cannot reach {environment.name} at {environment.url}",
+            "Check the address, and that the server is running.",
+        ) from None
+    found = _object(raw)
+    if found is None:
+        raise _unexpected(environment, status)
+    return found

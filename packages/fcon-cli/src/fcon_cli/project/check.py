@@ -3,16 +3,26 @@
 Reads the project's files, imports its package's declarations (running no flow, connecting
 nowhere, reading no secret) and lists every finding: the files' own (`file_checks`) and the
 declarations' (`declared_checks`). An import that fails is one finding; the file checks still
-run. `fcon build` runs the same check first. `--env`, the checks that need the server, is issue 57.
+run. `fcon build` runs the same check first.
+
+With `--env <name>` (server-commands, design decision 6) it then sends the environment the
+package's catalog and the names of the settings `fcon.toml` gives values, and adds the server's
+findings: names another package declares there, and settings with no value there. A setting
+with no value is then the environment's to judge, so the offline warning for it gives way.
 """
 
 from pathlib import Path
+from typing import cast
 
+from fcon_cli.api_client import call
+from fcon_cli.environments import Environment
 from fcon_cli.problems import Level
 from fcon_cli.project import declared_checks, file_checks
-from fcon_cli.project.findings import Report, plural
+from fcon_cli.project.findings import Finding, Report, UsedWronglyError, plural
 from fcon_cli.project.layout import Project, declarations, load, require_root, settings_tables
 from fcon_sdk import Declarations, FlowCodeError, catalog_definitions
+
+WITHOUT_VALUE = "setting-without-value"
 
 
 def _named(kind: str, names: list[str]) -> str:
@@ -72,8 +82,28 @@ def _closing(report: Report) -> str:
     return f"the check passes with {plural(warnings, 'warning')}." if warnings else "the check passes."
 
 
-def check(start: Path) -> Report:
-    """`fcon check`: the report of the project found from `start`, with what it declares."""
+def _check_against(report: Report, project: Project, declared: Declarations, environment: Environment) -> None:
+    """Adds what `environment` finds wrong with the project to `report`; a call that fails stops the report there."""
+    given = {
+        f"{project.package}.{name}": sorted(values) for name, values in settings_tables(project.project_file).items()
+    }
+    body: dict[str, object] = {
+        "catalog": catalog_definitions(declared, package=project.package, version=project.version),
+        "settings": given,
+    }
+    try:
+        answer = call(environment, "POST", "/api/v1/check", body)
+    except UsedWronglyError as err:
+        report.stop(err)
+        return
+    report.findings = [each for each in report.findings if each.code != WITHOUT_VALUE]
+    for each in cast(list[dict[str, str]], answer.get("findings", [])):
+        report.add(Finding(Level(each["level"]), each["code"], each["where"], each["message"], each["fix"]))
+    report.data["environment"] = environment.name
+
+
+def check(start: Path, against: Environment | None = None) -> Report:
+    """`fcon check`: the report of the project found from `start`, with what it declares; `against` an environment too."""
     report = Report("check")
     project, declared = check_into(report, start)
     flows = [flow.name for flow in declared.flows] if declared else []
@@ -86,5 +116,8 @@ def check(start: Path) -> Report:
     }
     if declared is not None:
         report.lines.append(f"checked {project.package} {project.version}: {_named('flow', flows)}.")
+    named = not any(each.code == "bad-package-name" for each in report.findings)  # else no catalog can be sent
+    if against is not None and declared is not None and named:
+        _check_against(report, project, declared, against)
     report.closing = _closing(report)
     return report

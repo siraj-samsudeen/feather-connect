@@ -1,8 +1,9 @@
 """The `fcon` command.
 
-The operator commands (`server`, `db`, `users`, `catalog`, `settings`, `data`, `worker`, `workers`) say every problem they stop for
+The operator commands (`server`, `db`, `users`, `tokens`, `catalog`, `settings`, `data`, `worker`, `workers`) say every problem they stop for
 through the error helper (fcon_cli.problems) on stderr, with exit code 2. The project commands (`new`, `check`, `run`,
-`test`, `build`, fcon_cli.project) print a report of findings, as text or `--json`, and end with 0, 1 or 2.
+`test`, `build`, fcon_cli.project) and the server commands (`status`, `runs`, `retry`, fcon_cli.server_commands) print
+a report, as text or `--json`, and end with 0, 1 or 2.
 """
 
 import argparse
@@ -17,7 +18,8 @@ from typing import Any, NoReturn
 from fcon_cli import catalog as catalog_commands
 from fcon_cli import data as data_commands
 from fcon_cli import operator_settings as settings_commands
-from fcon_cli import problems
+from fcon_cli import problems, server_commands
+from fcon_cli import tokens as token_commands
 from fcon_cli import users as user_commands
 from fcon_cli import worker as worker_command
 from fcon_cli import workers as worker_commands
@@ -29,6 +31,7 @@ from fcon_cli.server import run_server
 from fcon_cli.settings import Settings, load_database_settings, load_settings, load_worker_settings
 from fcon_server.store.clock import Clock, SystemClock
 from fcon_server.users.rights import Role
+from fcon_server.users.tokens import NewToken
 
 PROBLEM_EXIT = 2  # a mistake only a person can fix
 BUG_EXIT = 1
@@ -101,6 +104,7 @@ def _parser() -> argparse.ArgumentParser:
     catalog_commands_parser.add_parser("list", help="list every flow, dataset and route the code declares now")
     _add_settings_parser(commands)
     _add_data_commands(commands)
+    _add_tokens_parser(commands)
     worker = commands.add_parser("worker", help="run a worker: it runs the work of the package versions it hosts")
     worker.add_argument(
         "--package",
@@ -112,6 +116,7 @@ def _parser() -> argparse.ArgumentParser:
     workers = commands.add_parser("workers", help="list the workers, and the package versions no worker hosts")
     workers.add_argument("--json", action="store_true", help="answer in JSON")
     project_commands.add_parsers(commands)
+    server_commands.add_parsers(commands)
     return parser
 
 
@@ -133,6 +138,35 @@ def _add_settings_parser(commands: Any) -> None:
     for each in (change, clear):
         each.add_argument("--reason", help="why, for the audit log (needed when FCON_PROTECTED is on)")
     settings_parser.add_parser("list", help="list every value operators have set, flagged when no longer in the code")
+
+
+def _add_tokens_parser(commands: Any) -> None:
+    """`fcon tokens`: add, list and revoke the API tokens the server commands send (server-commands decision 1)."""
+    tokens = commands.add_parser("tokens", help="make the API tokens the server commands send, list and revoke them")
+    tokens_parser = tokens.add_subparsers(dest="tokens_command", required=True, metavar="command")
+    add = tokens_parser.add_parser("add", help="make a token; it is printed once")
+    add.add_argument("name", help="1 to 64 of a-z, 0-9, . _ and -, such as ci")
+    add.add_argument(
+        "--role", required=True, choices=[role.value for role in token_commands.TOKEN_ROLES], help="the token's role"
+    )
+    add.add_argument("--personal-data", action="store_true", help="it may see personal data unmasked")
+    add.add_argument("--expires-in-days", type=int, default=90, metavar="N", help="1 to 365 (default 90)")
+    tokens_parser.add_parser("list", help="list the tokens, with their role, state and expiry; never a token")
+    revoke = tokens_parser.add_parser("revoke", help="revoke a token: it stops working at once")
+    revoke.add_argument("name", help="the token's name")
+
+
+def _tokens_command(args: argparse.Namespace) -> None:
+    """Run the `fcon tokens` command in `args` against the database the settings name."""
+    settings = load_database_settings(os.environ, Path.cwd())
+    match args.tokens_command:
+        case "add":
+            new = NewToken(args.name, Role(args.role), args.personal_data, args.expires_in_days)
+            token_commands.add(settings, new, sys.stdout)
+        case "list":
+            token_commands.show_list(settings, sys.stdout)
+        case _:
+            token_commands.revoke(settings, args.name, sys.stdout)
 
 
 def _add_data_commands(commands: Any) -> None:
@@ -234,12 +268,17 @@ def _database_command(command: str, clock: Clock) -> None:
 
 
 def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
-    """Runs `fcon db`, `users`, `data`, `catalog`, `settings`, `worker` or `workers`; False for `fcon server`, which `main` starts."""
+    """Runs `fcon db`, `users`, `tokens`, `data`, `catalog`, `settings`, `worker` or `workers`.
+
+    False for `fcon server`, which `main` starts.
+    """
     match args.command:
         case "db":
             _database_command(args.db_command, clock or SystemClock())
         case "users":
             _users_command(args)
+        case "tokens":
+            _tokens_command(args)
         case "data":
             _data_command(args)
         case "catalog":
@@ -275,6 +314,8 @@ def main(
             parser.error(f"unrecognized arguments: {' '.join(rest)}")
         if args.command in project_commands.COMMANDS:
             return project_commands.run_command(args, rest, cwd=Path.cwd(), environ=os.environ, out=sys.stdout)
+        if args.command in server_commands.COMMANDS:
+            return server_commands.run_command(args, cwd=Path.cwd(), environ=os.environ, out=sys.stdout)
         if _operator_command(args, clock):
             return 0
         settings = load_settings(os.environ, Path.cwd(), host=args.host, port=args.port)

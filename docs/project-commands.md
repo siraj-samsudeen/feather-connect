@@ -2,7 +2,7 @@
 
 A developer's project is a folder holding one package of flows and connectors. The project
 commands work on it offline, on the developer's machine or in CI: they never reach the server or
-its database. Design: issue #49 point 7; build: issue #52; ADR 0027.
+its database, but for `fcon check --env`, which asks the server's API. Design: issue #49 point 7; build: issue #52; ADR 0027.
 
 | Command | What it does |
 |---|---|
@@ -13,7 +13,7 @@ its database. Design: issue #49 point 7; build: issue #52; ADR 0027.
 | `fcon test [pytest arguments]` | Runs the project's tests with pytest |
 | `fcon build` | Checks the project; then writes the wheel and `dist/<package>-<version>.catalog.json` (the file `fcon catalog record` takes) |
 
-Every command takes `--json`. `fcon check --env` and the server commands come with issue #57.
+Every command takes `--json`. `fcon check --env` and the server commands are in `docs/server-commands.md`.
 
 ## A project's files
 

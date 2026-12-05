@@ -1,0 +1,111 @@
+"""The API's routes under `/api/v1/` (server-commands, design decisions 2, 3, 5 and 6).
+
+Each route turns JSON into a call of its service and the service's dataclasses back into JSON;
+the rules are the services'. The router puts `api_caller` on every route, so no route is reached
+without a live token, and `ApiRoute` answers every refusal in the API's form. The gate opens
+`PREFIX` to this check; no session or cookie is read here.
+"""
+
+from dataclasses import replace
+from typing import Annotated, cast
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query
+from starlette.requests import Request
+
+from fcon_server.api import runs
+from fcon_server.api.access import api_caller, json_body
+from fcon_server.api.check import CheckFinding, ProjectToCheck, check_project
+from fcon_server.api.environment import LONGEST_REASON, Environment
+from fcon_server.api.errors import ApiRoute, bad_request
+from fcon_server.api.status import Status, environment_status
+from fcon_server.catalog.definitions import CodeValueError, NotDefinitionsError, read_definitions
+from fcon_server.store.transaction import Store
+from fcon_server.users.rights import Caller
+
+PREFIX = "/api/"  # what the gate opens to the API's own check (design decision 2)
+
+type Calling = Annotated[Caller, Depends(api_caller)]
+type Body = Annotated[dict[str, object], Depends(json_body)]
+
+
+def _store(request: Request) -> Store:
+    """The app's store."""
+    return cast(Store, request.app.state.store)
+
+
+def _row_version(body: dict[str, object]) -> int:
+    """The body's `row_version`, a whole number; raises `ApiError` (422) for anything else."""
+    row_version = body.get("row_version")
+    if not isinstance(row_version, int) or isinstance(row_version, bool):
+        raise bad_request("row_version is not a whole number", "Send the task's row_version, as fcon runs gives it.")
+    return row_version
+
+
+def _with_reason(caller: Caller, body: dict[str, object]) -> Caller:
+    """The caller with the body's `reason` in its context, for the change's audit record.
+
+    Raises `ApiError` (422) for a reason that is not text, or is longer than `LONGEST_REASON`.
+    """
+    reason = body.get("reason")
+    if reason is not None and (not isinstance(reason, str) or len(reason) > LONGEST_REASON):
+        raise bad_request(f"reason is not a text of at most {LONGEST_REASON} characters", "Say why in a sentence.")
+    return replace(caller, context=replace(caller.context, reason=reason))
+
+
+def _project(body: dict[str, object]) -> ProjectToCheck:
+    """The project the body sends: its `catalog`, and `settings`, each dataset's or route's settings given values.
+
+    Raises `ApiError` (422) when the catalog is not a package version's definitions, or the
+    settings are not lists of names by full name.
+    """
+    try:
+        definitions = read_definitions(body.get("catalog"))
+    except (NotDefinitionsError, CodeValueError) as err:
+        raise bad_request(
+            f"the catalog is not a package's definitions: {err}", "Send what fcon build writes."
+        ) from None
+    settings: object = body.get("settings", {})
+    lists = cast(dict[str, object], settings) if isinstance(settings, dict) else None
+    if lists is None or not all(isinstance(names, list) for names in lists.values()):
+        raise bad_request("settings is not a list of names for each name", 'Send {"<full name>": ["<setting>", ...]}.')
+    given = {name: frozenset(map(str, cast(list[object], names))) for name, names in lists.items()}
+    return ProjectToCheck(definitions, given)
+
+
+def router(environment: Environment) -> APIRouter:
+    """The API's routes, for the server's `environment`."""
+    routes = APIRouter(prefix="/api/v1", dependencies=[Depends(api_caller)], route_class=ApiRoute)
+
+    @routes.get("/status")
+    def status(request: Request, caller: Calling) -> Status:
+        """The environment's status."""
+        return environment_status(_store(request), caller, environment)
+
+    @routes.get("/runs")
+    def latest_runs(
+        request: Request,
+        caller: Calling,
+        flow: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=runs.MOST)] = runs.LIMIT,
+    ) -> dict[str, list[runs.ListedRun]]:
+        """The latest runs, newest first, of every flow or of `flow`."""
+        return {"runs": runs.latest_runs(_store(request), caller, flow=flow, limit=limit)}
+
+    @routes.get("/tasks/{task_id}")
+    def task(request: Request, caller: Calling, task_id: UUID) -> runs.ShownTask:
+        """A task, its state and its row version."""
+        return runs.task(_store(request), caller, task_id)
+
+    @routes.post("/tasks/{task_id}/retry")
+    def retry(request: Request, caller: Calling, task_id: UUID, body: Body) -> runs.ShownTask:
+        """Requeues a failed task at the row version the body names, with its reason."""
+        row_version = _row_version(body)
+        return runs.retry(_store(request), _with_reason(caller, body), environment, task_id, row_version)
+
+    @routes.post("/check")
+    def check(request: Request, caller: Calling, body: Body) -> dict[str, list[CheckFinding]]:
+        """What the environment finds wrong with the project the body sends."""
+        return {"findings": check_project(_store(request), caller, environment, _project(body))}
+
+    return routes

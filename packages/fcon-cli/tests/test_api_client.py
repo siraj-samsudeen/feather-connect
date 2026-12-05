@@ -1,0 +1,137 @@
+"""How the command line calls a server's API (server-commands, design decisions 2 and 4).
+
+With the standard library, the token as `Authorization: Bearer`, following no redirect, and
+waiting a limited time. Every way the call can fail is a finding a person can act on (exit code 2),
+never a traceback. A small in-process server stands in for the server here; the commands' own
+tests call the real one.
+"""
+
+import json
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import cast
+
+import pytest
+
+from fcon_cli.api_client import call
+from fcon_cli.environments import Environment
+from fcon_cli.project.findings import UsedWronglyError
+
+TOKEN = "fcon_" + "t" * 43
+
+
+class FakeServer(ThreadingHTTPServer):
+    """A server answering every GET with `status`, `headers` and `body`, recording what it was sent."""
+
+    status = 200
+    headers: tuple[tuple[str, str], ...] = (("Content-Type", "application/json"),)
+    body = b"{}"
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), Answer)
+        self.paths: list[str] = []
+        self.authorization: list[str | None] = []
+
+
+class Answer(BaseHTTPRequestHandler):
+    """Answers as its server says, after recording the request."""
+
+    def do_GET(self) -> None:
+        fake = cast(FakeServer, self.server)
+        fake.paths.append(self.path)
+        fake.authorization.append(self.headers.get("Authorization"))
+        self.send_response(fake.status)
+        for name, value in fake.headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(fake.body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        """Says nothing: the tests read what was recorded."""
+
+
+@pytest.fixture
+def fake() -> Iterator[FakeServer]:
+    server = FakeServer()
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def at(port: int) -> Environment:
+    return Environment("staging", f"http://127.0.0.1:{port}", TOKEN)
+
+
+def refused(environment: Environment, timeout_s: float = 5) -> tuple[str, str, str]:
+    with pytest.raises(UsedWronglyError) as raised:
+        call(environment, "GET", "/api/v1/status", timeout_s=timeout_s)
+    finding = raised.value.finding
+    return finding.code, finding.message, finding.fix
+
+
+def test_the_answer_is_the_json_object_the_server_sent(fake: FakeServer):
+    fake.body = b'{"environment": "staging"}'
+
+    assert call(at(fake.server_port), "GET", "/api/v1/status") == {"environment": "staging"}
+
+
+def test_the_token_is_sent_as_a_bearer_token(fake: FakeServer):
+    call(at(fake.server_port), "GET", "/api/v1/status")
+
+    assert fake.authorization == [f"Bearer {TOKEN}"]
+
+
+def test_the_path_is_asked_of_the_environments_address(fake: FakeServer):
+    environment = Environment("staging", f"http://127.0.0.1:{fake.server_port}/", TOKEN)
+
+    call(environment, "GET", "/api/v1/runs?limit=5")
+
+    assert fake.paths == ["/api/v1/runs?limit=5"]
+
+
+def test_a_redirect_is_never_followed(fake: FakeServer):
+    fake.status, fake.headers = 302, (("Location", f"http://127.0.0.1:{fake.server_port}/elsewhere"),)
+
+    assert (refused(at(fake.server_port))[0], fake.paths) == ("redirect-refused", ["/api/v1/status"])
+
+
+def test_a_token_refused_says_it_is_not_valid_for_the_environment(fake: FakeServer):
+    fake.status = 401
+
+    assert refused(at(fake.server_port))[:2] == ("token-not-valid", "the token is not valid for staging")
+
+
+def test_a_token_refused_says_to_ask_an_administrator(fake: FakeServer):
+    fake.status = 401
+
+    assert refused(at(fake.server_port))[2] == (
+        "Ask an administrator of staging for a new token (fcon tokens add, on its server), "
+        "then set FCON_ENV_STAGING_TOKEN."
+    )
+
+
+def test_the_servers_refusal_is_given_as_it_said_it(fake: FakeServer):
+    error = {"code": "not-allowed", "message": "only an operator or above may retry tasks", "fix": "Ask."}
+    fake.status, fake.body = 403, json.dumps({"error": error}).encode()
+
+    assert refused(at(fake.server_port)) == ("not-allowed", "only an operator or above may retry tasks", "Ask.")
+
+
+@pytest.mark.parametrize(
+    ("status", "body"), [(200, b"<html></html>"), (200, b"[1]"), (404, b"<html></html>"), (500, b'{"error": 1}')]
+)
+def test_an_answer_not_of_the_apis_form_is_unexpected(fake: FakeServer, status: int, body: bytes):
+    fake.status, fake.body = status, body
+
+    assert refused(at(fake.server_port))[0] == "unexpected-answer"
+
+
+def test_a_server_out_of_reach_is_said(free_port: int):
+    assert refused(at(free_port))[:2] == ("cannot-reach", f"cannot reach staging at http://127.0.0.1:{free_port}")
+
+
+def test_a_server_that_does_not_answer_in_time_is_said(silent_port: int):
+    assert refused(at(silent_port), timeout_s=0.2)[:2] == ("no-answer", "staging did not answer within 0.2 seconds")

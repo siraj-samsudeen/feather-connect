@@ -128,6 +128,7 @@ def run_server(settings: Settings) -> None:
             settings.database_url,
             keys=SecretKeys(settings.secret_key, previous=settings.previous_secret_key),
             environment=settings.environment,
+            protected=settings.protected,
             # Plain http works only on this machine; beyond it, behind https (design point 8).
             secure_cookies=not ipaddress.ip_address(host).is_loopback,
             pool_size=settings.pool_size,
