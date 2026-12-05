@@ -91,14 +91,13 @@ def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostP
         hosts.give_back(hosted, host)
 
 
-def _claimed(
-    store: Store, context: Context, code_of: Mapping[Hosted, HostedCode], settings: Settings
-) -> ClaimedTask | None:
-    """The next read task of a hosted version, claimed; None when there is none, or the database is out of reach."""
-    hosted = [(each.package, each.version) for each in code_of]
+def _claimed(store: Store, context: Context, ready: tuple[Hosted, ...], settings: Settings) -> ClaimedTask | None:
+    """The next read task of a version ready for work, claimed; None when there is none, or the database is out of reach."""
+    if not ready:
+        return None
     try:
         with store.transaction(context) as tx:
-            return claim(tx, settings, hosted=hosted, kinds=["read"])
+            return claim(tx, settings, hosted=[(each.package, each.version) for each in ready], kinds=["read"])
     except StoreError as err:
         log.warning("a claim failed, tried again in %.1f s: %s", STOP_CHECK_S, err)
         return None
@@ -117,24 +116,19 @@ def run_worker(
     """
     worker_id = start_worker(store, context, CODE_VERSION, tuple(each.hosted for each in code))
     code_of = {each.hosted: each for each in code}
+    hosts = HostPool(code_of, settings.tasks_at_once)
     heartbeat = threading.Thread(
         target=_beat_until,
-        args=(
-            partial(beat, store, context, worker_id),
-            lambda: dict.fromkeys(code_of, "running"),
-            stop,
-            settings.beat_every_s,
-        ),
+        args=(partial(beat, store, context, worker_id), hosts.states, stop, settings.beat_every_s),
         name="fcon-heartbeat",
         daemon=True,
     )
     heartbeat.start()
-    hosts = HostPool(code_of, settings.tasks_at_once)
     running: list[threading.Thread] = []
     while not stop.is_set():
         running = [each for each in running if each.is_alive()]
         is_full = len(running) >= settings.tasks_at_once
-        claimed = None if is_full else _claimed(store, context, code_of, settings.engine)
+        claimed = None if is_full else _claimed(store, context, hosts.ready(), settings.engine)
         if claimed is None:
             stop.wait(STOP_CHECK_S)
             continue
