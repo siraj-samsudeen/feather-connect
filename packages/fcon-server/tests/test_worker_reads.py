@@ -98,6 +98,25 @@ class Crashing(MemorySource):
 
 crashing = fc.Dataset("crashing", source=Crashing([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
 crashing_flow = fc.Flow("crashing-copy", crashing, to=[MemoryDestination("crashing-copy-destination")])
+
+
+class Hanging(MemorySource):
+    # A source that gives its blocks, then hangs before its last.
+
+    def read(self, ctx, pos, partition=None):
+        import time
+
+        for block in super().read(ctx, pos, partition):
+            if block.last:
+                while True:
+                    time.sleep(1)
+            yield block
+
+
+hanging = fc.Dataset("hanging", source=Hanging([], key="id"), key="id", change=fc.Full())
+hanging_flow = fc.Flow("hanging-copy", hanging, to=[MemoryDestination("hanging-copy-destination")])
+moving = fc.Dataset("moving", source=Hanging([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
+moving_flow = fc.Flow("moving-copy", moving, to=[MemoryDestination("moving-copy-destination")])
 """
 
 
@@ -288,3 +307,32 @@ def test_a_read_whose_host_crashes_a_third_time_fails(
         attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
     assert ended == Ended("failed", None)
     assert attempts == [Attempt("failed", "its package crashed three times")]
+
+
+@dataclass(frozen=True)
+class Tries:
+    state: str
+    tries_spent: int
+
+
+@pytest.mark.parametrize(("dataset", "tries_spent"), [("hanging", 1), ("moving", 0)])
+def test_a_read_stopped_over_its_time_limit_is_tried_again_spending_a_try_only_when_stuck(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, dataset: str, tries_spent: int
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
+    task = RunningTask(claimed, default_settings())
+    timer = threading.Timer(1.0, lambda: (task.over_time.set(), host.kill()))  # as the supervisor stops it
+    timer.start()
+
+    run_read(store, tenant, task, host)
+
+    with store.transaction(tenant) as tx:
+        tries = tx.fetch_one(
+            Tries,
+            "SELECT state, tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": claimed.id},
+        )
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert tries == Tries("queued", tries_spent)
+    assert attempts == [Attempt("retried", "over its time limit")]
+    assert stored_ids(store, tenant, recorded.hosted.package, dataset) == []
