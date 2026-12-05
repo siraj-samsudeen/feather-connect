@@ -221,7 +221,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R5.1 | A flow starts on a calendar schedule with a time zone, at a fixed interval down to seconds, or by hand from the dashboard, the command line or the API. | M1 | #44 | Planned |
 | R5.2 | A flow starts when a webhook arrives. | M1 | #58, #37 | Planned |
 | R5.3 | A flow starts when the data it needs is ready (R3.13). | M1 | #37, #44 | Planned |
-| R5.4 | A backfill over a range of partitions is previewed before it runs, and runs within limits on parallel work and call budgets. | M1 | — | None |
+| R5.4 | A backfill over a range of partitions is previewed before it runs, and runs within limits on parallel work and call budgets. | M1.1 | — | None |
 | R5.5 | A flow or a single route can be paused and resumed. | M1 | #44, #36 | Planned |
 | R5.6 | A connection can declare the hours it may be read or written. Work outside them waits, visibly, and runs when the hours open. | M1 | #44 | Planned |
 | R5.7 | A flow starts on database change events (R3.15). | M2 | — | None |
@@ -254,27 +254,27 @@ The change that closes an issue updates the Issues and Status of its requirement
 
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
-| R7.1 | An overview shows failures, stale datasets, budget use, workers, waiting holds and alerts. | M1 | — | None |
-| R7.2 | A list of flows and a page per flow: a picture from sources through routes to destinations, the settings in force and where each came from, and the code version. | M1 | — | None |
-| R7.3 | A grid shows every dataset, partition and route over time, and opens into detail. | M1 | — | None |
-| R7.4 | Runs and their tasks: timeline, inputs, logs, attempts, and the records each task read or wrote. A planning task that succeeded at its first try is shown as one line; one that failed or was retried keeps its row, with why. | M1 | — | None |
+| R7.1 | An overview shows failures, stale datasets, budget use, workers, waiting holds and alerts. | M1 | #86 | Planned |
+| R7.2 | A list of flows and a page per flow: a picture from sources through routes to destinations, the settings in force and where each came from, and the code version. | M1.1 | — | None |
+| R7.3 | A grid shows every dataset, partition and route over time, and opens into detail. | M1.1 | — | None |
+| R7.4 | Runs and their tasks: timeline, inputs, logs, attempts, and the records each task read or wrote. A planning task that succeeded at its first try is shown as one line; one that failed or was retried keeps its row, with why. | M1 | #86 | Planned |
 | R7.5 | The delivery ledger, and failures grouped by error. | M1 | #36 | Planned: ledger data only; no page issue |
 | R7.6 | One record followed by its business key across versions and routes; two versions compared; sample values masked. | M1 | #35, #36 | Partial: follow a record by key on the command line; no page, comparison or masking |
-| R7.7 | Pages for records set aside, holds, budgets, readiness, connections, secrets (never shown once set), packages and registries, users, and search. | M1 | — | None |
+| R7.7 | Pages for records set aside, holds, budgets, readiness, connections, secrets (never shown once set), packages and registries, users, and search. | M1.1 | — | None |
 | R7.8 | The audit log, filtered by who, what and which item. | M1 | #12 | Partial: audit log written; no page to read or filter it |
-| R7.9 | Every view has an address that can be shared; filters are part of it. | M1 | — | None |
+| R7.9 | Every view has an address that can be shared; filters are part of it. | M1.1 | — | None |
 | R7.10 | Pages that only show information work with JavaScript off. | M1 | #4 | Done |
 | R7.11 | Light and dark themes, and a keyboard command menu. | M1 | #4 | Partial: follows the computer's light or dark; no switch or command menu |
 | R7.12 | Views of freshness against a target and of unusual volumes. | M3 | — | None |
 | R7.13 | One page summarising several environments, each opening its own dashboard. | M3 | — | None |
 | R7.14 | The workers connected, the code version each runs, and when each was last heard from. | M1 | #45 | Partial: `fcon workers` lists them; no dashboard page |
-| R7.15 | A task's log and the dashboard's charts come from the product's own stored data; no separate logging or metrics system is needed. | M1 | — | None |
+| R7.15 | A task's log and the dashboard's charts come from the product's own stored data; no separate logging or metrics system is needed. | M1 | #86 | Planned |
 | R7.16 | A partition is shown in business words ("Shop 12 · 18 Oct"), not as a key string. | M1 | #35 | Partial: business names built; no page shows them |
 | R7.17 | A run that delivered nothing says why: nothing had changed, or the flow was paused, or it was waiting. | M1 | #44, #36 | Planned: records only; no page issue |
 | R7.18 | Every page shows which environment it is, who is signed in with which role, and whether the server, the database and the workers are well, with the product's version. | M1 | #4, #12, #16 | Partial: environment, user and role shown; no health or version |
 | R7.19 | A delivery shows each attempt, and what the destination answered for each record, with secrets removed. | M1 | #36 | Planned: data only; no page issue |
-| R7.20 | A flow found running on two versions of the code at once is flagged. | M1 | — | None |
-| R7.21 | A run's whole log on one page: every task's lines in the order they were written, each naming its task, partition and route and linking to that task's own log. It can be narrowed to warnings and errors, and is paged. | M1 | — | None |
+| R7.20 | A flow found running on two versions of the code at once is flagged. | M1.1 | — | None |
+| R7.21 | A run's whole log on one page: every task's lines in the order they were written, each naming its task, partition and route and linking to that task's own log. It can be narrowed to warnings and errors, and is paged. | M1 | #86 | Planned |
 | R7.22 | Pages that work on a narrow screen, such as a phone's. Operators use the dashboard on laptops and desktops, so it is built for those first (owner, 21-Nov-2026). | M3 | — | None |
 | R7.23 | Record counts for each flow, dataset and route over a chosen period (today, the last 24 hours, a given day): records received, of which new, changed, deleted and unchanged (not sent again); and per route, delivered, already current at the destination, set aside, waiting for approval or a parent, and failed. The overview shows the totals and the flow page splits them by route, from the product's own records. | M1 | #35, #36 | Partial: read counts stored; no delivery counts or overview |
 
@@ -282,19 +282,19 @@ The change that closes an issue updates the Issues and Status of its requirement
 
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
-| R8.1 | Run now, read partitions again, backfill, cancel. | M1 | — | None |
+| R8.1 | Run now, read partitions again, backfill, cancel. | M1 | #87 | Planned |
 | R8.2 | Retry, skip, set aside and replay deliveries, one or many, with a preview of the effect first. | M1 | #43, #57, #36 | Partial: engine can retry a task; no command, preview or page |
 | R8.3 | Approve or reject a hold, with a reason. | M1 | #36 | Planned: no approval page or command issue |
 | R8.4 | Close a partition by hand, and start a readiness-triggered flow now. | M1 | #37 | Planned: no page issue |
-| R8.5 | Test a connection. View and edit a connection's settings; replace or remove a secret. Every change is audited with the old and new value, secrets excepted. | M1 | — | None |
+| R8.5 | Test a connection. View and edit a connection's settings; replace or remove a secret. Every change is audited with the old and new value, secrets excepted. | M1 | #87 | Planned |
 | R8.6 | Everything the dashboard can do, the API and the command line can do, under the same rights and the same audit. | M1 | #16, #57 | Partial: one rights check; API and tokens in #57 |
 | R8.7 | Budgets, parallel work and connection hours can be changed while running, each with a reason and an optional end time; the difference from the deployed settings is shown. | M2 | — | None |
-| R8.8 | A mass action is two steps: a preview that says what it will touch and what budget it is expected to use, then a confirmation that is valid for a short time and only for exactly what was previewed. A selection must be small enough to review. | M1 | — | None |
+| R8.8 | A mass action is two steps: a preview that says what it will touch and what budget it is expected to use, then a confirmation that is valid for a short time and only for exactly what was previewed. A selection must be small enough to review. | M1.1 | — | None |
 | R8.9 | The API is described in a standard, machine-readable form. A repeated call with the same key takes effect once. Errors come in one standard shape, and long lists are paged. | M1 | #57 | Planned |
-| R8.10 | Every result of an action links to its audit record. | M1 | — | None |
-| R8.11 | A slice can be checked against its source: read again and compared with the last read, changing nothing. | M1 | — | None |
+| R8.10 | Every result of an action links to its audit record. | M1.1 | — | None |
+| R8.11 | A slice can be checked against its source: read again and compared with the last read, changing nothing. | M1.1 | — | None |
 | R8.12 | A record or an incoming event set aside can be sent again once its cause is fixed, or dismissed with a reason. | M1 | #36 | Planned |
-| R8.13 | Flows can be run, paused and resumed, and runs cancelled, several at a time, up to a hundred. | M1 | — | None |
+| R8.13 | Flows can be run, paused and resumed, and runs cancelled, several at a time, up to a hundred. | M1.1 | — | None |
 
 ### Area 9 — Environments
 
@@ -302,8 +302,8 @@ The change that closes an issue updates the Issues and Status of its requirement
 |---|---|---|---|---|
 | R9.1 | Development, test and production are separate deployments of the same build, each with its own database, connections, secrets and settings. | M1 | #12, #17 | Done |
 | R9.2 | In a protected environment every change needs a reason, mass actions need a preview and a confirmation, and actions that can't be undone wait for a second person. New tokens there are read-only unless more is asked for. | M1 | #34, #57 | Partial: reason required for settings; no preview, second person or read-only tokens |
-| R9.3 | Development and test environments can run on simulated systems. | M1 | — | None |
-| R9.4 | Several test environments can share one machine, each with its own database. | M1 | — | None |
+| R9.3 | Development and test environments can run on simulated systems. | M1.1 | — | None |
+| R9.4 | Several test environments can share one machine, each with its own database. | M1.1 | — | None |
 | R9.5 | A test environment can be refreshed from production with personal data masked. | M2 | — | None |
 
 ### Area 10 — Security
@@ -323,7 +323,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R10.11 | Tokens can expire, and each is limited to a role. | M1 | #57 | Planned |
 | R10.12 | Repeated failed sign-ins are slowed, by user and by address. Signing out, or a new password, ends every session of that user. | M1 | #16 | Done |
 | R10.13 | There is always an administrator: the last one cannot lose the role. A token never acts above its user: when a user is demoted, disabled or removed, their tokens follow at once. | M1 | #16, #57 | Partial: last administrator kept; tokens in #57 |
-| R10.14 | The key that encrypts stored secrets can be changed; every secret is then sealed again under the new key. | M1 | — | None |
+| R10.14 | The key that encrypts stored secrets can be changed; every secret is then sealed again under the new key. | M1.1 | — | None |
 | R10.15 | Building a package warns when a secret is written out in plain instead of being named. | M1 | #52 | Done |
 | R10.16 | A person's data can be erased on request from every copy the hub keeps, and from what a destination holds when its route can delete. Fields marked as personal data are encrypted with a key for each person, and erasing destroys that key, so no sealed version is rewritten. Each erasure is recorded without the data, and applied again after a restore. Planned no later than early 2027, ahead of India's data protection duties (owner, 28-Nov-2026). | M2 | — | None |
 
@@ -332,8 +332,8 @@ The change that closes an issue updates the Issues and Status of its requirement
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
 | R11.1 | Logs are structured and carry the ids of the flow, run, task, dataset, partition, version and route. | M1 | #4, #12, #45 | Partial: structured logs; not every line carries every id |
-| R11.2 | Alert rules: a run failed, a delivery failed, a budget is nearly used up, a hold is waiting, a scheduled start was skipped, a dataset is stale, a dataset has gone quiet, no worker is alive. Rules are set per environment. | M1 | — | None |
-| R11.3 | Alerts go to a webhook, team chat or email. Each channel can be sent a test alert. Alerts are not repeated, a notice that fails to send is tried again, and alerts can be acknowledged and snoozed. | M1 | — | None |
+| R11.2 | Alert rules: a run failed, a delivery failed, a budget is nearly used up, a hold is waiting, a scheduled start was skipped, a dataset is stale, a dataset has gone quiet, no worker is alive. Rules are set per environment. | M1.1 | — | None |
+| R11.3 | Alerts go to a webhook, team chat or email. Each channel can be sent a test alert. Alerts are not repeated, a notice that fails to send is tried again, and alerts can be acknowledged and snoozed. | M1.1 | — | None |
 | R11.4 | Health and readiness addresses that an outside monitor can check. | M1 | #4, #12 | Done |
 | R11.5 | Metrics and traces can be exported in standard formats. The dashboard works without them. | M2 | — | None |
 | R11.6 | Alert rules for a partition that was expected by a time and hasn't arrived, and for volumes far from what is usual. | M2 | — | None |
@@ -343,13 +343,13 @@ The change that closes an issue updates the Issues and Status of its requirement
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
 | R12.1 | A new project carries instructions for AI assistants; every command can answer in a form a program can read; an agent can ask what a connector can do. | M1 | #52 | Partial: commands answer in JSON; no AI instructions or connector questions |
-| R12.2 | Agent tools that read, and local authoring tools that change nothing, for a read-only token, under the same rights and audit as a person. | M1 | — | None |
-| R12.3 | A ready-made procedure for an agent to investigate a failed delivery. | M1 | — | None |
-| R12.4 | A fixed set of flow-writing tasks with hidden tests, to measure goal G2. | M1 | — | None |
+| R12.2 | Agent tools that read, and local authoring tools that change nothing, for a read-only token, under the same rights and audit as a person. | M1.1 | — | None |
+| R12.3 | A ready-made procedure for an agent to investigate a failed delivery. | M1.1 | — | None |
+| R12.4 | A fixed set of flow-writing tasks with hidden tests, to measure goal G2. | M1.1 | — | None |
 | R12.5 | Agent tools that act, under the same rights and audit as a person. | M2 | — | None |
 | R12.6 | In a protected environment an agent may only ask; what it asks for waits for a person. | M2 | — | None |
 | R12.7 | An assistant inside the dashboard. | M3 | — | None |
-| R12.8 | Data handed to an agent is masked like any other, even when the agent's user may see it unmasked, and marked as untrusted content. Secrets are never handed over. Lists are capped, and each token has its own rate limit. | M1 | — | None |
+| R12.8 | Data handed to an agent is masked like any other, even when the agent's user may see it unmasked, and marked as untrusted content. Secrets are never handed over. Lists are capped, and each token has its own rate limit. | M1.1 | — | None |
 | R12.9 | Agent tools that start a flow or a connector from a template and run it locally, and ready-made procedures for writing a new flow and a new connector. | M2 | — | None |
 
 ### Area 13 — Connectors
@@ -361,13 +361,13 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R13.3 | General-purpose connectors: in-memory, a simulator, a relational database, object storage, web APIs (REST and GraphQL), webhooks, plain HTTP calls, and an embedded analytics database. | M1 | #51, #58 | Partial: in-memory only, plus webhooks planned; the others have no issue |
 | R13.4 | The simulator can misbehave on purpose: duplicates, late rows, rows deleted for good, keys rewritten, fields added and removed, bursts of events, and refused, failed, slow and dropped calls and a limit reached. | M1 | #51 | Partial: a few faults in the test kit; no simulator |
 | R13.5 | A conformance check that every connector must pass to be called beta or stable. | M1.1 | #51, #28 | Partial: kill and resume checks; no beta or stable gate |
-| R13.6 | Connectors install as separate packages. Someone else's connector works without changing the product. | M1 | — | None |
+| R13.6 | Connectors install as separate packages. Someone else's connector works without changing the product. | M1.1 | — | None |
 | R13.7 | A program installed inside a private network connects out to the server and reads or writes there on its behalf. | M2 | — | None |
 | R13.8 | More connectors, as contributors need them: business applications, cloud warehouses, message queues, file transfer, spreadsheets. | M2 | — | None |
 | R13.9 | The simulator reads from fixture files or generates data from a description with a fixed seed, so runs repeat. Its sinks keep what they received, for tests to check. | M1 | #51 | Partial: a recording destination; no fixtures or generator |
 | R13.10 | Connectors share one way of calling web APIs, with retries, budget metering and secrets kept out of logs built in. | M1.1 | #53, #46 | Partial: shared web client counts calls; no budget metering |
 | R13.11 | Every template ships with code, per-environment settings, simulated data, tests and a description. | M1.1 | #59 | Planned |
-| R13.12 | Connections that sign in with OAuth2 get, refresh and share their tokens across workers, so a system is not asked for a new token by each. | M1 | — | None |
+| R13.12 | Connections that sign in with OAuth2 get, refresh and share their tokens across workers, so a system is not asked for a new token by each. | M1 | #88 | Planned |
 
 ### Area 14 — Tenants
 
@@ -382,19 +382,19 @@ The change that closes an issue updates the Issues and Status of its requirement
 
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
-| R15.1 | One command starts everything on a laptop with a demo flow, reloads on a change, and opens the dashboard. | M1 | — | None |
+| R15.1 | One command starts everything on a laptop with a demo flow, reloads on a change, and opens the dashboard. | M1.1 | — | None |
 | R15.2 | Production runs from a container setup of at most four containers, with no cluster manager required. | M1 | #17 | Done |
 | R15.3 | Upgrades change the database forwards only and need no downtime. | M1.1 | #12, #25 | Partial: forward-only upgrades; not proven with real data |
 | R15.4 | Stored data is cleaned up to a retention policy, and its growth is managed. | M1 | #37 | Planned |
-| R15.5 | Backup, and a restore to a point in time — before a mistake, for instance — that is rehearsed and timed. | M1 | — | None |
-| R15.6 | A documentation site: getting started, concepts, an operating guide, and a reference for every connector, template, command and API, with examples that are tested. | M1 | — | None |
+| R15.5 | Backup, and a restore to a point in time — before a mistake, for instance — that is rehearsed and timed. | M3 | — | None |
+| R15.6 | A documentation site: getting started, concepts, an operating guide, and a reference for every connector, template, command and API, with examples that are tested. | M1.1 | — | None |
 | R15.7 | Releases are versioned by meaning, published as packages and as signed container images with a list of what they contain. | M1.1 | #25 | Planned: versioning only; no publishing or signing issue |
 | R15.8 | A contribution guide, a code of conduct, a way to report a security problem privately, and named owners for security-sensitive code. | M1 | #10, #22 | Partial: contribution guide only |
 | R15.9 | A deployment chart for a cluster manager. | M3 | — | None |
 | R15.10 | Each kind of stored data has its own default keeping time, which can be changed: read data until every route has taken it and some days more, delivery history for months, the audit log for years. | M1 | #34, #37 | Partial: settings only; nothing expires yet |
 | R15.11 | Capacity grows by adding worker processes. A worker asked to stop finishes what it is doing first. | M1 | #45 | Done |
 | R15.12 | Written procedures for the common troubles: failed deliveries, a budget used up, database growth, a restore, an upgrade, changing a secret. | M1 | #45 | Partial: the runbook covers a few troubles; no issue for the rest |
-| R15.13 | A sizing guide: what volume each deployment size carries. | M1 | — | None |
+| R15.13 | A sizing guide: what volume each deployment size carries. | M1.1 | — | None |
 | R15.15 | The server listens only on its own machine unless told otherwise, and warns when it is. It is reached through a proxy that encrypts traffic. Images hold no secret, and the setup refuses to start without its secret key. | M1 | #4, #16, #17 | Done |
 | R15.16 | When the database is missing, out of date or unreachable, or a port is taken, every command says what is wrong and what to do, never a stack trace. | M1 | #4, #12 | Done |
 | R15.14 | The one-command local stack runs without a container runtime. | M3 | — | None |
