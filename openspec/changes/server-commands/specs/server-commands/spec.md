@@ -4,8 +4,8 @@ A developer, an operator, CI or an AI agent reaches a server from the command li
 machine, without signing in to the dashboard and without the database's address. An
 environment is one server with its own database, such as staging or production; the command
 line knows each by a name the user gives it. A token is a long secret an administrator makes for
-one environment: it carries a role (viewer, operator, developer or administrator, with the same
-rights as a user of that role) and, when needed, the right to see personal data. Every server
+one environment: it carries a role (viewer, operator or developer, with the same rights as a
+user of that role; administration stays on the server's machine) and, when needed, the right to see personal data. Every server
 command takes the environment's name, sends the token, and answers as text or in the same form
 a program reads from the project commands. In a protected environment, such as production,
 every change needs a reason, the same rule as for operator settings. Covers R1.5 (in part),
