@@ -146,3 +146,20 @@ def test_a_renewal_that_fails_is_tried_again_at_the_next_tick(
 
     assert not gave_up.is_set()
     assert lease_ends_at(store, tenant, claimed.id) > claimed.lease_ends_at + timedelta(milliseconds=300)
+
+
+def test_a_renewal_notes_a_cancel_asked_for(
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    new_partition: Callable[[Context], UUID],
+    force_task: Callable[..., None],
+):
+    claimed = claimed_task(store, tenant, flow_id, new_partition(tenant))
+    renewal = Renewal(store, tenant, claimed, QUICK, lambda: None)
+    renewal.start()
+
+    force_task(tenant, claimed.id, is_cancel_requested=True)
+
+    assert renewal.cancel_asked.wait(WITHIN_S)
+    renewal.finish()
