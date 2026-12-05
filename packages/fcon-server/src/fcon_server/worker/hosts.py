@@ -20,6 +20,7 @@ from fcon_server.worker.environment import host_environment
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.protocol import (
     LONGEST_LINE,
+    NOT_STARTED,
     Message,
     ProtocolError,
     Stop,
@@ -56,9 +57,12 @@ class Host:
         self.is_spent = False  # killed, ended, or broke the protocol: never given another task
 
     def send(self, message: Message) -> None:
-        """Writes the message to the host's standard input."""
-        self._stdin.write(encode_message(message))
-        self._stdin.flush()
+        """Writes the message to the host's standard input; to a host that has ended, nothing: its answers end."""
+        try:
+            self._stdin.write(encode_message(message))
+            self._stdin.flush()
+        except OSError:
+            self.is_spent = True
 
     def receive(self) -> Message:
         """The host's next answer; `ProtocolError` for a line that is not one, `EOFError` when the host has ended."""
@@ -93,6 +97,13 @@ class Host:
         with suppress(OSError):  # a host that ended early leaves what was last sent to it unflushed
             self._stdin.close()
         self._stdout.close()
+
+    def has_not_started(self) -> bool:
+        """Whether the host, once its answers have ended, ended because its package's code could not be loaded."""
+        try:
+            return self._process.wait(LEAVE_WITHIN_S) == NOT_STARTED
+        except subprocess.TimeoutExpired:
+            return False
 
     def exit_code(self) -> int | None:
         """The host's exit code once it has ended, else None."""

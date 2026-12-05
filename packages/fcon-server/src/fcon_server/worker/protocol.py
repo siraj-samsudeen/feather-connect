@@ -22,6 +22,7 @@ from fcon_sdk.values import JsonValue, is_count
 
 LONGEST_LINE = 16 * 1024 * 1024  # bytes: a block of records as one line, set in this build (#45)
 LONGEST_LOG_LINE = 4_096  # characters of a host's standard error line kept in the log, set in this build (#45)
+NOT_STARTED = 3  # a host's exit code when its package's code could not be loaded: it failed to start (R2.18)
 
 
 class ProtocolError(Exception):

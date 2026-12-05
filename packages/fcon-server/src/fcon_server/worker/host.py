@@ -23,7 +23,17 @@ from fcon_sdk.engine.clock import ControlledClock
 from fcon_sdk.engine.context import context_for
 from fcon_sdk.engine.delivering import PROGRAMMING_ERRORS
 from fcon_sdk.values import Partition
-from fcon_server.worker.protocol import Block, Done, Error, Log, Message, Read, decode_message, encode_message
+from fcon_server.worker.protocol import (
+    NOT_STARTED,
+    Block,
+    Done,
+    Error,
+    Log,
+    Message,
+    Read,
+    decode_message,
+    encode_message,
+)
 
 
 def _error(err: Exception) -> Error:
@@ -69,6 +79,20 @@ def _answer(stdout: BinaryIO, message: Message) -> None:
     stdout.flush()
 
 
+def main(module: str, stdin: BinaryIO, stdout: BinaryIO) -> int:
+    """Serves the package `module` (`serve`) and gives the host's exit code: 0, or `NOT_STARTED` when it can't be loaded.
+
+    Why it can't be loaded (its error, with the traceback) goes to standard error, so to the worker's log.
+    """
+    try:
+        import_declarations(module)
+    except Exception:  # noqa: BLE001 - whatever stops package code loading is its host failing to start
+        traceback.print_exc()
+        return NOT_STARTED
+    serve(module, stdin, stdout)
+    return 0
+
+
 def serve(module: str, stdin: BinaryIO, stdout: BinaryIO) -> None:
     """Answers the supervisor's `read` lines on `stdin` with the package `module`'s code, until `stop` or the end of input."""
     datasets = {dataset.name: dataset for dataset in import_declarations(module).datasets}
@@ -90,4 +114,4 @@ def serve(module: str, stdin: BinaryIO, stdout: BinaryIO) -> None:
 if __name__ == "__main__":  # pragma: no cover  # runs only as the worker's child process, tested through it
     answers = sys.stdout.buffer
     sys.stdout = sys.stderr  # what package code prints goes to the log, never between the answers
-    serve(sys.argv[1], sys.stdin.buffer, answers)
+    sys.exit(main(sys.argv[1], sys.stdin.buffer, answers))

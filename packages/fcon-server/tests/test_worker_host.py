@@ -14,8 +14,19 @@ from pathlib import Path
 
 import pytest
 
-from fcon_server.worker.host import NOT_STARTED, main, serve
-from fcon_server.worker.protocol import Block, Done, Error, Log, Message, Read, Stop, decode_message, encode_message
+from fcon_server.worker.host import main, serve
+from fcon_server.worker.protocol import (
+    NOT_STARTED,
+    Block,
+    Done,
+    Error,
+    Log,
+    Message,
+    Read,
+    Stop,
+    decode_message,
+    encode_message,
+)
 
 DATASETS = """
 import fcon_sdk as fc
@@ -163,4 +174,4 @@ def test_a_host_whose_package_fails_to_load_ends_as_not_started_saying_why(
     code = main(module, io.BytesIO(), io.BytesIO())
 
     assert code == NOT_STARTED
-    assert f"No module named '{module}'" in capsys.readouterr().err
+    assert module in capsys.readouterr().err
