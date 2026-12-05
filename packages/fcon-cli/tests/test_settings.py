@@ -15,7 +15,7 @@ from fcon_cli.settings import (
     SettingsError,
     load_database_settings,
     load_settings,
-    load_worker_tasks,
+    load_worker_settings,
 )
 
 URL = "postgresql://feather:feather@127.0.0.1:5442/feather"
@@ -306,16 +306,16 @@ def test_a_protected_setting_other_than_on_or_off_is_a_settings_mistake(tmp_path
 
 
 def test_a_worker_runs_4_tasks_at_once_when_unset(tmp_path: Path):
-    assert load_worker_tasks({}, tmp_path) == 4
+    assert load_worker_settings({}, tmp_path).tasks_at_once == 4
 
 
 def test_a_workers_tasks_at_once_are_read_from_fcon_worker_tasks(tmp_path: Path):
-    assert load_worker_tasks({"FCON_WORKER_TASKS": "2"}, tmp_path) == 2
+    assert load_worker_settings({"FCON_WORKER_TASKS": "2"}, tmp_path).tasks_at_once == 2
 
 
 @pytest.mark.parametrize("text", ["0", "four"], ids=["zero", "a-word"])
 def test_tasks_at_once_that_are_not_a_whole_number_from_1_are_a_settings_mistake(tmp_path: Path, text: str):
     with pytest.raises(SettingsError) as raised:
-        load_worker_tasks({"FCON_WORKER_TASKS": text}, tmp_path)
+        load_worker_settings({"FCON_WORKER_TASKS": text}, tmp_path)
 
     assert raised.value.problem == problems.worker_tasks_not_a_number(text)
