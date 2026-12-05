@@ -69,6 +69,12 @@ def step_delivery_failed(context, flow, environment, destination):
     _server(context).delivery_failed(environment, flow)
 
 
+@given('the flow "{flow:Name}" on the protected environment "{environment:Name}" whose delivery to '
+       '"{destination:Name}" failed')  # fmt: skip
+def step_protected_delivery_failed(context, flow, environment, destination):
+    _server(context).delivery_failed(environment, flow, protected=True)
+
+
 @given("the user has an operator's token for \"{environment:Name}\"")
 def step_operators_token(context, environment):
     _server(context).start(environment)
@@ -102,6 +108,16 @@ def step_list_runs(context, flow, environment):
 @when("the user retries the failed delivery")
 def step_retry(context):
     _server(context).retry_failed_delivery()
+
+
+@when("the user retries the failed delivery without a reason")
+def step_retry_without_reason(context):
+    _server(context).retry_failed_delivery()
+
+
+@when('the user retries the failed delivery, giving the reason "{reason:Name}"')
+def step_retry_with_reason(context, reason):
+    _server(context).retry_failed_delivery(reason)
 
 
 @when('a program asks for the status of "{environment:Name}" with that token')
@@ -161,3 +177,13 @@ def step_queued_again(context):
 @then("the command fails, saying retrying needs an operator")
 def step_retry_needs_operator(context):
     _ok(_server(context).retry_refused_for_role())
+
+
+@then('the command fails, saying "{environment:Name}" needs a reason for every change')
+def step_needs_a_reason(context, environment):
+    _ok(_server(context).refused_for_no_reason(environment))
+
+
+@then('the audit log records the retry with the reason "{reason:Name}"')
+def step_audit_retry(context, reason):
+    _ok(context.audit_log.retry_problems(_server(context).failed_delivery, reason))
