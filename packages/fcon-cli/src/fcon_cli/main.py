@@ -26,7 +26,7 @@ from fcon_cli.logs import configure_logging
 from fcon_cli.problems import ProblemError
 from fcon_cli.project import commands as project_commands
 from fcon_cli.server import run_server
-from fcon_cli.settings import Settings, load_database_settings, load_settings, load_worker_settings
+from fcon_cli.settings import Settings, load_database_settings, load_log_format, load_settings, load_worker_settings
 from fcon_server.store.clock import Clock, SystemClock
 from fcon_server.users.rights import Role
 
@@ -243,6 +243,7 @@ def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
         case "settings":
             _settings_command(args)
         case "worker":
+            configure_logging(load_log_format(os.environ, Path.cwd()), sys.stderr)
             stop = threading.Event()
             worker_command.stop_on_signals(stop)
             worker_settings = load_worker_settings(os.environ, Path.cwd())

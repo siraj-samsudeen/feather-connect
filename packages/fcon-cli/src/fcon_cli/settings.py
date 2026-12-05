@@ -249,6 +249,14 @@ def _read_time_limit(variables: Mapping[str, str]) -> float:
     return float(text)
 
 
+def load_log_format(environ: Mapping[str, str], directory: Path) -> str:
+    """FCON_LOG_FORMAT for a command that logs as it runs (`fcon worker`): `environ` over the .env file in `directory`.
+
+    Raises SettingsError for a format that is neither text nor json.
+    """
+    return _log_format({**read_env_file(directory / ENV_FILE), **environ})
+
+
 def load_worker_settings(environ: Mapping[str, str], directory: Path) -> WorkerSettings:
     """How `fcon worker` runs: `environ` over the .env file in `directory`.
 
