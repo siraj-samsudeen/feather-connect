@@ -5,8 +5,8 @@ removed. The audit log stays: nothing may change it, and the scenarios assert
 only on the records of their own requests.
 
 The suite never imports the product; it touches the database directly only
-for what the product cannot be made to do from outside (here, forget its
-users), and to read what a scenario checks (how many users there are).
+for what the product cannot be made to do from outside (forget its users,
+let time pass on the times it recorded), and to read what a scenario checks (how many users there are).
 """
 
 import psycopg
@@ -71,6 +71,25 @@ def move_sessions_back(hours, database_url=None):
             " expires_at = expires_at - make_interval(hours => %%(h)s)"
             " WHERE ended_at IS NULL" % SESSION_TABLE,
             {"h": hours},
+        )
+        return moved.rowcount
+
+
+ATTEMPT_TABLE = "fcon.sign_in_attempt"
+
+
+def move_sign_in_attempts(seconds, database_url=None):
+    """Every sign-in attempt of the database (the run's, or the one given) as
+    if it had been made `seconds` later (earlier when negative): the slowing
+    of guesses counts from these times, so a scenario can stay inside its wait,
+    or see it pass, whatever pace the browser keeps. The product's clock is
+    not touched. Returns how many moved."""
+    with _connect(database_url or stack.run_database_url()) as connection:
+        if not _existing(connection, (ATTEMPT_TABLE,)):
+            raise AssertionError("the database has no %s table: the product keeps no sign-in attempts yet" % ATTEMPT_TABLE)
+        moved = connection.execute(
+            "UPDATE %s SET created_at = created_at + make_interval(secs => %%(s)s)" % ATTEMPT_TABLE,
+            {"s": seconds},
         )
         return moved.rowcount
 

@@ -253,6 +253,14 @@ class World:
             raise AssertionError("no session to move back: nobody is signed in")
         self.screen.note("%d hours later (the sessions' times moved back)" % hours)
 
+    def move_sign_in_attempts(self, seconds, why):
+        """The sign-in attempts so far as if made `seconds` later (earlier when
+        negative), so the slowing's wait is judged on recorded times, not on
+        the browser's pace (support/run_database.py); `why` is noted on screen."""
+        if not run_database.move_sign_in_attempts(seconds, self.product_database_url()):
+            raise AssertionError("no sign-in attempt to move: nobody has tried to sign in")
+        self.screen.note(why)
+
     def fail_sign_in(self, user, password):
         """Someone else's refused sign-in, from a session of their own."""
         auth.refused_sign_in(self.run.playwright, user, password, self.base_url)
