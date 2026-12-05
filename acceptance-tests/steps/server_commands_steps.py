@@ -87,6 +87,18 @@ def step_viewers_token(context, environment):
     _server(context).own_token("viewer", "viewer")
 
 
+@given('its connector needs the setting "{setting:Name}", with no value in the code or the project')
+def step_connector_needs_setting(context, setting):
+    context.project_commands.destination_needs_setting(setting)
+
+
+@given('an earlier version of "{package:Name}" is on "{environment:Name}", where an operator has set "{setting:Name}" '
+       'to "{value:Name}"')  # fmt: skip
+def step_earlier_version_with_value(context, package, environment, setting, value):
+    assert context.project_commands.folder.name == package, context.project_commands.folder
+    _server(context).earlier_version_with_value(environment, setting, value)
+
+
 # -- When ------------------------------------------------------------------
 
 
@@ -118,6 +130,11 @@ def step_retry_without_reason(context):
 @when('the user retries the failed delivery, giving the reason "{reason:Name}"')
 def step_retry_with_reason(context, reason):
     _server(context).retry_failed_delivery(reason)
+
+
+@when('the developer checks the project against "{environment:Name}"')
+def step_check_against(context, environment):
+    _server(context).check(environment)
 
 
 @when('a program asks for the status of "{environment:Name}" with that token')
@@ -187,3 +204,8 @@ def step_needs_a_reason(context, environment):
 @then('the audit log records the retry with the reason "{reason:Name}"')
 def step_audit_retry(context, reason):
     _ok(context.audit_log.retry_problems(_server(context).failed_delivery, reason))
+
+
+@then('the check fails, saying "{setting:Name}" has no value on "{environment:Name}"')
+def step_check_fails_without_value(context, setting, environment):
+    _ok(_server(context).check_fails_without_value(setting, environment))
