@@ -8,10 +8,13 @@ starts with no other tenant's task queued (`empty_queue`).
 
 import logging
 import threading
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from uuid import UUID
 
+import psycopg
 import pytest
 
 from fcon_server.data.blocks import decode_records
@@ -21,9 +24,10 @@ from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
-from fcon_server.store.transaction import Store
+from fcon_server.store.transaction import ConnectionSource, Store
 from fcon_server.worker.hosts import Host, HostedCode, start_host
 from fcon_server.worker.reads import RunningTask, run_read
 
@@ -129,6 +133,22 @@ class Keyless(MemorySource):
 
 keyless = fc.Dataset("keyless", source=Keyless([], key="id"), key="id", change=fc.Full())
 keyless_flow = fc.Flow("keyless-copy", keyless, to=[MemoryDestination("keyless-copy-destination")])
+
+
+class Slow(MemorySource):
+    # A source that gives its first block at once and its next a second later.
+
+    def read(self, ctx, pos, partition=None):
+        import time
+
+        for number, block in enumerate(super().read(ctx, pos, partition)):
+            if number:
+                time.sleep(1)
+            yield block
+
+
+slow = fc.Dataset("slow", source=Slow([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
+slow_flow = fc.Flow("slow-copy", slow, to=[MemoryDestination("slow-copy-destination")])
 """
 
 
@@ -406,3 +426,41 @@ def test_a_read_whose_records_lack_the_key_fails_its_read_cleaned_up_its_host_no
     assert attempts == [Attempt("failed", "a record has no id, the dataset's key")]
     assert stored_ids(store, tenant, recorded.hosted.package, "keyless") == []
     assert host.is_mid_read or host.is_spent
+
+
+class Flaky:
+    """The session's connections, but the next `failures` attempts to connect fail, as with the database down."""
+
+    def __init__(self, source: ConnectionSource) -> None:
+        self.source = source
+        self.failures = 0
+
+    @contextmanager
+    def connection(self) -> Generator[psycopg.Connection[tuple[object, ...]]]:
+        if self.failures:
+            self.failures -= 1
+            raise psycopg.OperationalError("the database is down")
+        with self.source.connection() as connection:
+            yield connection
+
+
+def test_a_read_whose_block_meets_a_database_error_is_cleaned_up_and_tried_again(
+    store: Store, store_source: ConnectionSource, tenant: Context, recorded: HostedCode, host: Host
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "slow")
+    flaky = Flaky(store_source)
+    reading = threading.Thread(
+        target=run_read,
+        args=(Store(flaky, SystemClock(), new_id), tenant, RunningTask(claimed, default_settings()), host),
+    )
+    reading.start()
+    deadline = time.monotonic() + 10
+    while stored_ids(store, tenant, recorded.hosted.package, "slow") != [1] and time.monotonic() < deadline:
+        time.sleep(0.02)
+    flaky.failures = 1  # the database is down for the second block's transaction
+    reading.join(10)
+
+    with store.transaction(tenant) as tx:
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert attempts == [Attempt("retried", "the worker could not run it: the database could not do this")]
+    assert stored_ids(store, tenant, recorded.hosted.package, "slow") == []
