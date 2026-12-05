@@ -2,22 +2,26 @@
 
 The standard library's `urllib`, the environment's token as `Authorization: Bearer`, and no
 redirect followed: a redirect would carry the token to another address, so it is refused. A call
-waits at most `WAIT_S` seconds. Every way a call fails (a token refused, a refusal of the server,
-an answer not of the API's form, a server out of reach or silent) is a `UsedWronglyError`: a
-finding a person can act on, never a traceback. The token is never in a finding.
+to this machine goes through no proxy. The wait is limited per socket operation: connecting, and
+each read of the answer, waits at most `WAIT_S` seconds, so a slow trickle can take longer. An
+answer over `LARGEST_ANSWER` bytes is not the API's. Every way a call fails (a token refused, a
+refusal of the server, an answer not of the API's form, a server out of reach or silent) is a
+`UsedWronglyError`: a finding a person can act on, never a traceback. The token is never in a
+finding, nor is an exception's text, which could quote it.
 """
 
 import http.client
 import json
 import urllib.error
 import urllib.request
-from typing import Any, cast
+from typing import IO, Any, cast
 from urllib.parse import urlsplit
 
 from fcon_cli.environments import THIS_MACHINE, Environment
 from fcon_cli.project.findings import UsedWronglyError
 
-WAIT_S = 60.0  # seconds: the longest a command waits for the server's answer (design decision 4)
+WAIT_S = 60.0  # seconds: the longest a command waits on the server, for each read (design decision 4)
+LARGEST_ANSWER = 5_000_000  # bytes: an answer longer is not the API's, and is not read on
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -64,8 +68,22 @@ def _cannot_reach(environment: Environment) -> UsedWronglyError:
     )
 
 
-def _object(body: bytes) -> dict[str, object] | None:
-    """The body as a JSON object, or None when it is not one."""
+def _body(answer: IO[bytes]) -> bytes | None:
+    """The answer's body; None when it is over `LARGEST_ANSWER` bytes (no more is read) or cut short."""
+    body = answer.read(LARGEST_ANSWER + 1)
+    if len(body) > LARGEST_ANSWER:
+        return None
+    try:
+        answer.read()  # nothing is left, unless the answer ended before the length it gave
+    except http.client.IncompleteRead:
+        return None
+    return body
+
+
+def _object(body: bytes | None) -> dict[str, object] | None:
+    """The body as a JSON object, or None when it is not one, or there is none."""
+    if body is None:
+        return None
     try:
         data: object = json.loads(body)
     except ValueError:
@@ -91,7 +109,7 @@ def _refusal(environment: Environment, err: urllib.error.HTTPError) -> UsedWrong
             f"Ask an administrator of {environment.name} for a new token (fcon tokens add, on its server), "
             f"then set {variable}.",
         )
-    error = (_object(err.read()) or {}).get("error")
+    error = (_object(_body(err)) or {}).get("error")
     if not isinstance(error, dict):
         return _unexpected(environment, err.code)
     said = cast(dict[str, object], error)
@@ -122,7 +140,7 @@ def call(
     )
     try:
         with _opener(environment).open(request, timeout=timeout_s) as answer:
-            status, raw = answer.status, answer.read()
+            status, raw = answer.status, _body(answer)
     except urllib.error.HTTPError as err:
         with err:  # its body is read, then closed
             raise _refusal(environment, err) from None

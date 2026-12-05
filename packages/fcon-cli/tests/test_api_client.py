@@ -201,3 +201,11 @@ def test_a_call_to_this_machine_never_goes_through_a_proxy(
     call(at(fake.server_port), "GET", "/api/v1/status")
 
     assert (fake.paths, proxy.paths) == (["/api/v1/status"], [])
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_an_answer_over_5_mb_is_unexpected(fake: FakeServer, status: int):
+    error = {"code": "not-allowed", "message": "x" * 5_000_000, "fix": "Ask."}
+    fake.status, fake.body = status, json.dumps({"error": error}).encode()
+
+    assert refused(at(fake.server_port))[0] == "unexpected-answer"

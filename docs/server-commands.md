@@ -67,7 +67,11 @@ token = "fcon_..."
   letters, digits, `-` and `_` is refused, without showing it.
 - A redirect is never followed: it would carry the token elsewhere. Give the address the server
   answers at itself.
-- A command waits at most 60 seconds for the answer.
+- A command waits at most 60 seconds at each step: to connect, and for each part of the answer
+  (a server answering slowly but steadily can take longer). An answer over 5 MB is not the API's.
+- A call to this machine never goes through a proxy, as plain http would show the proxy the
+  token; a call elsewhere uses the proxy your settings name (`HTTPS_PROXY`), through which https
+  stays encrypted.
 
 ## A protected environment
 
