@@ -165,7 +165,7 @@ class _Token:
 _COLUMNS = "SELECT id, name, role, is_personal_data_allowed, expires_at, revoked_at, row_version FROM fcon.api_token"
 _BY_HASH = _COLUMNS + " WHERE tenant_id = %(tenant_id)s AND token_hash = %(token_hash)s"
 _BY_NAME = _COLUMNS + " WHERE tenant_id = %(tenant_id)s AND name = %(name)s FOR UPDATE"
-_ALL = _COLUMNS + " WHERE tenant_id = %(tenant_id)s ORDER BY name COLLATE \"und-x-icu\""
+_ALL = _COLUMNS + ' WHERE tenant_id = %(tenant_id)s ORDER BY name COLLATE "und-x-icu"'
 
 
 def token_caller(store: Store, context: Context, token: str) -> Caller | None:

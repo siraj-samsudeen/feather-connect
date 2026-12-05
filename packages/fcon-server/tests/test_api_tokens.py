@@ -88,7 +88,9 @@ def test_no_token_has_the_administrators_role(at_now: Store, tenant: Context):
         make_token(at_now, administrator(tenant), NewToken("ci", Role.ADMINISTRATOR))
 
 
-@pytest.mark.parametrize("name", ["", "CI", "ci token", "x" * 65, "-ci"], ids=["empty", "upper", "space", "long", "dash"])
+@pytest.mark.parametrize(
+    "name", ["", "CI", "ci token", "x" * 65, "-ci"], ids=["empty", "upper", "space", "long", "dash"]
+)
 def test_a_token_name_is_lowercase_letters_digits_and_dot_dash_underscore(at_now: Store, tenant: Context, name: str):
     with pytest.raises(TokenNameNotAllowedError):
         make_token(at_now, administrator(tenant), NewToken(name, Role.DEVELOPER))
