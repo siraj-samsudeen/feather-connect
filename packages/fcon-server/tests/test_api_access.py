@@ -206,3 +206,14 @@ def test_a_body_nested_too_deep_to_read_is_refused(api: TestClient, make_token: 
     )
 
     assert (answer.status_code, answer.json()["error"]["code"]) == (422, "bad-request")
+
+
+@pytest.mark.parametrize("body", [b"not json", b'{"row_version": "one"}'], ids=["not-json", "no-row-version"])
+def test_a_viewers_retry_is_refused_whatever_its_body(api: TestClient, make_token: MakeToken, body: bytes):
+    answer = api.post(
+        f"/api/v1/tasks/{uuid4()}/retry",
+        content=body,
+        headers={"Authorization": f"Bearer {make_token(Role.VIEWER)}", "Content-Type": "application/json"},
+    )
+
+    assert (answer.status_code, answer.json()["error"]["code"]) == (403, "not-allowed")

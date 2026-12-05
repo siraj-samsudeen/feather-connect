@@ -2,10 +2,12 @@
 
 Each route turns JSON into a call of its service and the service's dataclasses back into JSON;
 the rules are the services'. The router puts `api_caller` on every route, so no route is reached
-without a live token, and `ApiRoute` answers every refusal in the API's form. The gate opens
+without a live token, and a route that takes a body checks the caller's right before reading
+it. `ApiRoute` answers every refusal in the API's form. The gate opens
 `PREFIX` to this check; no session or cookie is read here.
 """
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Annotated, cast
 from uuid import UUID
@@ -21,7 +23,7 @@ from fcon_server.api.errors import ApiRoute, bad_request
 from fcon_server.api.status import Status, environment_status
 from fcon_server.catalog.definitions import CodeValueError, NotDefinitionsError, read_definitions
 from fcon_server.store.transaction import Store
-from fcon_server.users.rights import Caller
+from fcon_server.users.rights import Action, Caller, require
 
 PREFIX = "/api/"  # what the gate opens to the API's own check (design decision 2)
 
@@ -32,6 +34,20 @@ type Body = Annotated[dict[str, object], Depends(json_body)]
 def _store(request: Request) -> Store:
     """The app's store."""
     return cast(Store, request.app.state.store)
+
+
+def _allowed(action: Action) -> Callable[[Request, Caller], None]:
+    """A dependency refusing a caller whose role is below `action`'s, put before the body's.
+
+    So a caller without the right gets 403 whatever it sends, before its body is read; the
+    service checks again, as it does for every caller.
+    """
+
+    def allowed(request: Request, caller: Calling) -> None:
+        """Raises `NotAllowedError` (403, audited) when the caller may not take `action`."""
+        require(_store(request), caller, action)
+
+    return allowed
 
 
 def _row_version(body: dict[str, object]) -> int:
@@ -98,13 +114,21 @@ def router(environment: Environment) -> APIRouter:
         return runs.task(_store(request), caller, task_id)
 
     @routes.post("/tasks/{task_id}/retry")
-    def retry(request: Request, caller: Calling, task_id: UUID, body: Body) -> runs.ShownTask:
+    def retry(
+        request: Request,
+        caller: Calling,
+        task_id: UUID,
+        _: Annotated[None, Depends(_allowed(Action.RETRY_TASKS))],
+        body: Body,
+    ) -> runs.ShownTask:
         """Requeues a failed task at the row version the body names, with its reason."""
         row_version = _row_version(body)
         return runs.retry(_store(request), _with_reason(caller, body), environment, task_id, row_version)
 
     @routes.post("/check")
-    def check(request: Request, caller: Calling, body: Body) -> dict[str, list[CheckFinding]]:
+    def check(
+        request: Request, caller: Calling, _: Annotated[None, Depends(_allowed(Action.CHECK_PROJECT))], body: Body
+    ) -> dict[str, list[CheckFinding]]:
         """What the environment finds wrong with the project the body sends."""
         return {"findings": check_project(_store(request), caller, environment, _project(body))}
 

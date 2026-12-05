@@ -168,3 +168,14 @@ def test_a_check_takes_a_catalog_and_the_projects_settings(
     answer = api.post("/api/v1/check", json=body, headers={"Authorization": f"Bearer {make_token(Role.DEVELOPER)}"})
 
     assert (answer.status_code, answer.json()["error"]["code"]) == (422, "bad-request")
+
+
+@pytest.mark.parametrize("body", [b"not json", b"{}"], ids=["not-json", "no-catalog"])
+def test_a_viewers_check_is_refused_whatever_its_body(api: TestClient, make_token: MakeToken, body: bytes):
+    answer = api.post(
+        "/api/v1/check",
+        content=body,
+        headers={"Authorization": f"Bearer {make_token(Role.VIEWER)}", "Content-Type": "application/json"},
+    )
+
+    assert (answer.status_code, answer.json()["error"]["code"]) == (403, "not-allowed")
