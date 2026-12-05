@@ -441,3 +441,38 @@ def test_a_task_whose_host_cannot_be_started_is_tried_again_and_the_worker_goes_
     assert attempt.startswith("retried: the worker could not run it: ")
     assert alive == [False]
     assert any(f"task={read}" in line and "could not run it" in line for line in caplog.messages)
+
+
+@dataclass(frozen=True)
+class Blocks:
+    count: int
+
+
+_BLOCKS = "SELECT count(*) AS count FROM fcon.record_block WHERE tenant_id = %(tenant_id)s AND kind = 'records'"
+
+
+def test_a_task_whose_attempt_cannot_be_ended_is_logged_and_the_worker_goes_on(
+    store: Store,
+    store_source: ConnectionSource,
+    tenant: Context,
+    record_package: Callable[[str], HostedCode],
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.WARNING, logger="fcon.worker")
+    code = record_package(DATASETS)
+    read = queue_read(store, tenant, code.hosted.package, "slow")
+    flaky = Flaky(store_source)
+
+    def blocks() -> int:
+        with store.transaction(tenant) as tx:
+            found = tx.fetch_one(Blocks, _BLOCKS)
+        return 0 if found is None else found.count
+
+    with worker_running(Store(flaky, SystemClock(), new_id), tenant, code, settings=replace(QUICK, beat_every_s=60)):
+        assert wait_for(lambda: blocks() == 1)
+        flaky.failures = 3  # the second block, the read's clean-up and the attempt's end all meet the database down
+        assert wait_for(lambda: any(f"task={read}" in line and "not ended" in line for line in caplog.messages))
+        heard = len(listed(store, tenant))
+
+    assert heard == 1
+    assert task_state(store, tenant, read) == "claimed"  # the sweeper returns it
