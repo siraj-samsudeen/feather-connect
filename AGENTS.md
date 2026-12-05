@@ -155,6 +155,8 @@ weekly as a report, the Windows and macOS tests do not block, Dependabot propose
     no commented-out code (`ERA`), no swallowed error (`BLE`). A kept finding carries
     `# noqa: <code>  # <reason>`. Private functions' and test files' descriptions, and whether a
     description is true, are checked by review only.
+18. The change that closes an issue updates the Issues and Status of its requirements in
+    `docs/requirements.md` § 7 in the same PR. Checked by review.
 
 **Who decides** (owner, 23-Nov-2026; the full table is in [`docs/process.md`](docs/process.md)).
 The owner decides scope, the agreed design, the proposal and specs, every ADR, and the merge. The
