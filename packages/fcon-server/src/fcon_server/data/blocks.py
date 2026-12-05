@@ -91,7 +91,8 @@ def _read(data: bytes, columns: list[str] | None = None) -> Any:
     Raises `BlockFormatError` for a block it cannot read.
     """
     try:
-        table = pq.read_table(io.BytesIO(data), columns=columns)
+        # One thread: a block is small, and pyarrow's thread pool can hang a process as it exits (Linux).
+        table = pq.read_table(io.BytesIO(data), columns=columns, use_threads=False)
     except pa.ArrowInvalid as err:
         raise BlockFormatError("the block is not a Parquet file") from err
     found = (table.schema.metadata or {}).get(FORMAT_KEY)
