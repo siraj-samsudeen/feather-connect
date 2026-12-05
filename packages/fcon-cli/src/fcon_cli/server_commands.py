@@ -4,7 +4,7 @@ Each reaches the server `--env` names (`fcon_cli.environments`) through its API
 (`fcon_cli.api_client`), and answers as the project commands do: a report, as text or `--json`
 (`docs/server-commands.md`), exit code 0 when fine and 2 for a problem a person fixes (no address
 or token, a server out of reach, a token refused, not allowed, no reason in a protected
-environment). The rules are the server's; this module asks and prints.
+environment, an answer not of the API's shape). The rules are the server's; this module asks and prints.
 """
 
 import argparse
@@ -16,7 +16,7 @@ from typing import Any, TextIO, cast
 from urllib.parse import quote, urlencode
 from uuid import UUID
 
-from fcon_cli.api_client import call
+from fcon_cli.api_client import call, unexpected_answer
 from fcon_cli.environments import Environment, environment
 from fcon_cli.project.findings import Report, UsedWronglyError
 from fcon_cli.table import print_table
@@ -106,17 +106,25 @@ def retry(env: Environment, report: Report, task_id: UUID, reason: str | None) -
 
 
 def run_command(args: argparse.Namespace, *, cwd: Path, environ: Mapping[str, str], out: TextIO) -> int:
-    """Runs the server command in `args`, prints its report on `out`, and gives its exit code."""
+    """Runs the server command in `args`, prints its report on `out`, and gives its exit code.
+
+    An answer of another shape than the API's (a key missing, a value of the wrong type) is the
+    finding `unexpected-answer`, never a traceback.
+    """
     report = Report(args.command)
     try:
         env = environment(args.env, cwd, environ)
-        match args.command:
-            case "status":
-                status(env, report)
-            case "runs":
-                runs(env, report, args.flow, args.limit)
-            case _:
-                retry(env, report, args.task, args.reason)
+        try:
+            match args.command:
+                case "status":
+                    status(env, report)
+                case "runs":
+                    runs(env, report, args.flow, args.limit)
+                case _:
+                    retry(env, report, args.task, args.reason)
+        except KeyError, TypeError, ValueError:  # an answer of another shape: a key missing, a type or a time wrong
+            report = Report(args.command)  # nothing half-printed from it
+            raise unexpected_answer(env) from None
     except UsedWronglyError as err:
         report.stop(err)
     report.print(out, as_json=args.json)

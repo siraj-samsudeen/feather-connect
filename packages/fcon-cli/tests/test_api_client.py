@@ -10,7 +10,7 @@ import json
 import socket
 import struct
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
 
@@ -273,3 +273,26 @@ def test_the_servers_text_is_cleaned_at_any_depth(fake: FakeServer):
     fake.body = b'{"a": ' + b"[" * 2_000 + b'"x\\u001b"' + b"]" * 2_000 + b"}"
 
     assert "\x1b" not in json.dumps(call(at(fake.server_port), "GET", "/"), ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("command", "body"),
+    [
+        ("status", b'{"flows": [{"name": "shop.orders-sync"}]}'),
+        ("status", b'{"flows": 5}'),
+        ("status", b'{"flows": [{"name": "a", "last_run_state": "failed", "last_run_at": "yesterday"}]}'),
+        ("runs", b'{"runs": [{"id": "1"}]}'),
+        ("runs", b'{"runs": ["a run"]}'),
+    ],
+    ids=["missing-key", "not-a-list", "not-a-time", "run-missing-key", "run-not-an-object"],
+)
+def test_a_command_given_an_answer_of_another_shape_says_it_is_unexpected(
+    fake: FakeServer, fcon: Callable[..., tuple[int, str]], monkeypatch: pytest.MonkeyPatch, command: str, body: bytes
+):
+    monkeypatch.setenv("FCON_ENV_STAGING_URL", f"http://127.0.0.1:{fake.server_port}")
+    monkeypatch.setenv("FCON_ENV_STAGING_TOKEN", TOKEN)
+    fake.body = body
+
+    code, output = fcon(command, "--env", "staging", "--json")
+
+    assert (code, json.loads(output)["findings"][0]["code"]) == (2, "unexpected-answer")
