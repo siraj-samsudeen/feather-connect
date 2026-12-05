@@ -23,23 +23,23 @@
 
 ### Failing packages
 
-- [ ] 2.8 running-work: Given a worker hosts "orders" and "invoices"; the read of "orders" hangs; When the read passes its time limit; Then the read of "orders" is stopped, to be tried again later; a read of "invoices" on the same worker ends done — red → green → commit
-- [ ] 2.9 running-work: Given the read crashes its package every time; When the worker has tried it three times; Then the read is failed, saying its package crashed three times; the worker goes on taking other work — red → green → commit
+- [x] 2.8 running-work: Given a worker hosts "orders" and "invoices"; the read of "orders" hangs; When the read passes its time limit; Then the read of "orders" is stopped, to be tried again later; a read of "invoices" on the same worker ends done — red → green → commit
+- [x] 2.9 running-work: Given the read crashes its package every time; When the worker has tried it three times; Then the read is failed, saying its package crashed three times; the worker goes on taking other work — red → green → commit
 
 ### Stopping
 
-- [ ] 2.10 running-work: Given a worker is part way through a slow read; another read is waiting; When the operator asks the worker to stop; Then the read it was doing ends done; the waiting read is still waiting; the worker is no longer listed — red → green → commit
+- [x] 2.10 running-work: Given a worker is part way through a slow read; another read is waiting; When the operator asks the worker to stop; Then the read it was doing ends done; the waiting read is still waiting; the worker is no longer listed — red → green → commit
 - [ ] 2.11 deployment: When the operator starts the standard setup on one machine; Then the list of workers shows one worker, last heard from moments ago (a `worker` service in `deploy/compose.yaml`) — red → green → commit
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
 - [x] 3.1 The host protocol (design decision 1): messages, the type-tagged values, the line size limit, an unknown message ending the host as crashed, standard error passed on as log lines with a length cap
 - [x] 3.2 The host's environment from an allow-list (decision 2), per operating system
-- [ ] 3.3 The supervisor (decision 3): tasks at once (`FCON_WORKER_TASKS`), renewal every 10 s, a failed renewal retried, the kill at 20 s after the last good renewal giving the task up without a write, the time limit per kind (a read still moving its cursor spends no try), the cancel flag ending the task cancelled after the current block, attempts written through the engine
-- [ ] 3.4 Crashes (decision 4): counted on the task, retry under three, fail at three, cleared by an operator's retry; other tasks of the same host end as retries without a crash
-- [ ] 3.5 The claim filtered by hosted (package, version) pairs and by kind (decision 5); a host started on demand, kept while an unfinished task names it, restarted after a growing pause when it fails to start, shown as failing (R2.18)
+- [x] 3.3 The supervisor (decision 3): tasks at once (`FCON_WORKER_TASKS`), renewal every 10 s, a failed renewal retried, the kill at 20 s after the last good renewal giving the task up without a write, the time limit per kind (a read still moving its cursor spends no try), the cancel flag ending the task cancelled after the current block, attempts written through the engine
+- [x] 3.4 Crashes (decision 4): counted on the task, retry under three, fail at three, cleared by an operator's retry; other tasks of the same host end as retries without a crash
+- [x] 3.5 The claim filtered by hosted (package, version) pairs and by kind (decision 5); a host started on demand, kept while an unfinished task names it, restarted after a growing pause when it fails to start, shown as failing (R2.18)
 - [ ] 3.6 Heartbeats (decision 6): every 10 s by the database's clock, the hosts' states, `stopped_at` on a clean stop, old rows removed at a worker's start; the listing's "gone" and "no worker hosts" in the service the workers page will call
-- [ ] 3.7 Fenced read blocks (decision 7): `Read.add_block`'s fence, a zombie's block rolled back (two connections), the read's counts on the task in `finish`'s transaction
+- [x] 3.7 Fenced read blocks (decision 7): `Read.add_block`'s fence, a zombie's block rolled back (two connections), the read's counts on the task in `finish`'s transaction
 - [ ] 3.8 Logs under `fcon.worker` naming tenant, worker, task, run and package version, never a token (tested)
 - [ ] 3.9 Docs: `docs/architecture.md` (workers and hosts), `docs/deploy.md` (the worker service; no secret key in a readable file), `docs/runbook.md` (a worker gone, a version no worker hosts, a host failing), ADR 0031
 - [ ] 3.10 `openspec validate engine-workers --type change --strict` before archive
