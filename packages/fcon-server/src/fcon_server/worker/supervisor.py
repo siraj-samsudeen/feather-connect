@@ -10,18 +10,18 @@ is running end, stops its hosts, and marks its row stopped.
 
 import logging
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from functools import partial
 from importlib.metadata import version
+from uuid import UUID
 
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import Settings, default_settings
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
-from fcon_server.worker.heartbeats import Hosted, HostState, beat, start_worker, stop_worker
-from fcon_server.worker.hosts import HostedCode
+from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
+from fcon_server.worker.hosts import Host, HostedCode
 from fcon_server.worker.pool import HostPool
 from fcon_server.worker.reads import RunningTask, package_of, run_read
 from fcon_server.worker.renewal import Renewal
@@ -47,59 +47,100 @@ class WorkerSettings:
     engine: Settings = field(default_factory=default_settings)
 
 
-def _beat_until(
-    beat_now: Callable[[Mapping[Hosted, HostState]], None],
-    states: Callable[[], Mapping[Hosted, HostState]],
-    stop: threading.Event,
-    beat_every_s: float,
-) -> None:
-    """Marks the worker as heard from, with its hosts' `states`, every `beat_every_s` until `stop` is set.
+@dataclass(frozen=True)
+class _Worker:
+    """What a worker's threads share: the store, the worker's context and id, its hosts and its settings.
+
+    `names` is what each of its log lines names it by: its tenant and its id (engine-workers, task 3.8).
+    """
+
+    store: Store
+    context: Context
+    id: UUID
+    hosts: HostPool
+    settings: WorkerSettings
+
+    @property
+    def names(self) -> str:
+        """The worker's tenant and id, as its log lines name it."""
+        return f"tenant={self.context.tenant_id} worker={self.id}"
+
+
+def _task_names(worker: _Worker, claimed: ClaimedTask, hosted: Hosted) -> str:
+    """What a task's log lines name it by: its tenant, worker, task, run and package version; never its claim token."""
+    return (
+        f"tenant={claimed.tenant_id} worker={worker.id} task={claimed.id} run={claimed.run_id}"
+        f" package={hosted.package} version={hosted.version}"
+    )
+
+
+def _beat_until(worker: _Worker, stop: threading.Event) -> None:
+    """Marks the worker as heard from, with its hosts' states, every beat until `stop` is set.
 
     The heartbeat thread's work. A beat that fails (the database out of reach) is logged and
     tried again at the next one, so a worker that is running is not shown as gone once the
     database is back.
     """
-    while not stop.wait(beat_every_s):
+    every_s = worker.settings.beat_every_s
+    while not stop.wait(every_s):
         try:
-            beat_now(states())
+            beat(worker.store, worker.context, worker.id, worker.hosts.states())
         except StoreError as err:
-            log.warning("a heartbeat failed, tried again in %.0f s: %s", beat_every_s, err)
+            log.warning("a heartbeat failed, tried again in %.0f s: %s: %s", every_s, worker.names, err)
 
 
-def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: WorkerSettings) -> None:
+def _killer(host: Host, names: str, why: str, then: Callable[[], None]) -> Callable[[], None]:
+    """What kills the task's host from another thread, saying why in the log, once `then` has noted it."""
+
+    def kill() -> None:
+        """Notes why (`then`), logs it, and kills the host."""
+        then()
+        log.warning("host killed: %s: %s", names, why)
+        host.kill()
+
+    return kill
+
+
+def _run_task(worker: _Worker, claimed: ClaimedTask) -> None:
     """A task thread's work: runs the claimed read with a host of its version from the pool, its lease renewed.
 
     A lost lease (a renewal or a block finding the claim someone else's) gives the task up: its
     host is killed and nothing more is written; the sweeper returns it. Past the read's time
     limit its host is killed, and the read tried again.
     """
-    task_context = replace(context, tenant_id=claimed.tenant_id)
-    hosted = Hosted(package_of(store, task_context, claimed), claimed.package_version)
-    host = hosts.take(hosted)
-    task = RunningTask(claimed, settings.engine)
-    renewal = Renewal(store, task_context, task, host.kill)
-    time_limit = threading.Timer(settings.read_time_limit_s, lambda: (task.over_time.set(), host.kill()))
+    task_context = replace(worker.context, tenant_id=claimed.tenant_id)
+    hosted = Hosted(package_of(worker.store, task_context, claimed), claimed.package_version)
+    names = _task_names(worker, claimed, hosted)
+    log.info("task claimed: %s, attempt %d", names, claimed.claim_count)
+    host = worker.hosts.take(hosted, names)
+    task = RunningTask(claimed, worker.settings.engine, names=names)
+    lease_lost = _killer(host, names, "its lease is lost; the sweeper returns the task", lambda: None)
+    renewal = Renewal(worker.store, task_context, task, lease_lost)
+    timed_out = _killer(host, names, "the task timed out, over its time limit", task.over_time.set)
+    time_limit = threading.Timer(worker.settings.read_time_limit_s, timed_out)
     renewal.start()
     time_limit.start()
     try:
-        run_read(store, task_context, task, host)
+        run_read(worker.store, task_context, task, host)
     except StoreError as err:
-        log.warning("task %s: given up: %s", claimed.id, err)
+        log.warning("task given up: %s: %s", names, err)
     finally:
         time_limit.cancel()
         renewal.finish()
-        hosts.give_back(hosted, host)
+        worker.hosts.give_back(hosted, host)
 
 
-def _claimed(store: Store, context: Context, ready: tuple[Hosted, ...], settings: Settings) -> ClaimedTask | None:
+def _claimed(worker: _Worker) -> ClaimedTask | None:
     """The next read task of a version ready for work, claimed; None when there is none, or the database is out of reach."""
+    ready = worker.hosts.ready()
     if not ready:
         return None
     try:
-        with store.transaction(context) as tx:
-            return claim(tx, settings, hosted=[(each.package, each.version) for each in ready], kinds=["read"])
+        with worker.store.transaction(worker.context) as tx:
+            hosted = [(each.package, each.version) for each in ready]
+            return claim(tx, worker.settings.engine, hosted=hosted, kinds=["read"])
     except StoreError as err:
-        log.warning("a claim failed, tried again in %.1f s: %s", STOP_CHECK_S, err)
+        log.warning("a claim failed, tried again in %.1f s: %s: %s", STOP_CHECK_S, worker.names, err)
         return None
 
 
@@ -114,31 +155,27 @@ def run_worker(
 
     Once stopped, its row says so, and the list of workers leaves it out.
     """
-    worker_id = start_worker(store, context, CODE_VERSION, tuple(each.hosted for each in code))
-    code_of = {each.hosted: each for each in code}
-    hosts = HostPool(code_of, settings.tasks_at_once)
-    heartbeat = threading.Thread(
-        target=_beat_until,
-        args=(partial(beat, store, context, worker_id), hosts.states, stop, settings.beat_every_s),
-        name="fcon-heartbeat",
-        daemon=True,
-    )
+    hosted = tuple(each.hosted for each in code)
+    worker_id = start_worker(store, context, CODE_VERSION, hosted)
+    hosts = HostPool({each.hosted: each for each in code}, settings.tasks_at_once)
+    worker = _Worker(store, context, worker_id, hosts, settings)
+    log.info("worker started: %s, hosting %s", worker.names, ", ".join(f"{e.package} {e.version}" for e in hosted))
+    heartbeat = threading.Thread(target=_beat_until, args=(worker, stop), name="fcon-heartbeat", daemon=True)
     heartbeat.start()
     running: list[threading.Thread] = []
     while not stop.is_set():
         running = [each for each in running if each.is_alive()]
-        is_full = len(running) >= settings.tasks_at_once
-        claimed = None if is_full else _claimed(store, context, hosts.ready(), settings.engine)
+        claimed = None if len(running) >= settings.tasks_at_once else _claimed(worker)
         if claimed is None:
             stop.wait(STOP_CHECK_S)
             continue
-        task = threading.Thread(
-            target=_run_task, args=(store, context, claimed, hosts, settings), name=f"fcon-task-{claimed.id}"
-        )
+        task = threading.Thread(target=_run_task, args=(worker, claimed), name=f"fcon-task-{claimed.id}")
         task.start()
         running.append(task)
+    log.info("worker stopping: %s, letting %d running tasks end", worker.names, len(running))
     for each in running:
         each.join()
     hosts.stop_all()
     heartbeat.join()
     stop_worker(store, context, worker_id)
+    log.info("worker stopped: %s", worker.names)

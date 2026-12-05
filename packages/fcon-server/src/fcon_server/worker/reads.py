@@ -143,7 +143,8 @@ class RunningTask:
 
     `given_up` is set when its renewal gave it up (its lease lost), `over_time` when it ran past
     its kind's time limit; either is set before the host is killed. `cancel_asked` is set when a
-    renewal gives back the task's cancel flag.
+    renewal gives back the task's cancel flag. `names` is what its log lines name it by: its
+    tenant, worker, task, run and package version (never its claim token).
     """
 
     claimed: ClaimedTask
@@ -151,6 +152,7 @@ class RunningTask:
     given_up: threading.Event = field(default_factory=threading.Event)
     over_time: threading.Event = field(default_factory=threading.Event)
     cancel_asked: threading.Event = field(default_factory=threading.Event)
+    names: str = ""
 
     def fence(self, tx: Transaction) -> None:
         """Renews the task's lease with its token inside a block's transaction: a lost claim rolls the block back."""
@@ -168,10 +170,11 @@ def _answers_into(read: Read, host: Host, task: RunningTask) -> protocol.Done | 
         if isinstance(answer, protocol.Block):
             read.add_block(answer.records, answer.cursor, answer.position, fence=task.fence)
             if task.cancel_asked.is_set():
+                log.info("host killed: %s: the task's cancel was asked for, ending it after this block", task.names)
                 host.kill()
                 return _Cancelled()
         elif isinstance(answer, protocol.Log):
-            log.info("task %s: %s", task.claimed.id, answer.message)
+            log.info("package log: %s: %s", task.names, answer.message)
         elif isinstance(answer, protocol.Done | protocol.Error):
             return answer
         else:
@@ -197,13 +200,17 @@ def _answer(read: Read, host: Host, task: RunningTask) -> _Ending | None:
         if task.over_time.is_set():
             return _OverTime(moved=read.counts().records_read > 0)
         if host.has_not_started():
+            log.warning("host failed to start: %s: its package's code could not be loaded", task.names)
             return _NotStarted()
-        log.warning("task %s: its package's host crashed: %s", task.claimed.id, err or "it ended")
+        log.warning("host crashed: %s: %s", task.names, err or "it ended")
         return _Crashed()
 
 
 def _end(store: Store, context: Context, task: RunningTask, read: Read | None, ending: _Ending) -> None:
-    """Ends the task as the read ended: done with its counts; else its read cleaned up, then tried again or failed."""
+    """Ends the task as the read ended: done with its counts; else its read cleaned up, then tried again or failed.
+
+    Logs the task's new state: done, queued (to be tried again), failed or cancelled.
+    """
     if read is not None and not isinstance(ending, protocol.Done):
         read.clean_up()
     with store.transaction(context) as tx:
@@ -211,18 +218,22 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read | None, e
             case protocol.Done():
                 assert read is not None  # noqa: S101 - only a read that was started is done
                 finish_read(tx, task.claimed, read.counts())
+                state = "done"
             case _Crashed():
-                end_crashed(tx, task.claimed, task.settings)
+                state = end_crashed(tx, task.claimed, task.settings)
             case _Cancelled():
                 finish_cancelled(tx, task.claimed)
+                state = "cancelled"
             case _NotStarted():  # never ran: no try spent, no crash counted
-                retry(tx, task.claimed, task.settings, PassingError(NOT_STARTED, spends_try=False))
+                state = retry(tx, task.claimed, task.settings, PassingError(NOT_STARTED, spends_try=False))
             case _OverTime(moved=moved):
-                retry(tx, task.claimed, task.settings, PassingError(OVER_TIME, spends_try=not moved))
+                state = retry(tx, task.claimed, task.settings, PassingError(OVER_TIME, spends_try=not moved))
             case protocol.Error(error_class="passing"):
-                retry(tx, task.claimed, task.settings, PassingError(ending.message))
+                state = retry(tx, task.claimed, task.settings, PassingError(ending.message))
             case _:  # a lasting error
                 fail(tx, task.claimed, LastingError(ending.message))
+                state = "failed"
+    log.info("task ended %s: %s", state, task.names)
 
 
 def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> None:

@@ -12,6 +12,7 @@ pause that doubles at each failure in a row, from `FIRST_PAUSE_S` up to `LONGEST
 the next task of it starts a host again. A host of it that answers ends the failures.
 """
 
+import logging
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -19,6 +20,8 @@ from collections.abc import Callable, Mapping
 from fcon_server.worker.heartbeats import Hosted, HostState
 from fcon_server.worker.hosts import Host, HostedCode, start_host
 from fcon_server.worker.protocol import NOT_STARTED
+
+log = logging.getLogger("fcon.worker")
 
 FIRST_PAUSE_S = 5.0  # after a version's host first fails to start; doubled at each failure in a row
 LONGEST_PAUSE_S = 300.0
@@ -44,8 +47,11 @@ class HostPool:
         self._starting = 0  # hosts being started, outside the lock, counted in the pool's size
         self._lock = threading.Lock()
 
-    def take(self, hosted: Hosted) -> Host:
-        """A host of the version for one task: an idle one when there is one, else a new one."""
+    def take(self, hosted: Hosted, names: str = "") -> Host:
+        """A host of the version for one task: an idle one when there is one, else a new one.
+
+        Starting a host is logged, naming the task by `names`: a restart once its version failed to start.
+        """
         with self._lock:
             if self._idle.get(hosted):
                 host = self._idle[hosted].pop()
@@ -53,8 +59,14 @@ class HostPool:
                 return host
             to_stop = self._room_for_one()
             self._starting += 1
+            failures = self._failures.get(hosted, 0)
         if to_stop is not None:
+            log.info("host stopped: %s: an idle host of another version, to make room", names)
             to_stop.stop()
+        if failures:
+            log.info("host restarted: %s: after %d failures to start", names, failures)
+        else:
+            log.info("host started: %s", names)
         try:
             host = start_host(self._code_of[hosted])
         finally:

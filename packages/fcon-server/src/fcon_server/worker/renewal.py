@@ -54,7 +54,7 @@ class Renewal:
         """The renewal thread's work: keeps the lease until finished, else gives the task up."""
         if self._kept_until_finished():
             return
-        log.warning("task %s: given up, its lease is lost; the sweeper returns it", self._claimed.id)
+        log.warning("lease lost: %s: the task is given up; the sweeper returns it", self._task.names)
         self._task.given_up.set()
         self._give_up()
 
@@ -71,7 +71,7 @@ class Renewal:
             except LeaseLostError:
                 return False
             except StoreError as err:
-                log.warning("task %s: a lease renewal failed, tried again at the next: %s", self._claimed.id, err)
+                log.warning("a lease renewal failed, tried again at the next: %s: %s", self._task.names, err)
             if time.monotonic() - last_good >= margin_s:
                 return False
         return True

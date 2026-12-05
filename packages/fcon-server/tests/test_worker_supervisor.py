@@ -268,7 +268,7 @@ def test_a_task_whose_claim_is_lost_mid_read_is_given_up_without_a_write(
     with worker_running(store, tenant, code):
         assert wait_for(lambda: task_state(store, tenant, read) == "claimed")
         force_task(tenant, read, claim_token=new_id())  # another worker claimed it since
-        assert wait_for(lambda: f"task {read}: given up" in caplog.text)
+        assert wait_for(lambda: any(f"task={read}" in line and "given up" in line for line in caplog.messages))
 
     assert task_state(store, tenant, read) == "claimed"
 
