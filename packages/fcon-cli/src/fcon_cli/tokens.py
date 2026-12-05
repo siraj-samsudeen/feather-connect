@@ -1,8 +1,9 @@
 """The `fcon tokens` commands: `add`, `list` and `revoke` (server-commands, design decision 1; ADR 0032).
 
 An administrator runs them on the server's machine, like `fcon users`: on the database the
-settings name, as `system:fcon-tokens` in the request's tenant. `add` prints the token once; `list`
-never shows one. Every refusal is a problem through the error helper.
+settings name, as `system:fcon-tokens` in the request's tenant. `add` makes a token for one active
+user and prints it once; `list` shows each token's user, never a token. Every refusal is a problem
+through the error helper.
 """
 
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ from fcon_cli.problems import ProblemError
 from fcon_cli.services import cli_caller, open_store
 from fcon_cli.settings import DatabaseSettings
 from fcon_cli.table import print_table
+from fcon_server.users.managing import NoSuchUserError
 from fcon_server.users.rights import Caller, Role
 from fcon_server.users.tokens import (
     ExpiryOutOfRangeError,
@@ -20,13 +22,14 @@ from fcon_server.users.tokens import (
     NoSuchTokenError,
     TokenNameNotAllowedError,
     TokenNameTakenError,
+    UserDisabledError,
     list_tokens,
     make_token,
     revoke_token,
 )
 
 ACTOR = "system:fcon-tokens"
-HEADINGS = ("NAME", "ROLE", "PERSONAL DATA", "STATE", "EXPIRES")
+HEADINGS = ("NAME", "USER", "ROLE", "PERSONAL DATA", "STATE", "EXPIRES")
 TOKEN_ROLES = (Role.VIEWER, Role.OPERATOR, Role.DEVELOPER)  # never the administrator's (design decision 1)
 
 
@@ -43,7 +46,8 @@ def _when(moment: datetime) -> str:
 def add(settings: DatabaseSettings, new: NewToken, out: TextIO) -> None:
     """Make the token `new` and print, on `out`, what was made and the token itself, this once.
 
-    Raises ProblemError for a name not allowed or taken, or an expiry out of range.
+    Raises ProblemError for a name not allowed or taken, an expiry out of range, or a user no one
+    has or disabled.
     """
     store = open_store(settings)
     try:
@@ -52,6 +56,10 @@ def add(settings: DatabaseSettings, new: NewToken, out: TextIO) -> None:
         raise ProblemError(problems.token_refused(str(err))) from None
     except TokenNameTakenError as err:
         raise ProblemError(problems.token_name_taken(err.name)) from None
+    except NoSuchUserError as err:
+        raise ProblemError(problems.no_such_user(err.name)) from None
+    except UserDisabledError as err:
+        raise ProblemError(problems.token_user_disabled(err.name)) from None
     article = "an" if made.role.value[0] in "aeiou" else "a"
     print(f"made the token {made.name}, {article} {made.role}'s, until {_when(made.expires_at)}.", file=out)
     print(made.token, file=out)
@@ -59,13 +67,20 @@ def add(settings: DatabaseSettings, new: NewToken, out: TextIO) -> None:
 
 
 def show_list(settings: DatabaseSettings, out: TextIO) -> None:
-    """Print on `out` the tokens as a table of name, role, personal data, state and expiry; never a token."""
+    """Print on `out` the tokens as a table of name, user, role, personal data, state and expiry; never a token."""
     listed = list_tokens(open_store(settings), _caller())
     if not listed:
         print("no tokens yet.", file=out)
         return
     rows = [
-        (each.name, each.role.value, "yes" if each.may_see_personal_data else "no", each.state, _when(each.expires_at))
+        (
+            each.name,
+            each.user or "-",
+            each.role.value,
+            "yes" if each.may_see_personal_data else "no",
+            each.state,
+            _when(each.expires_at),
+        )
         for each in listed
     ]
     print_table([HEADINGS, *rows], out)

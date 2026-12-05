@@ -2,7 +2,8 @@
 
 Run like `fcon users`, on the database the settings name, as `system:fcon-tokens` in the tenant
 `default`; the token is printed once, by `add`, and never by `list`. Every refusal goes through
-the error helper, exit code 2.
+the error helper, exit code 2. A token belongs to a user (design decision 1): each test's database
+has the user "build-bot".
 """
 
 import re
@@ -27,7 +28,22 @@ def database(empty_database_url: str, monkeypatch: pytest.MonkeyPatch, tmp_path:
     upgrade(empty_database_url, SystemClock())
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FCON_DATABASE_URL", empty_database_url)
+    add_a_user(empty_database_url, "build-bot")
     yield empty_database_url
+
+
+def add_a_user(database: str, name: str, state: str = "active") -> None:
+    """Adds a developer named `name` to the tenant `default`, straight into the table: no password is typed."""
+    with psycopg.connect(database) as connection:
+        connection.execute(
+            """
+            INSERT INTO fcon.user (tenant_id, id, name, role, state, password_hash, must_choose_password,
+                created_at, created_by, updated_at, updated_by, row_version)
+            VALUES ('default', gen_random_uuid(), %s, 'developer', %s, 'never used', true,
+                now(), 'system:test', now(), 'system:test', 1)
+            """,
+            [name, state],
+        )
 
 
 def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
@@ -37,19 +53,19 @@ def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
 
 
 def test_add_prints_the_token_once(database: str, capsys: pytest.CaptureFixture[str]):
-    code, out, _ = run(capsys, "add", "ci", "--role", "developer")
+    code, out, _ = run(capsys, "add", "ci", "--user", "build-bot", "--role", "developer")
 
     assert (code, len(TOKEN.findall(out))) == (0, 1)
 
 
 def test_add_says_what_was_made(database: str, capsys: pytest.CaptureFixture[str]):
-    _, out, _ = run(capsys, "add", "ci", "--role", "operator", "--expires-in-days", "7")
+    _, out, _ = run(capsys, "add", "ci", "--user", "build-bot", "--role", "operator", "--expires-in-days", "7")
 
     assert out.splitlines()[0].startswith("made the token ci, an operator's, until ")
 
 
 def test_the_token_is_made_by_the_tokens_command(database: str, capsys: pytest.CaptureFixture[str]):
-    run(capsys, "add", "ci", "--role", "developer", "--personal-data")
+    run(capsys, "add", "ci", "--user", "build-bot", "--role", "developer", "--personal-data")
 
     with psycopg.connect(database) as connection:
         made = connection.execute(
@@ -59,21 +75,47 @@ def test_the_token_is_made_by_the_tokens_command(database: str, capsys: pytest.C
 
 
 def test_add_needs_a_role(database: str, capsys: pytest.CaptureFixture[str]):
-    code, _, err = run(capsys, "add", "ci")
+    code, _, err = run(capsys, "add", "ci", "--user", "build-bot")
 
     assert (code, "--role" in err) == (2, True)
 
 
+def test_add_needs_a_user(database: str, capsys: pytest.CaptureFixture[str]):
+    code, _, err = run(capsys, "add", "ci", "--role", "viewer")
+
+    assert (code, "--user" in err) == (2, True)
+
+
+def test_a_user_no_one_has_is_refused(database: str, capsys: pytest.CaptureFixture[str]):
+    code, _, err = run(capsys, "add", "ci", "--user", "nobody", "--role", "viewer")
+
+    assert (code, err.splitlines()) == (2, ["error: no user is named nobody.", "  See who there is: fcon users list"])
+
+
+def test_a_disabled_user_is_refused(database: str, capsys: pytest.CaptureFixture[str]):
+    add_a_user(database, "old-bot", state="disabled")
+
+    code, _, err = run(capsys, "add", "ci", "--user", "old-bot", "--role", "viewer")
+
+    assert (code, err.splitlines()) == (
+        2,
+        [
+            "error: the user old-bot is disabled.",
+            "  Enable them first, fcon users enable old-bot, or name another user.",
+        ],
+    )
+
+
 def test_an_administrators_token_is_not_offered(database: str, capsys: pytest.CaptureFixture[str]):
-    code, _, err = run(capsys, "add", "ci", "--role", "administrator")
+    code, _, err = run(capsys, "add", "ci", "--user", "build-bot", "--role", "administrator")
 
     assert (code, "invalid choice" in err) == (2, True)
 
 
 def test_a_name_taken_is_refused(database: str, capsys: pytest.CaptureFixture[str]):
-    run(capsys, "add", "ci", "--role", "viewer")
+    run(capsys, "add", "ci", "--user", "build-bot", "--role", "viewer")
 
-    code, _, err = run(capsys, "add", "ci", "--role", "viewer")
+    code, _, err = run(capsys, "add", "ci", "--user", "build-bot", "--role", "viewer")
 
     assert (code, err.splitlines()) == (
         2,
@@ -82,20 +124,20 @@ def test_a_name_taken_is_refused(database: str, capsys: pytest.CaptureFixture[st
 
 
 def test_a_name_not_allowed_is_refused(database: str, capsys: pytest.CaptureFixture[str]):
-    code, _, err = run(capsys, "add", "CI", "--role", "viewer")
+    code, _, err = run(capsys, "add", "CI", "--user", "build-bot", "--role", "viewer")
 
     assert (code, err.splitlines()[0]) == (2, "error: 'CI' cannot name a token.")
 
 
 def test_an_expiry_beyond_a_year_is_refused(database: str, capsys: pytest.CaptureFixture[str]):
-    code, _, err = run(capsys, "add", "ci", "--role", "viewer", "--expires-in-days", "400")
+    code, _, err = run(capsys, "add", "ci", "--user", "build-bot", "--role", "viewer", "--expires-in-days", "400")
 
     assert (code, err.splitlines()[0]) == (2, "error: a token lasts from 1 to 365 days, not 400.")
 
 
 def test_the_list_never_shows_a_token(database: str, capsys: pytest.CaptureFixture[str]):
-    run(capsys, "add", "ci", "--role", "developer", "--personal-data")
-    run(capsys, "add", "dash", "--role", "viewer")
+    run(capsys, "add", "ci", "--user", "build-bot", "--role", "developer", "--personal-data")
+    run(capsys, "add", "dash", "--user", "build-bot", "--role", "viewer")
     run(capsys, "revoke", "dash")
 
     code, out, _ = run(capsys, "list")
@@ -104,9 +146,9 @@ def test_the_list_never_shows_a_token(database: str, capsys: pytest.CaptureFixtu
     assert (code, lines) == (
         0,
         [
-            "NAME  ROLE       PERSONAL DATA  STATE    EXPIRES",
-            "ci    developer  yes            active   <time>",
-            "dash  viewer     no             revoked  <time>",
+            "NAME  USER       ROLE       PERSONAL DATA  STATE    EXPIRES",
+            "ci    build-bot  developer  yes            active   <time>",
+            "dash  build-bot  viewer     no             revoked  <time>",
         ],
     )
 
@@ -118,7 +160,7 @@ def test_an_empty_list_says_so(database: str, capsys: pytest.CaptureFixture[str]
 
 
 def test_revoke_says_so(database: str, capsys: pytest.CaptureFixture[str]):
-    run(capsys, "add", "ci", "--role", "viewer")
+    run(capsys, "add", "ci", "--user", "build-bot", "--role", "viewer")
 
     code, out, _ = run(capsys, "revoke", "ci")
 
@@ -126,7 +168,7 @@ def test_revoke_says_so(database: str, capsys: pytest.CaptureFixture[str]):
 
 
 def test_revoking_twice_says_it_was_already(database: str, capsys: pytest.CaptureFixture[str]):
-    run(capsys, "add", "ci", "--role", "viewer")
+    run(capsys, "add", "ci", "--user", "build-bot", "--role", "viewer")
     run(capsys, "revoke", "ci")
 
     _, out, _ = run(capsys, "revoke", "ci")

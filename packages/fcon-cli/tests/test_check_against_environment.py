@@ -18,9 +18,8 @@ import pytest
 from fcon_server.store.context import Context
 from fcon_server.store.tables import CATALOG_ENTRY, OPERATOR_SETTING, PACKAGE_VERSION
 from fcon_server.store.transaction import Store
-from fcon_server.users.rights import Caller, Role
+from fcon_server.users.rights import Role
 from fcon_server.users.tenant import request_tenant
-from fcon_server.users.tokens import NewToken, make_token
 
 pytestmark = pytest.mark.database
 
@@ -60,12 +59,10 @@ def package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fcon: Fcon) -> str:
 
 
 @pytest.fixture
-def staging(serve: Serve, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+def staging(serve: Serve, make_token: Callable[..., str], monkeypatch: pytest.MonkeyPatch) -> None:
     """The environment "staging", and a developer's token for it."""
     monkeypatch.setenv("FCON_ENV_STAGING_URL", serve())
-    administrator = Caller(DEFAULT, Role.ADMINISTRATOR)
-    token = make_token(store, administrator, NewToken(f"test-{secrets.token_hex(4)}", Role.DEVELOPER)).token
-    monkeypatch.setenv("FCON_ENV_STAGING_TOKEN", token)
+    monkeypatch.setenv("FCON_ENV_STAGING_TOKEN", make_token(Role.DEVELOPER))
 
 
 def declared(store: Store, package: str, name: str) -> UUID:

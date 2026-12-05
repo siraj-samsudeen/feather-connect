@@ -5,8 +5,13 @@ API as `Authorization: Bearer <token>`. A token is `fcon_` and 43 URL-safe chara
 bytes), shown once; `fcon.api_token` keeps only its SHA-256, a secret column the audit log never
 shows. A token has a name unique in its tenant, a role (viewer, operator or developer: never the
 administrator's), the right to see personal data or not, and an expiry, 90 days unless told, at
-most 365. Making and revoking are store writes, so both are audited. The API's check
-(`token_caller`) reads the row fresh on each request, within the request's tenant only.
+most 365. Making and revoking are store writes, so both are audited.
+
+A token belongs to an active user of its tenant and never acts above it (design decision 1, the
+owner's answer A on #57): the API's check (`token_caller`) reads the token and its user together,
+fresh on each request, within the request's tenant only. The token acts with the lower of its own
+role and the user's role now; it may see personal data only when both it and its user may; a
+disabled user's token, or one with no user, is refused like an unknown one.
 """
 
 import hashlib
@@ -20,7 +25,10 @@ from fcon_server.store.context import Context
 from fcon_server.store.errors import AlreadyExistsError
 from fcon_server.store.tables import API_TOKEN
 from fcon_server.store.transaction import Store
+from fcon_server.users.accounts import ACTIVE as USER_ACTIVE
+from fcon_server.users.managing import NoSuchUserError
 from fcon_server.users.rights import Action, Caller, Role, require
+from fcon_server.users.rules import normal_name
 
 PREFIX = "fcon_"
 RANDOM_BYTES = 32  # 43 URL-safe characters: a 256-bit token can't be guessed (design decision 1)
@@ -33,9 +41,10 @@ ACTIVE, REVOKED, EXPIRED = "active", "revoked", "expired"
 
 @dataclass(frozen=True)
 class NewToken:
-    """A token to make: its name, its role, whether it may see personal data, and how many days it lasts."""
+    """A token to make: its name, the user it belongs to, its role, its personal-data grant, and how many days it lasts."""
 
     name: str
+    user: str
     role: Role
     may_see_personal_data: bool = False
     expires_in_days: int = DAYS
@@ -53,9 +62,10 @@ class MadeToken:
 
 @dataclass(frozen=True)
 class ListedToken:
-    """A token as the list shows it, never the token itself: `state` is active, revoked or expired."""
+    """A token as the list shows it, never the token itself: `user` is None for one made before tokens had users."""
 
     name: str
+    user: str | None
     role: Role
     may_see_personal_data: bool
     expires_at: datetime
@@ -93,6 +103,14 @@ class ExpiryOutOfRangeError(Exception):
         self.days = days
 
 
+class UserDisabledError(Exception):
+    """The user a token would belong to is disabled: their tokens would be refused anyway."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"the user {name} is disabled")
+        self.name = name
+
+
 class NoSuchTokenError(Exception):
     """No token of the tenant has the name."""
 
@@ -119,19 +137,27 @@ def _refuse_new(new: NewToken) -> None:
 def make_token(store: Store, caller: Caller, new: NewToken) -> MadeToken:
     """Makes a token for an administrator, and gives it, with the token shown only this once.
 
-    Raises `TokenNameNotAllowedError`, `RoleNotAllowedError`, `ExpiryOutOfRangeError`, or
-    `TokenNameTakenError` when another token of the tenant has the name.
+    Raises `TokenNameNotAllowedError`, `RoleNotAllowedError`, `ExpiryOutOfRangeError`,
+    `NoSuchUserError` or `UserDisabledError` for the user, or `TokenNameTakenError` when another
+    token of the tenant has the name.
     """
     require(store, caller, Action.MANAGE_TOKENS)
     _refuse_new(new)
+    user_name = normal_name(new.user)
     token = PREFIX + secrets.token_urlsafe(RANDOM_BYTES)
     try:
         with store.transaction(caller.context) as tx:
+            user = tx.fetch_one(_User, _USER, {"name": user_name})
+            if user is None:
+                raise NoSuchUserError(user_name)
+            if user.state != USER_ACTIVE:
+                raise UserDisabledError(user_name)
             expires_at = tx.now() + timedelta(days=new.expires_in_days)
             tx.insert(
                 API_TOKEN,
                 {
                     "name": new.name,
+                    "user_id": user.id,
                     "role": new.role.value,
                     "is_personal_data_allowed": new.may_see_personal_data,
                     "token_hash": _hash(token),
@@ -141,6 +167,17 @@ def make_token(store: Store, caller: Caller, new: NewToken) -> MadeToken:
     except AlreadyExistsError:
         raise TokenNameTakenError(new.name) from None
     return MadeToken(new.name, new.role, expires_at, token)
+
+
+@dataclass(frozen=True)
+class _User:
+    """The user a new token is to belong to, as `make_token` reads them."""
+
+    id: UUID
+    state: str
+
+
+_USER = "SELECT id, state FROM fcon.user WHERE tenant_id = %(tenant_id)s AND name = %(name)s"
 
 
 @dataclass(frozen=True)
@@ -163,25 +200,70 @@ class _Token:
 
 
 _COLUMNS = "SELECT id, name, role, is_personal_data_allowed, expires_at, revoked_at, row_version FROM fcon.api_token"
-_BY_HASH = _COLUMNS + " WHERE tenant_id = %(tenant_id)s AND token_hash = %(token_hash)s"
 _BY_NAME = _COLUMNS + " WHERE tenant_id = %(tenant_id)s AND name = %(name)s FOR UPDATE"
-_ALL = _COLUMNS + ' WHERE tenant_id = %(tenant_id)s ORDER BY name COLLATE "und-x-icu"'
+
+
+@dataclass(frozen=True)
+class _Presented:
+    """A presented token's row read with its user's: a token with no user is never found."""
+
+    id: UUID
+    role: str
+    is_personal_data_allowed: bool
+    expires_at: datetime
+    revoked_at: datetime | None
+    user_role: str
+    user_state: str
+    is_personal_data_reader: bool
+
+    def caller(self, context: Context, now: datetime) -> Caller | None:
+        """The caller the token acts as at `now`: the lower role and both grants; None unless both are live."""
+        if self.revoked_at is not None or self.expires_at <= now or self.user_state != USER_ACTIVE:
+            return None
+        role = min(Role(self.role), Role(self.user_role), key=lambda each: each.rank)
+        may_see = self.is_personal_data_allowed and self.is_personal_data_reader
+        return Caller(replace(context, actor=f"token:{self.id}"), role, may_see)
+
+
+_BY_HASH = """
+    SELECT t.id, t.role, t.is_personal_data_allowed, t.expires_at, t.revoked_at,
+        u.role AS user_role, u.state AS user_state, u.is_personal_data_reader
+    FROM fcon.api_token t
+    JOIN fcon.user u ON u.tenant_id = t.tenant_id AND u.id = t.user_id
+    WHERE t.tenant_id = %(tenant_id)s AND u.tenant_id = %(tenant_id)s AND t.token_hash = %(token_hash)s
+"""
+
+
+@dataclass(frozen=True)
+class _Listed(_Token):
+    """A token's row as the list reads it, with its user's name."""
+
+    user_name: str | None
+
+
+_ALL = """
+    SELECT t.id, t.name, t.role, t.is_personal_data_allowed, t.expires_at, t.revoked_at, t.row_version,
+        u.name AS user_name
+    FROM fcon.api_token t
+    LEFT JOIN fcon.user u ON u.tenant_id = %(tenant_id)s AND u.id = t.user_id
+    WHERE t.tenant_id = %(tenant_id)s
+    ORDER BY t.name COLLATE "und-x-icu"
+"""
 
 
 def token_caller(store: Store, context: Context, token: str) -> Caller | None:
-    """The caller a live token of the context's tenant acts as, or None for an unknown, revoked or expired one.
+    """The caller a live token of the context's tenant acts as, or None for one not valid.
 
-    The caller is the context as `token:<id>`, with the token's role and grant, read now. Text
-    that is not a token's form is never looked up.
+    Not valid: unknown, revoked, expired, with no user, or its user disabled. The caller is the
+    context as `token:<id>`, with the lower of the token's and its user's role and both their
+    grants, read now. Text that is not a token's form is never looked up.
     """
     if not token.startswith(PREFIX) or len(token) > LONGEST:
         return None
     with store.transaction(context) as tx:
-        found = tx.fetch_one(_Token, _BY_HASH, {"token_hash": _hash(token)})
+        found = tx.fetch_one(_Presented, _BY_HASH, {"token_hash": _hash(token)})
         now = tx.now()
-    if found is None or found.state(now) != ACTIVE:
-        return None
-    return Caller(replace(context, actor=f"token:{found.id}"), Role(found.role), found.is_personal_data_allowed)
+    return None if found is None else found.caller(context, now)
 
 
 def revoke_token(store: Store, caller: Caller, name: str) -> bool:
@@ -204,9 +286,11 @@ def list_tokens(store: Store, caller: Caller) -> list[ListedToken]:
     """The tenant's tokens, sorted by name, each with its state; for an administrator. Never a token or its hash."""
     require(store, caller, Action.MANAGE_TOKENS)
     with store.transaction(caller.context) as tx:
-        found = tx.fetch_all(_Token, _ALL)
+        found = tx.fetch_all(_Listed, _ALL)
         now = tx.now()
     return [
-        ListedToken(row.name, Role(row.role), row.is_personal_data_allowed, row.expires_at, row.state(now))
+        ListedToken(
+            row.name, row.user_name, Role(row.role), row.is_personal_data_allowed, row.expires_at, row.state(now)
+        )
         for row in found
     ]

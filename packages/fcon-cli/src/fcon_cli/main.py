@@ -146,12 +146,13 @@ def _add_tokens_parser(commands: Any) -> None:
     tokens_parser = tokens.add_subparsers(dest="tokens_command", required=True, metavar="command")
     add = tokens_parser.add_parser("add", help="make a token; it is printed once")
     add.add_argument("name", help="1 to 64 of a-z, 0-9, . _ and -, such as ci")
+    add.add_argument("--user", required=True, help="the user it belongs to: it never acts above them")
     add.add_argument(
         "--role", required=True, choices=[role.value for role in token_commands.TOKEN_ROLES], help="the token's role"
     )
     add.add_argument("--personal-data", action="store_true", help="it may see personal data unmasked")
     add.add_argument("--expires-in-days", type=int, default=90, metavar="N", help="1 to 365 (default 90)")
-    tokens_parser.add_parser("list", help="list the tokens, with their role, state and expiry; never a token")
+    tokens_parser.add_parser("list", help="list the tokens, with their user, role, state and expiry; never a token")
     revoke = tokens_parser.add_parser("revoke", help="revoke a token: it stops working at once")
     revoke.add_argument("name", help="the token's name")
 
@@ -161,7 +162,7 @@ def _tokens_command(args: argparse.Namespace) -> None:
     settings = load_database_settings(os.environ, Path.cwd())
     match args.tokens_command:
         case "add":
-            new = NewToken(args.name, Role(args.role), args.personal_data, args.expires_in_days)
+            new = NewToken(args.name, args.user, Role(args.role), args.personal_data, args.expires_in_days)
             token_commands.add(settings, new, sys.stdout)
         case "list":
             token_commands.show_list(settings, sys.stdout)

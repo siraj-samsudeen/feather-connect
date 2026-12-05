@@ -2,6 +2,8 @@
 
 A token is `fcon_` and 43 URL-safe characters, shown once; only its SHA-256 is kept. Unknown,
 revoked and expired tokens find no caller alike. Every change is a store write, so it is audited.
+A token belongs to a user and never acts above it (design decision 1, answer A on #57): each test
+starts with the user "build-bot", a developer who may see personal data.
 """
 
 import hashlib
@@ -9,6 +11,7 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -17,6 +20,7 @@ from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import ConnectionSource, Store
+from fcon_server.users.managing import NoSuchUserError, disable_user, set_role
 from fcon_server.users.rights import Caller, NotAllowedError, Role
 from fcon_server.users.tokens import (
     ExpiryOutOfRangeError,
@@ -25,6 +29,7 @@ from fcon_server.users.tokens import (
     RoleNotAllowedError,
     TokenNameNotAllowedError,
     TokenNameTakenError,
+    UserDisabledError,
     list_tokens,
     make_token,
     revoke_token,
@@ -52,19 +57,25 @@ def administrator(context: Context) -> Caller:
     return Caller(replace(context, actor="system:fcon-tokens"), Role.ADMINISTRATOR)
 
 
+@pytest.fixture(autouse=True)
+def build_bot(add_api_user: Callable[..., UUID], tenant: Context) -> UUID:
+    """The user "build-bot", a developer who may see personal data, whom the tokens belong to."""
+    return add_api_user(administrator(tenant).context, "build-bot")
+
+
 def rows(database_url: str, query: str, tenant: Context) -> list[tuple[object, ...]]:
     with psycopg.connect(database_url) as connection:
         return connection.execute(query.encode(), [tenant.tenant_id]).fetchall()
 
 
 def test_a_token_is_fcon_and_43_url_safe_characters(at_now: Store, tenant: Context):
-    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
 
     assert re.fullmatch(TOKEN_FORM, made.token)
 
 
 def test_only_the_tokens_sha_256_is_kept(at_now: Store, tenant: Context, database_url: str):
-    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
 
     kept = rows(database_url, "SELECT token_hash FROM fcon.api_token WHERE tenant_id = %s", tenant)
 
@@ -72,7 +83,7 @@ def test_only_the_tokens_sha_256_is_kept(at_now: Store, tenant: Context, databas
 
 
 def test_a_token_lasts_90_days_unless_told_otherwise(at_now: Store, tenant: Context):
-    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
 
     assert made.expires_at == NOW + timedelta(days=90)
 
@@ -80,12 +91,12 @@ def test_a_token_lasts_90_days_unless_told_otherwise(at_now: Store, tenant: Cont
 @pytest.mark.parametrize("days", [0, 366], ids=["none", "over-a-year"])
 def test_a_token_lasts_from_1_to_365_days(at_now: Store, tenant: Context, days: int):
     with pytest.raises(ExpiryOutOfRangeError):
-        make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER, expires_in_days=days))
+        make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER, expires_in_days=days))
 
 
 def test_no_token_has_the_administrators_role(at_now: Store, tenant: Context):
     with pytest.raises(RoleNotAllowedError):
-        make_token(at_now, administrator(tenant), NewToken("ci", Role.ADMINISTRATOR))
+        make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.ADMINISTRATOR))
 
 
 @pytest.mark.parametrize(
@@ -93,23 +104,23 @@ def test_no_token_has_the_administrators_role(at_now: Store, tenant: Context):
 )
 def test_a_token_name_is_lowercase_letters_digits_and_dot_dash_underscore(at_now: Store, tenant: Context, name: str):
     with pytest.raises(TokenNameNotAllowedError):
-        make_token(at_now, administrator(tenant), NewToken(name, Role.DEVELOPER))
+        make_token(at_now, administrator(tenant), NewToken(name, "build-bot", Role.DEVELOPER))
 
 
 def test_two_tokens_of_a_tenant_never_share_a_name(at_now: Store, tenant: Context):
-    make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
 
     with pytest.raises(TokenNameTakenError):
-        make_token(at_now, administrator(tenant), NewToken("ci", Role.VIEWER))
+        make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.VIEWER))
 
 
 def test_only_an_administrator_makes_tokens(at_now: Store, tenant: Context):
     with pytest.raises(NotAllowedError):
-        make_token(at_now, Caller(tenant, Role.DEVELOPER), NewToken("ci", Role.VIEWER))
+        make_token(at_now, Caller(tenant, Role.DEVELOPER), NewToken("ci", "build-bot", Role.VIEWER))
 
 
 def test_making_a_token_is_audited_without_its_hash(at_now: Store, tenant: Context, database_url: str):
-    make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
 
     audited = rows(
         database_url,
@@ -122,7 +133,9 @@ def test_making_a_token_is_audited_without_its_hash(at_now: Store, tenant: Conte
 
 
 def test_a_live_token_gives_its_role_and_grant(at_now: Store, tenant: Context):
-    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR, may_see_personal_data=True))
+    made = make_token(
+        at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR, may_see_personal_data=True)
+    )
 
     caller = token_caller(at_now, tenant, made.token)
 
@@ -130,7 +143,7 @@ def test_a_live_token_gives_its_role_and_grant(at_now: Store, tenant: Context):
 
 
 def test_a_tokens_caller_acts_as_the_token(at_now: Store, tenant: Context, database_url: str):
-    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
     [(token_id,)] = rows(database_url, "SELECT id FROM fcon.api_token WHERE tenant_id = %s", tenant)
 
     caller = token_caller(at_now, tenant, made.token)
@@ -147,20 +160,20 @@ def test_text_that_is_no_token_gives_no_caller(at_now: Store, tenant: Context):
 
 
 def test_another_tenants_token_gives_no_caller(at_now: Store, tenant: Context, new_tenant: Callable[[], Context]):
-    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
 
     assert token_caller(at_now, new_tenant(), made.token) is None
 
 
 def test_an_expired_token_gives_no_caller(at_now: Store, tenant: Context, clock: FixedClock):
-    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR, expires_in_days=1))
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR, expires_in_days=1))
     clock.at = NOW + timedelta(days=1)
 
     assert token_caller(at_now, tenant, made.token) is None
 
 
 def test_a_revoked_token_gives_no_caller(at_now: Store, tenant: Context):
-    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
 
     revoke_token(at_now, administrator(tenant), "ci")
 
@@ -168,7 +181,7 @@ def test_a_revoked_token_gives_no_caller(at_now: Store, tenant: Context):
 
 
 def test_revoking_is_audited(at_now: Store, tenant: Context, database_url: str):
-    make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
 
     revoke_token(at_now, administrator(tenant), "ci")
 
@@ -182,7 +195,7 @@ def test_revoking_is_audited(at_now: Store, tenant: Context, database_url: str):
 
 
 def test_revoking_a_revoked_token_changes_nothing(at_now: Store, tenant: Context):
-    make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
     revoke_token(at_now, administrator(tenant), "ci")
 
     assert revoke_token(at_now, administrator(tenant), "ci") is False
@@ -194,9 +207,9 @@ def test_revoking_a_token_no_one_made_is_refused(at_now: Store, tenant: Context)
 
 
 def test_the_list_shows_each_tokens_state_never_the_token(at_now: Store, tenant: Context, clock: FixedClock):
-    make_token(at_now, administrator(tenant), NewToken("old", Role.VIEWER, expires_in_days=1))
-    make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER, may_see_personal_data=True))
-    make_token(at_now, administrator(tenant), NewToken("gone", Role.OPERATOR))
+    make_token(at_now, administrator(tenant), NewToken("old", "build-bot", Role.VIEWER, expires_in_days=1))
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER, may_see_personal_data=True))
+    make_token(at_now, administrator(tenant), NewToken("gone", "build-bot", Role.OPERATOR))
     revoke_token(at_now, administrator(tenant), "gone")
     clock.at = NOW + timedelta(days=2)
 
@@ -207,3 +220,68 @@ def test_the_list_shows_each_tokens_state_never_the_token(at_now: Store, tenant:
         ("gone", Role.OPERATOR, False, "revoked"),
         ("old", Role.VIEWER, False, "expired"),
     ]
+
+
+def test_a_token_belongs_to_its_user(at_now: Store, tenant: Context, database_url: str, build_bot: UUID):
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
+
+    assert rows(database_url, "SELECT user_id FROM fcon.api_token WHERE tenant_id = %s", tenant) == [(build_bot,)]
+
+
+def test_a_token_for_a_user_no_one_has_is_refused(at_now: Store, tenant: Context):
+    with pytest.raises(NoSuchUserError):
+        make_token(at_now, administrator(tenant), NewToken("ci", "nobody", Role.DEVELOPER))
+
+
+def test_a_token_for_a_disabled_user_is_refused(at_now: Store, tenant: Context, clock: FixedClock):
+    disable_user(at_now, clock, administrator(tenant), "build-bot")
+
+    with pytest.raises(UserDisabledError):
+        make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
+
+
+def test_a_token_only_belongs_to_a_user_of_its_tenant(at_now: Store, tenant: Context, database_url: str):
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
+
+    with psycopg.connect(database_url) as connection, pytest.raises(psycopg.errors.ForeignKeyViolation):
+        connection.execute(b"UPDATE fcon.api_token SET user_id = %s WHERE tenant_id = %s", [uuid4(), tenant.tenant_id])
+
+
+def test_a_token_whose_user_was_demoted_acts_with_the_users_role(at_now: Store, tenant: Context):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
+    set_role(at_now, administrator(tenant), "build-bot", Role.VIEWER)
+
+    caller = token_caller(at_now, tenant, made.token)
+
+    assert caller is not None and caller.role is Role.VIEWER
+
+
+def test_a_disabled_users_token_gives_no_caller(at_now: Store, tenant: Context, clock: FixedClock):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
+    disable_user(at_now, clock, administrator(tenant), "build-bot")
+
+    assert token_caller(at_now, tenant, made.token) is None
+
+
+def test_a_token_without_a_user_gives_no_caller(at_now: Store, tenant: Context, database_url: str):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
+    with psycopg.connect(database_url) as connection:
+        connection.execute(b"UPDATE fcon.api_token SET user_id = NULL WHERE tenant_id = %s", [tenant.tenant_id])
+
+    assert token_caller(at_now, tenant, made.token) is None
+
+
+def test_personal_data_needs_the_users_grant_too(at_now: Store, tenant: Context, add_api_user: Callable[..., UUID]):
+    add_api_user(administrator(tenant).context, "no-reader", may_see_personal_data=False)
+    new = NewToken("ci", "no-reader", Role.OPERATOR, may_see_personal_data=True)
+    made = make_token(at_now, administrator(tenant), new)
+
+    caller = token_caller(at_now, tenant, made.token)
+
+    assert caller is not None and caller.may_see_personal_data is False
+
+
+def test_the_list_shows_each_tokens_user(at_now: Store, tenant: Context):
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
+
+    assert [each.user for each in list_tokens(at_now, administrator(tenant))] == ["build-bot"]

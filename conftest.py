@@ -13,6 +13,11 @@ tenant of the test's own, `test-<6 hex>` (design decision 7), made through the
 store, so no clean-up is needed. `new_tenant`: makes one more, for a
 cross-tenant test.
 
+`add_api_user`: adds a user, straight through the store with no password typed, for API tokens to
+belong to; `make_token`: a maker of API tokens in the tenant `default`, where the API's requests
+work, each named of its own and belonging to a developer of its own, who may see personal data when
+the token may (server-commands, design decision 1).
+
 `app_role`: a login role of the session's own, `fcon_test_app_<6 hex>`, for
 the tests of the rights an upgrade grants (design point 17); roles belong to
 the whole server, so it is dropped at the end.
@@ -38,8 +43,12 @@ from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.migrate import upgrade
-from fcon_server.store.tables import TENANT
+from fcon_server.store.tables import TENANT, USER
 from fcon_server.store.transaction import ConnectionSource, Store
+from fcon_server.users.rights import Caller, Role
+from fcon_server.users.tenant import request_tenant
+from fcon_server.users.tokens import NewToken
+from fcon_server.users.tokens import make_token as make_api_token
 
 pytest_plugins = ["fcon_sdk.testing.plugin"]  # the flow library's test kit (ADR 0026)
 
@@ -177,3 +186,44 @@ def silent_port() -> Iterator[int]:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         yield listener.getsockname()[1]
+
+
+type AddApiUser = Callable[..., uuid.UUID]
+
+
+@pytest.fixture
+def add_api_user(store: Store) -> AddApiUser:
+    """An adder of active developers, straight through the store: no password is typed or checked."""
+
+    def add(context: Context, name: str, *, may_see_personal_data: bool = True) -> uuid.UUID:
+        """Adds the developer `name` to the context's tenant, and gives their id."""
+        with store.transaction(context) as tx:
+            key = tx.insert(
+                USER,
+                {
+                    "name": name,
+                    "role": Role.DEVELOPER.value,
+                    "state": "active",
+                    "is_personal_data_reader": may_see_personal_data,
+                    "password_hash": "never used",
+                    "must_choose_password": True,
+                },
+            )
+        return uuid.UUID(str(key["id"]))
+
+    return add
+
+
+@pytest.fixture
+def make_token(store: Store, add_api_user: AddApiUser) -> Callable[..., str]:
+    """A maker of API tokens of the tenant the API's requests work in, each for a user of its own."""
+    administrator = Caller(Context(request_tenant(), "system:fcon-tokens", "test-tokens"), Role.ADMINISTRATOR)
+
+    def make(role: Role, *, name: str | None = None, may_see_personal_data: bool = False) -> str:
+        """Makes a token with `role`, named `name` or a name of its own, and gives the token."""
+        user = f"bot-{secrets.token_hex(4)}"
+        add_api_user(administrator.context, user, may_see_personal_data=may_see_personal_data)
+        new = NewToken(name or f"test-{secrets.token_hex(4)}", user, role, may_see_personal_data)
+        return make_api_token(store, administrator, new).token
+
+    return make

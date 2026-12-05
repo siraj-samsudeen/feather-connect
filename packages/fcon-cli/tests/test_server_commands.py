@@ -20,9 +20,8 @@ from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.tables import CATALOG_ENTRY, PACKAGE_VERSION
 from fcon_server.store.transaction import Store
-from fcon_server.users.rights import Caller, Role
+from fcon_server.users.rights import Role
 from fcon_server.users.tenant import request_tenant
-from fcon_server.users.tokens import NewToken, make_token
 
 pytestmark = pytest.mark.database
 
@@ -31,18 +30,13 @@ type Fcon = Callable[..., tuple[int, str]]
 type Serve = Callable[..., str]
 
 
-def a_token(store: Store, role: Role) -> str:
-    administrator = Caller(DEFAULT, Role.ADMINISTRATOR)
-    return make_token(store, administrator, NewToken(f"test-{secrets.token_hex(4)}", role)).token
-
-
 @pytest.fixture
-def staging(serve: Serve, store: Store, monkeypatch: pytest.MonkeyPatch) -> Callable[[Role], None]:
+def staging(serve: Serve, make_token: Callable[..., str], monkeypatch: pytest.MonkeyPatch) -> Callable[[Role], None]:
     """Starts "staging" and gives a setter of the user's token for it, with the role given."""
     monkeypatch.setenv("FCON_ENV_STAGING_URL", serve())
 
     def with_token(role: Role) -> None:
-        monkeypatch.setenv("FCON_ENV_STAGING_TOKEN", a_token(store, role))
+        monkeypatch.setenv("FCON_ENV_STAGING_TOKEN", make_token(role))
 
     return with_token
 
@@ -140,9 +134,11 @@ def test_a_flow_never_run_shows_no_run(fcon: Fcon, staging: Callable[[Role], Non
     assert [line.split() for line in output.splitlines() if line.startswith(flow)] == [[flow, "none"]]
 
 
-def test_a_protected_environment_says_so(fcon: Fcon, serve: Serve, store: Store, monkeypatch: pytest.MonkeyPatch):
+def test_a_protected_environment_says_so(
+    fcon: Fcon, serve: Serve, make_token: Callable[..., str], monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setenv("FCON_ENV_PRODUCTION_URL", serve("production", protected=True))
-    monkeypatch.setenv("FCON_ENV_PRODUCTION_TOKEN", a_token(store, Role.VIEWER))
+    monkeypatch.setenv("FCON_ENV_PRODUCTION_TOKEN", make_token(Role.VIEWER))
 
     output = fcon("status", "--env", "production")[1]
 
@@ -290,10 +286,10 @@ def test_a_task_id_is_a_uuid(fcon: Fcon):
 
 
 @pytest.fixture
-def production(serve: Serve, store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+def production(serve: Serve, make_token: Callable[..., str], monkeypatch: pytest.MonkeyPatch) -> None:
     """The protected environment "production", and an operator's token for it."""
     monkeypatch.setenv("FCON_ENV_PRODUCTION_URL", serve("production", protected=True))
-    monkeypatch.setenv("FCON_ENV_PRODUCTION_TOKEN", a_token(store, Role.OPERATOR))
+    monkeypatch.setenv("FCON_ENV_PRODUCTION_TOKEN", make_token(Role.OPERATOR))
 
 
 @pytest.mark.usefixtures("production")

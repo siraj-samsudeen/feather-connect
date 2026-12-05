@@ -697,6 +697,15 @@ def token_name_taken(name: str) -> Problem:
     )
 
 
+def token_user_disabled(name: str) -> Problem:
+    """The problem when the user a token would belong to is disabled: its token would never work."""
+    return Problem(
+        Level.ERROR,
+        f"the user {name} is disabled.",
+        (f"Enable them first, fcon users enable {name}, or name another user.",),
+    )
+
+
 def no_such_token(name: str) -> Problem:
     """The problem when no token has the name."""
     return Problem(Level.ERROR, f"no token is named {name}.", ("See the tokens: fcon tokens list",))
