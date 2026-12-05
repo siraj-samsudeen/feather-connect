@@ -25,7 +25,7 @@ ENV_FILE = ".env"
 LOG_FORMATS = ("text", "json")  # unset: text on a terminal, json elsewhere
 DEFAULT_POOL_SIZE = 5
 PREPARE = {"on": True, "off": False}  # off: for a connection pooler in front of Postgres
-PROTECTED = {"on": True, "off": False}  # on: every change of a setting needs a reason (design decision 8)
+PROTECTED = {"on": True, "off": False}  # on: every change needs a reason (settings design 8, server-commands 5)
 SHORTEST_SECRET_KEY = 32  # characters
 DEFAULT_ENVIRONMENT = "development"
 
@@ -47,6 +47,7 @@ class Settings:
     prepare: bool = True
     previous_secret_key: str | None = field(default=None, repr=False)
     environment: str = DEFAULT_ENVIRONMENT
+    protected: bool = False
     first_admin: str | None = None
     trusted_proxies: TrustedProxies | None = None
 
@@ -206,6 +207,7 @@ def load_settings(
         secret_key=_secret_key(variables, "FCON_SECRET_KEY") or _no_secret_key(),
         previous_secret_key=_secret_key(variables, "FCON_SECRET_KEY_PREVIOUS"),
         environment=variables.get("FCON_ENVIRONMENT", "").strip() or DEFAULT_ENVIRONMENT,
+        protected=_protected(variables),
         first_admin=_first_admin(variables),
         trusted_proxies=_trusted_proxies(variables),
     )

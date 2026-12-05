@@ -130,7 +130,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R1.2 | A dataset is declared by its source, its key, how it is partitioned, how change is found, and optionally its shape. Behaviour beyond the defaults is added in code, not through a growing list of switches. | M1 | #50 | Done |
 | R1.3 | A command starts a new flow or a new connector with code, settings and tests, optionally from a template. | M1.1 | #52, #59 | Partial: no templates to start from yet (#59) |
 | R1.4 | A flow runs once on the developer's machine, in one process, against in-memory or simulated systems. | M1 | #51, #52 | Done |
-| R1.5 | A command checks a project without running it (references, budgets, partitions, shapes, settings, names shared by two flows, cycles among derived datasets or waiting flows) and answers in a form a program can read. Warnings do not fail it. | M1 | #52, #57, #46, #55, #37 | Partial: no budget, derived-dataset, readiness-wait or installed-package checks yet |
+| R1.5 | A command checks a project without running it (references, budgets, partitions, shapes, settings, names shared by two flows, cycles among derived datasets or waiting flows) and answers in a form a program can read. Warnings do not fail it. | M1 | #52, #57, #46, #55, #37 | Partial: settings checked against an environment (#57); no budget, derived-dataset, readiness-wait or installed-package checks yet |
 | R1.6 | A test kit lets a flow's tests load source records, run the flow, and check what each destination received, the ledger and the holds. | M1 | #51 | Done |
 | R1.7 | Templates for common flows can be copied into a project and then edited freely: table to warehouse, API to warehouse, files to database, webhook to API, and a fan-out demo. | M1.1 | #59 | Planned |
 | R1.8 | A template for comparing a warehouse query and pushing the differences. | M2 | — | None |
@@ -283,14 +283,14 @@ The change that closes an issue updates the Issues and Status of its requirement
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
 | R8.1 | Run now, read partitions again, backfill, cancel. | M1 | #87 | Planned |
-| R8.2 | Retry, skip, set aside and replay deliveries, one or many, with a preview of the effect first. | M1 | #43, #57, #36 | Partial: engine can retry a task; no command, preview or page |
+| R8.2 | Retry, skip, set aside and replay deliveries, one or many, with a preview of the effect first. | M1 | #43, #57, #36 | Partial: `fcon retry` retries a failed delivery task (#57); no skip, set aside, replay, preview or page |
 | R8.3 | Approve or reject a hold, with a reason. | M1 | #36 | Planned: no approval page or command issue |
 | R8.4 | Close a partition by hand, and start a readiness-triggered flow now. | M1 | #37 | Planned: no page issue |
 | R8.5 | Test a connection. View and edit a connection's settings; replace or remove a secret. Every change is audited with the old and new value, secrets excepted. | M1 | #87 | Planned |
-| R8.6 | Everything the dashboard can do, the API and the command line can do, under the same rights and the same audit. | M1 | #16, #57 | Partial: one rights check; API and tokens in #57 |
+| R8.6 | Everything the dashboard can do, the API and the command line can do, under the same rights and the same audit. | M1 | #16, #57 | Partial: one rights check; the API and command line with tokens for status, runs, retry and check (#57); other actions not yet |
 | R8.7 | Budgets, parallel work and connection hours can be changed while running, each with a reason and an optional end time; the difference from the deployed settings is shown. | M2 | — | None |
 | R8.8 | A mass action is two steps: a preview that says what it will touch and what budget it is expected to use, then a confirmation that is valid for a short time and only for exactly what was previewed. A selection must be small enough to review. | M1.1 | — | None |
-| R8.9 | The API is described in a standard, machine-readable form. A repeated call with the same key takes effect once. Errors come in one standard shape, and long lists are paged. | M1 | #57 | Planned |
+| R8.9 | The API is described in a standard, machine-readable form. A repeated call with the same key takes effect once. Errors come in one standard shape, and long lists are paged. | M1 | #57 | Partial: one error shape (#57); no machine-readable description, repeat keys or paging |
 | R8.10 | Every result of an action links to its audit record. | M1.1 | — | None |
 | R8.11 | A slice can be checked against its source: read again and compared with the last read, changing nothing. | M1.1 | — | None |
 | R8.12 | A record or an incoming event set aside can be sent again once its cause is fixed, or dismissed with a reason. | M1 | #36 | Planned |
@@ -301,7 +301,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
 | R9.1 | Development, test and production are separate deployments of the same build, each with its own database, connections, secrets and settings. | M1 | #12, #17 | Done |
-| R9.2 | In a protected environment every change needs a reason, mass actions need a preview and a confirmation, and actions that can't be undone wait for a second person. New tokens there are read-only unless more is asked for. | M1 | #34, #57 | Partial: reason required for settings; no preview, second person or read-only tokens |
+| R9.2 | In a protected environment every change needs a reason, mass actions need a preview and a confirmation, and actions that can't be undone wait for a second person. New tokens there are read-only unless more is asked for. | M1 | #34, #57 | Partial: reason required for settings and for server commands' changes (#57); no preview or second person; a token's role is always chosen, never read-only by default |
 | R9.3 | Development and test environments can run on simulated systems. | M1.1 | — | None |
 | R9.4 | Several test environments can share one machine, each with its own database. | M1.1 | — | None |
 | R9.5 | A test environment can be refreshed from production with personal data masked. | M2 | — | None |
@@ -310,7 +310,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
-| R10.1 | Local users and API tokens. An administrator adds users, resets passwords, disables leavers, and makes, lists and revokes tokens. A password set by an administrator works for one sign-in; each user then chooses their own. | M1 | #16, #57 | Partial: local users; no API tokens yet |
+| R10.1 | Local users and API tokens. An administrator adds users, resets passwords, disables leavers, and makes, lists and revokes tokens. A password set by an administrator works for one sign-in; each user then chooses their own. | M1 | #16, #57 | Done |
 | R10.2 | Roles: viewer, operator, developer and administrator, plus two grants: deciding holds, and seeing personal data unmasked. | M1 | #16, #57, #36, #83 | Partial: roles built; the two grants are stored but unused |
 | R10.3 | Secrets are referenced, never shown. They come from environment variables, files, or the database, encrypted with a key kept outside it. They are never logged or sent to a browser. | M1 | #50, #53 | Partial: secrets never shown or logged; no file or encrypted database source |
 | R10.4 | Every action by a person, an agent or the system leaves a record that can't be changed, and so does every action that was refused. | M1 | #12, #16, #34 | Done |
@@ -320,9 +320,9 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R10.8 | Sign-in through an organisation's identity provider. | M2 | — | None |
 | R10.9 | Secrets can be read from secret-management services. | M2 | — | None |
 | R10.10 | Error text from other systems is cleaned of secrets before it is stored or shown. | M1 | #12, #53, #36 | Partial: package errors cleaned; delivery answers missing |
-| R10.11 | Tokens can expire, and each is limited to a role. | M1 | #57 | Planned |
+| R10.11 | Tokens can expire, and each is limited to a role. | M1 | #57 | Done |
 | R10.12 | Repeated failed sign-ins are slowed, by user and by address. Signing out, or a new password, ends every session of that user. | M1 | #16 | Done |
-| R10.13 | There is always an administrator: the last one cannot lose the role. A token never acts above its user: when a user is demoted, disabled or removed, their tokens follow at once. | M1 | #16, #57 | Partial: last administrator kept; tokens in #57 |
+| R10.13 | There is always an administrator: the last one cannot lose the role. A token never acts above its user: when a user is demoted, disabled or removed, their tokens follow at once. | M1 | #16, #57 | Done: users are only disabled, never removed |
 | R10.14 | The key that encrypts stored secrets can be changed; every secret is then sealed again under the new key. | M1.1 | — | None |
 | R10.15 | Building a package warns when a secret is written out in plain instead of being named. | M1 | #52 | Done |
 | R10.16 | A person's data can be erased on request from every copy the hub keeps, and from what a destination holds when its route can delete. Fields marked as personal data are encrypted with a key for each person, and erasing destroys that key, so no sealed version is rewritten. Each erasure is recorded without the data, and applied again after a restore. Planned no later than early 2027, ahead of India's data protection duties (owner, 28-Nov-2026). | M2 | — | None |

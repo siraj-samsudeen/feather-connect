@@ -1,4 +1,4 @@
-"""The server's web app: what a browser, a monitor or the host is answered."""
+"""The server's web app: what a browser, a monitor, the host or a server command is answered."""
 
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -8,6 +8,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp
 
 from fcon_server import health, pages
+from fcon_server.api import routes as api
+from fcon_server.api.environment import Environment
 from fcon_server.gate import Gate
 from fcon_server.middleware import HeadAsGet, SafetyHeaders
 from fcon_server.proxies import RealAddress, TrustedProxies
@@ -26,6 +28,7 @@ def create_app(  # noqa: PLR0913  # keyword-only settings with defaults: each ca
     *,
     keys: SecretKeys,
     environment: str = DEFAULT_ENVIRONMENT,
+    protected: bool = False,
     secure_cookies: bool = True,
     pool_size: int = DEFAULT_SIZE,
     prepare: bool = True,
@@ -36,7 +39,8 @@ def create_app(  # noqa: PLR0913  # keyword-only settings with defaults: each ca
     """The server's whole app, talking to the database at `database_url` (a libpq address).
 
     `secure_cookies` is False only for a server on its own machine alone, over
-    plain http (design point 8). Forwarded headers are believed only from
+    plain http (design point 8). In a `protected` environment every change made
+    through the API needs a reason (FCON_PROTECTED). Forwarded headers are believed only from
     `trusted_proxies`; with none, `on_untrusted_forwarding` is called on the
     first request that carries one.
     """
@@ -44,6 +48,7 @@ def create_app(  # noqa: PLR0913  # keyword-only settings with defaults: each ca
         database_url,
         keys=keys,
         environment=environment,
+        protected=protected,
         secure_cookies=secure_cookies,
         pool_size=pool_size,
         prepare=prepare,
@@ -55,7 +60,7 @@ def create_app(  # noqa: PLR0913  # keyword-only settings with defaults: each ca
         clock=clock,
         new_id=new_id,
         open_paths=pages.OPEN_PATHS | {health.LIVENESS_PATH, health.READINESS_PATH},
-        open_prefixes=pages.OPEN_PREFIXES,
+        open_prefixes=(*pages.OPEN_PREFIXES, api.PREFIX),  # the API checks its own token on every route
         sign_in_path=pages.SIGN_IN_PATH,
         error_page=pages.error_page,
         form_expired_page=pages.form_expired_page,
@@ -85,6 +90,7 @@ def build_app(  # noqa: PLR0913  # keyword-only settings with defaults: each cal
     *,
     keys: SecretKeys,
     environment: str = DEFAULT_ENVIRONMENT,
+    protected: bool = False,
     secure_cookies: bool = True,
     pool_size: int = DEFAULT_SIZE,
     prepare: bool = True,
@@ -98,7 +104,7 @@ def build_app(  # noqa: PLR0913  # keyword-only settings with defaults: each cal
     pool = make_pool(database_url, pool_size, prepare=prepare)
     # No automatic trailing-slash redirect: FastAPI builds it as a full http://
     # address from what it saw, which behind an https proxy is the insecure one.
-    # No API description pages until there is an API to describe.
+    # No API description pages: the API is described in docs/server-commands.md (design decision 2).
     app = FastAPI(redirect_slashes=False, docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan(pool))
     app.state.pool = pool
     app.state.clock = clock
@@ -106,6 +112,7 @@ def build_app(  # noqa: PLR0913  # keyword-only settings with defaults: each cal
     app.state.site = pages.Site(keys=keys, environment=environment, secure_cookies=secure_cookies)
     app.include_router(health.router(database_url))
     app.include_router(pages.router())
+    app.include_router(api.router(Environment(environment, protected)))
     app.mount(pages.STATIC_PATH, StaticFiles(directory=pages.STATIC_DIRECTORY))
     pages.install_error_pages(app)
     return app

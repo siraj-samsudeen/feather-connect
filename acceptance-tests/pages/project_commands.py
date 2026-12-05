@@ -7,9 +7,11 @@ the workspace's Python (`uv run --project <repo> fcon ...`), the way a
 developer runs them, with none of the developer's FCON_* settings. The edits a
 scenario makes to the generated code (a key left out, a missing import, a
 change stamp, a refusing destination, a destination needing a secret, a
-failing test) are made here, on the texts `fcon new` writes. Each command's
-exit code, output and JSON answer are kept. Every code text and phrase the
-steps rely on lives here.
+failing test, a destination needing a setting) are made here, on the texts
+`fcon new` writes. Each command's exit code, output and JSON answer are kept.
+A server command (pages/server_commands.py) runs here too, given the
+settings that name its environment, so its answer is read the same way.
+Every code text and phrase the steps rely on lives here.
 """
 
 import json
@@ -54,6 +56,21 @@ class Crm(MemoryDestination):
     """A destination that needs its secret to send."""
 
     settings = CrmSettings
+'''
+
+# A destination whose settings need a value the code gives no default.
+_NEEDS_SETTING = '''
+
+class RegionalSettings(fc.Settings):
+    """The destination's settings: one with no default."""
+
+    %s: str
+
+
+class Regional(MemoryDestination):
+    """A destination that needs its setting to send."""
+
+    settings = RegionalSettings
 '''
 
 _FAILING_TEST = '''"""A test of the developer's own that fails."""
@@ -104,12 +121,16 @@ class ProjectCommands:
         self.folder = self.parent / name
         self.folder.mkdir()
 
-    def fcon(self, *arguments):
+    def fcon(self, *arguments, settings=None):
+        """`fcon <arguments>` in the scenario's folder (an empty one, when the scenario has none),
+        with only the FCON_* `settings` given; its answer."""
+        if self.folder is None:
+            self.empty_folder("work")
         command = [shutil.which("uv") or "uv", "run", "--project", str(stack.REPO_ROOT), "fcon", *arguments]
         timed_out = False
         try:
             done = subprocess.run(  # noqa: S603 - our own uv, our own command
-                command, cwd=str(self.folder), env=stack.fcon_environment({}), capture_output=True,
+                command, cwd=str(self.folder), env=stack.fcon_environment(settings or {}), capture_output=True,
                 timeout=stack.COMMAND_TIMEOUT_S)  # fmt: skip
             code, out, err = done.returncode, done.stdout, done.stderr
         except subprocess.TimeoutExpired as expired:
@@ -154,6 +175,11 @@ class ProjectCommands:
     def destination_needs_secret(self):
         self._edit(FLOW_MODULE, "\nSAMPLE", _CRM + "\n\nSAMPLE")
         self._edit(FLOW_MODULE, _DESTINATION, 'Crm("orders-sync-destination")')
+
+    def destination_needs_setting(self, setting):
+        """The flow's destination needs `setting`, with no default in the code and no value in fcon.toml."""
+        self._edit(FLOW_MODULE, "\nSAMPLE", _NEEDS_SETTING % setting + "\n\nSAMPLE")
+        self._edit(FLOW_MODULE, _DESTINATION, 'Regional("orders-sync-destination")')
 
     def local_secret(self, name):
         (self.folder / LOCAL_FILE).write_text('[secrets]\n%s = "%s"\n' % (name, SECRET_VALUE), encoding="utf-8")

@@ -251,6 +251,11 @@ def step_audit_change(context, setting, name, value, reason):
 
 @then("the audit log records the refusal")
 def step_audit_refusal(context):
+    """The refusal of the operator's setting, or, when the scenario set none, of the server command's retry."""
+    if context.catalog.last_set is None:
+        why = context.audit_log.retry_refusal_problems()
+        assert why is None, why
+        return
     name, setting, _ = context.catalog.last_set
     why = context.audit_log.setting_refusal_problems(name, setting, context.catalog.refusal_text(name))
     assert why is None, why

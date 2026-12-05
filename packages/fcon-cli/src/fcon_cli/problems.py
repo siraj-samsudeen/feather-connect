@@ -676,3 +676,36 @@ def code_not_read(package: str, version: str, reason: str) -> Problem:
         f"the code of {package} {version} cannot be read: {reason}",
         ("Run fcon check in the package's folder, correct what it finds, then start the worker again.",),
     )
+
+
+# -- API tokens (fcon tokens) --------------------------------------------------
+
+
+def token_refused(reason: str) -> Problem:
+    """The problem when a token cannot be made as asked: its name, or how long it lasts; `reason` says which."""
+    return Problem(
+        Level.ERROR, f"{reason}.", ("A name is 1 to 64 of a-z, 0-9, . _ and -; a token lasts 1 to 365 days.",)
+    )
+
+
+def token_name_taken(name: str) -> Problem:
+    """The problem when another token of the tenant has the name, revoked or not."""
+    return Problem(
+        Level.ERROR,
+        f"a token is named {name} already.",
+        (f"Choose another name, or revoke it: fcon tokens revoke {name}",),
+    )
+
+
+def token_user_disabled(name: str) -> Problem:
+    """The problem when the user a token would belong to is disabled: its token would never work."""
+    return Problem(
+        Level.ERROR,
+        f"the user {name} is disabled.",
+        (f"Enable them first, fcon users enable {name}, or name another user.",),
+    )
+
+
+def no_such_token(name: str) -> Problem:
+    """The problem when no token has the name."""
+    return Problem(Level.ERROR, f"no token is named {name}.", ("See the tokens: fcon tokens list",))

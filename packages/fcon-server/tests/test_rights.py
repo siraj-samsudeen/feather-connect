@@ -88,3 +88,26 @@ def test_a_viewer_cannot_change_settings(store: Store, tenant: Context):
 def test_an_operator_cannot_record_the_catalog(store: Store, tenant: Context):
     with pytest.raises(NotAllowedError):
         require(store, Caller(tenant, Role.OPERATOR), Action.RECORD_CATALOG)
+
+
+@pytest.mark.parametrize(
+    ("action", "least"),
+    [
+        (Action.SEE_RUNS, Role.VIEWER),
+        (Action.RETRY_TASKS, Role.OPERATOR),
+        (Action.CHECK_PROJECT, Role.DEVELOPER),
+        (Action.MANAGE_TOKENS, Role.ADMINISTRATOR),
+    ],
+    ids=lambda each: str(each),
+)
+def test_each_server_command_needs_its_role(action: Action, least: Role):
+    """server-commands, design decisions 1, 5 and 6."""
+    assert RIGHTS[action] is least
+
+
+def test_a_refusal_names_the_least_role_the_action_needs():
+    assert NotAllowedError(Action.RETRY_TASKS).needs == "only an operator or above may retry tasks"
+
+
+def test_a_caller_may_not_see_personal_data_unless_granted():
+    assert Caller(CONTEXT, Role.DEVELOPER).may_see_personal_data is False

@@ -3,7 +3,9 @@
 A route needs a signed-in user unless it is on the one short open list; a
 forgotten entry makes a page too closed, which shows at once. An address that is
 no route at all is closed too: only a signed-in user is told it is not found, so
-a stranger can't tell which addresses exist.
+a stranger can't tell which addresses exist. The exception is `/api/`, open here to
+the API's own token check (`fcon_server.api.routes`), so an unknown `/api/` address
+answers 404 to anyone.
 
 For every request it makes the context: the request's tenant (decision 2), a
 request id, and `system:anonymous` until a session says who it is. For a closed
