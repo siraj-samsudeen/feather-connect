@@ -15,6 +15,13 @@ A setting an operator sets is an `insert` (the first time) or `update` of
 `system:cli` from the command line, with the reason given; a change a
 protected environment refuses is a `refused` record of that table whose
 `row_key` is the entry's name and the setting, and whose reason is the refusal.
+
+A token revoked is an `update` of `fcon.api_token` by `system:fcon-tokens`,
+its `after` holding the token's name and the time it was revoked. A server
+command's caller is its token, `token:<id>`: a command refused for its role is
+a `refused` record against the tenant (`fcon.tenant`) whose reason names the
+action; a retry is an `update` of `fcon.task`, its `row_key` the task's id,
+with the reason given.
 """
 
 import json
@@ -28,6 +35,13 @@ SUCCEEDED = "succeeded"
 SETTING_TABLE = "fcon.operator_setting"
 SETTING_CHANGES = ("insert", "update")
 BY_THE_COMMAND_LINE = "system:cli"
+TOKEN_TABLE = "fcon.api_token"
+UPDATE = "update"
+BY_THE_TOKENS_COMMAND = "system:fcon-tokens"
+TENANT_TABLE = "fcon.tenant"
+TASK_TABLE = "fcon.task"
+BY_A_TOKEN = "token:"
+NOT_ALLOWED_TO_RETRY = "not allowed to retry tasks"
 # Every browser of the run is on this machine and talks to 127.0.0.1.
 USER_ADDRESS = "127.0.0.1"
 # The fields of a record a password could hide in.
@@ -133,3 +147,35 @@ class AuditLog:
         ]  # fmt: skip
         return None if refused else "no refused change of the %s of %s saying %r; %s" % (
             setting, name, refusal, self._show(records))  # fmt: skip
+
+    def token_revocation_problems(self, name):
+        """Why the log does not hold the revocation of the token `name` by the tokens command, if it does not."""
+        records = self.records()
+        revoked = [
+            r for r in records
+            if r.get("table_name") == TOKEN_TABLE and r.get("action") == UPDATE
+            and r.get("created_by") == BY_THE_TOKENS_COMMAND and isinstance(r.get("after"), dict)
+            and r["after"].get("name") == name and r["after"].get("revoked_at")
+        ]  # fmt: skip
+        return None if revoked else "no revocation of the token %s; %s" % (name, self._show(records))
+
+    def retry_refusal_problems(self):
+        """Why the log does not hold a token's retry refused for its role, if it does not."""
+        records = self.records()
+        refused = [
+            r for r in records
+            if r.get("table_name") == TENANT_TABLE and r.get("action") == REFUSED
+            and (r.get("created_by") or "").startswith(BY_A_TOKEN) and NOT_ALLOWED_TO_RETRY in (r.get("reason") or "")
+        ]  # fmt: skip
+        return None if refused else "no refused retry by a token; %s" % self._show(records)
+
+    def retry_problems(self, task_id, reason):
+        """Why the log does not hold a token's retry of the task with `reason`, if it does not."""
+        records = self.records()
+        retried = [
+            r for r in records
+            if r.get("table_name") == TASK_TABLE and r.get("action") == UPDATE and r.get("row_key") == task_id
+            and (r.get("created_by") or "").startswith(BY_A_TOKEN) and r.get("reason") == reason
+        ]  # fmt: skip
+        return None if retried else "no retry of the task %s with the reason %r; %s" % (
+            task_id, reason, self._show(records))  # fmt: skip

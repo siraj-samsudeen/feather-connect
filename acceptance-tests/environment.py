@@ -21,6 +21,7 @@ from pages.monitor import Monitor
 from pages.not_found_page import NotFoundPage
 from pages.overview_page import OverviewPage
 from pages.own_product import OwnProduct
+from pages.server_commands import ServerCommands
 from pages.server_log import ServerLog
 from pages.sign_in_page import SignInPage
 from pages.standard_setup import StandardSetup
@@ -41,6 +42,7 @@ SCREEN_FEATURES = (
     "Logs and health",
     "Stored data",
     "Running Work",
+    "Server Commands",
 )
 
 
@@ -95,6 +97,7 @@ def before_scenario(context, scenario):
     context.project_commands = ProjectCommands(context.world)
     context.server_log = ServerLog(context.world)
     context.workers = Workers(context.world, context.catalog)
+    context.server_commands = ServerCommands(context.world, context.catalog, context.project_commands)
     context.container_host = ContainerHost(context.world)
     context.standard_setup = StandardSetup(context.world, context.container_host)
     if scenario.feature.name in SCREEN_FEATURES:
@@ -117,6 +120,9 @@ def after_scenario(context, scenario):
     workers = getattr(context, "workers", None)
     if workers is not None:
         workers.close()  # the scenario's workers, stopped, and its package folders
+    server_commands = getattr(context, "server_commands", None)
+    if server_commands is not None:
+        server_commands.close()  # the scenario's listener and scratch folder
     project_commands = getattr(context, "project_commands", None)
     if project_commands is not None:
         project_commands.close()  # the scenario's project folder

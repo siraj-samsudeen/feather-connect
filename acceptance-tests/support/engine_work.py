@@ -10,6 +10,14 @@ dataset's whole partition on a package version, through the engine's own
 functions (`add_run`, `start_run`, `add_task`, `ensure_partition`), in the
 default tenant, as the scheduler will. `stored` gives the records in the
 dataset's open versions: read, not yet sealed.
+
+For the server commands: `ended-read` adds a run of a flow with a read task,
+claimed and ended done or failed, as a worker would (`claim`, `finish`,
+`fail`); `failed-delivery` adds a deliver task, claimed and failed with a
+lasting error (until deliveries exist, #36, a deliver task names a delivery id
+of its own); `operator-value` gives a catalog entry an operator's value of a
+connector's setting through the store's helper, with its audit record, as no
+command takes a connector's setting yet.
 """
 
 import faulthandler
@@ -20,12 +28,16 @@ from uuid import UUID, uuid4
 
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.engine.attempts import LastingError, fail, finish
+from fcon_server.engine.claims import claim
 from fcon_server.engine.runs import NewRun, add_run, start_run
+from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.pool import OneConnectionEach
+from fcon_server.store.tables import OPERATOR_SETTING
 from fcon_server.store.transaction import Store
 from fcon_server.users.tenant import DEFAULT_TENANT
 
@@ -47,6 +59,10 @@ class _Data:
 _ENTRY = """
     SELECT id FROM fcon.catalog_entry
     WHERE tenant_id = %(tenant_id)s AND name = %(name)s AND kind = %(kind)s
+"""
+
+_NAMED = """
+    SELECT id FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND name = %(name)s
 """
 
 _OPEN_BLOCKS = """
@@ -82,6 +98,55 @@ def queue_read(store, context, asked):
     return {"task_id": str(task_id), "run_id": str(run_id)}
 
 
+def _named_id(tx, name):
+    """The id of the catalog entry named `name` in full, of any kind."""
+    rows = tx.fetch_all(_Id, _NAMED, {"name": name})
+    if len(rows) != 1:
+        raise SystemExit("expected %s in the catalog, found %d" % (name, len(rows)))
+    return rows[0].id
+
+
+def _claim_and_end(store, context, task_id, kind, outcome):
+    """The task claimed, as a worker claims it, and ended: done, or failed with a lasting error."""
+    with store.transaction(context) as tx:
+        claimed = claim(tx, default_settings(), kinds=[kind])
+        if claimed is None or claimed.id != task_id:
+            raise SystemExit("expected to claim the %s task %s, claimed %r" % (kind, task_id, claimed))
+        if outcome == "done":
+            finish(tx, claimed)
+        else:
+            fail(tx, claimed, LastingError(message=outcome))
+
+
+def ended_read(store, context, asked):
+    """A run of the flow, started, with a read task claimed and ended as `outcome` says: done, or failed saying it."""
+    with store.transaction(context) as tx:
+        flow_id = _named_id(tx, asked["flow"])
+        run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="backfill"))
+        start_run(tx, run_id)
+        task_id = add_task(tx, NewTask(kind="read", flow_id=flow_id, package_version=asked["version"], run_id=run_id))
+    _claim_and_end(store, context, task_id, "read", asked["outcome"])
+    return {"run_id": str(run_id), "task_id": str(task_id)}
+
+
+def failed_delivery(store, context, asked):
+    """A deliver task of the flow, its delivery an id of its own, claimed and failed saying `error`."""
+    with store.transaction(context) as tx:
+        flow_id = _named_id(tx, asked["flow"])
+        task_id = add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version=asked["version"],
+                                       delivery_id=new_id()))  # fmt: skip
+    _claim_and_end(store, context, task_id, "deliver", asked["error"])
+    return {"task_id": str(task_id)}
+
+
+def operator_value(store, context, asked):
+    """The operator's value of a setting of the entry named in full, written through the store's helper."""
+    with store.transaction(context) as tx:
+        entry_id = _named_id(tx, asked["name"])
+        tx.insert(OPERATOR_SETTING, {"entry_id": entry_id, "setting": asked["setting"], "value": asked["value"]})
+    return {"entry_id": str(entry_id)}
+
+
 def stored(store, context, asked):
     """The records in the open versions of the dataset, each a dict of its fields."""
     name = "%s.%s" % (asked["package"], asked["dataset"])
@@ -106,7 +171,13 @@ def _others(database_url):
         ).fetchall()
 
 
-WORK = {"queue-read": queue_read, "stored": stored}
+WORK = {
+    "queue-read": queue_read,
+    "stored": stored,
+    "ended-read": ended_read,
+    "failed-delivery": failed_delivery,
+    "operator-value": operator_value,
+}
 
 
 def main():
