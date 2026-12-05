@@ -1,7 +1,7 @@
 """Tests of `fcon check --env <name>`: the offline check, then what only the environment knows (server-commands, decision 6).
 
 The command line sends the project's catalog and the names of the settings `fcon.toml` gives
-values; the server's findings (`name-taken`, `setting-without-value`) join the offline ones in
+values; the server's findings (`setting-without-value`) join the offline ones in
 one report. With an environment, a setting with no value is the environment's to judge, so the
 offline warning for it gives way. Each test's project is a package of its own, as the server's
 tenant `default` is shared by the session's tests.
@@ -114,19 +114,6 @@ def test_a_value_in_the_project_passes(fcon: Fcon, package: str):
         file.write('\n[settings.orders]\nregion = "eu"\n')
 
     assert fcon("check", "--env", "staging")[0] == 0
-
-
-@pytest.mark.usefixtures("staging")
-def test_a_name_another_package_declares_on_the_environment_fails_the_check(fcon: Fcon, package: str, store: Store):
-    other = f"returns-{secrets.token_hex(3)}"
-    declared(store, other, f"{package}.orders")
-
-    code, output = fcon("check", "--env", "staging", "--json")
-
-    assert (code, findings(output)[0]) == (
-        1,
-        ("error", "name-taken", f"{package}.orders is already declared by {other} on staging"),
-    )
 
 
 @pytest.mark.usefixtures("staging")

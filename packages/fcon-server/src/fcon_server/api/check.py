@@ -3,12 +3,12 @@
 The command line sends what the project declares (its catalog, as `fcon build` writes it) and,
 for each dataset and route, the names of the settings the project's `fcon.toml` gives values.
 The server answers what only it can know, as findings in the project commands' form:
+`setting-without-value`, an error, for a setting a source or destination declares with no
+default (its schema's `required`), no value in the project, and no operator's value there. The
+command line adds them to the offline findings, in one report.
 
-- `name-taken`: a name the project declares that another package declares there;
-- `setting-without-value`: a setting a source or destination declares with no default
-  (its schema's `required`), no value in the project, and no operator's value there.
-
-Both are errors. The command line adds them to the offline findings, in one report.
+Names shared with another package need no check here: recording accepts only names prefixed
+with the package's own (R2.6), and a package's own duplicates are found offline.
 """
 
 from collections.abc import Mapping
@@ -45,27 +45,12 @@ class ProjectToCheck:
 
 
 @dataclass(frozen=True)
-class _Taken:
-    """An entry of another package with a name the project declares."""
-
-    name: str
-    kind: str
-    package: str
-
-
-@dataclass(frozen=True)
 class _Set:
     """A setting an operator gave a value, of the entry `name`."""
 
     name: str
     setting: str
 
-
-_TAKEN = """
-    SELECT name, kind, package FROM fcon.catalog_entry
-    WHERE tenant_id = %(tenant_id)s AND name = ANY(%(names)s) AND package <> %(package)s
-    ORDER BY name
-"""
 
 _SET = """
     SELECT e.name, s.setting
@@ -74,22 +59,6 @@ _SET = """
     WHERE s.tenant_id = %(tenant_id)s AND e.tenant_id = %(tenant_id)s
         AND e.name = ANY(%(names)s) AND s.value IS NOT NULL
 """
-
-
-def _taken(tx: Transaction, definitions: PackageDefinitions, environment: str) -> list[CheckFinding]:
-    """A finding for each name the project declares that another package declares in the environment."""
-    names = [each.name for each in definitions.definitions]
-    found = tx.fetch_all(_Taken, _TAKEN, {"names": names, "package": definitions.package})
-    return [
-        CheckFinding(
-            ERROR,
-            "name-taken",
-            f"{each.kind} {each.name}",
-            f"{each.name} is already declared by {each.package} on {environment}",
-            f"Give it another name: on {environment} the name is {each.package}'s.",
-        )
-        for each in found
-    ]
 
 
 def _required(definition: Definition) -> tuple[str, list[str]]:
@@ -129,7 +98,7 @@ def _without_value(tx: Transaction, project: ProjectToCheck, environment: str) -
 def check_project(
     store: Store, caller: Caller, environment: Environment, project: ProjectToCheck
 ) -> list[CheckFinding]:
-    """What the environment finds wrong with the project, for a developer: names taken, settings without a value."""
+    """What the environment finds wrong with the project, for a developer: settings without a value."""
     require(store, caller, Action.CHECK_PROJECT)
     with store.transaction(caller.context) as tx:
-        return [*_taken(tx, project.definitions, environment.name), *_without_value(tx, project, environment.name)]
+        return _without_value(tx, project, environment.name)

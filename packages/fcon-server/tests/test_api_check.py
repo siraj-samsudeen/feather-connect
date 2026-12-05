@@ -2,8 +2,8 @@
 
 The command line sends the project's catalog, as `fcon build` writes it, and the names of the
 settings the project gives values; the server answers findings in the project commands' form:
-`name-taken` for a name another package declares there, `setting-without-value` for a declared
-setting with no default, no project value and no operator value there. For a developer.
+`setting-without-value` for a declared setting with no default, no project value and no operator
+value there. For a developer.
 """
 
 import secrets
@@ -78,24 +78,7 @@ def test_a_project_with_nothing_wrong_has_no_finding(api: TestClient, make_token
     assert check(api, make_token(Role.DEVELOPER), {"catalog": catalog(a_package()), "settings": {}}) == []
 
 
-def test_a_name_another_package_declares_is_taken(api: TestClient, make_token: MakeToken, store: Store):
-    package, other = a_package(), a_package()
-    declared(store, other, f"{package}.orders")
-
-    findings = check(api, make_token(Role.DEVELOPER), {"catalog": catalog(package)})
-
-    assert findings == [
-        {
-            "level": "error",
-            "code": "name-taken",
-            "where": f"dataset {package}.orders",
-            "message": f"{package}.orders is already declared by {other} on staging",
-            "fix": f"Give it another name: on staging the name is {other}'s.",
-        }
-    ]
-
-
-def test_the_projects_own_names_are_not_taken(api: TestClient, make_token: MakeToken, store: Store):
+def test_the_projects_own_names_on_the_environment_are_no_finding(api: TestClient, make_token: MakeToken, store: Store):
     package = a_package()
     declared(store, package, f"{package}.orders")
 

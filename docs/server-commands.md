@@ -75,15 +75,15 @@ record.
 ## `fcon check --env`
 
 The command line sends the environment the package's catalog (what `fcon build` writes) and the
-names of the settings `fcon.toml` gives values, never their values. The server adds two kinds of
-finding, both errors:
+names of the settings `fcon.toml` gives values, never their values. The server adds one kind of
+finding, an error:
 
 | Code | When |
 |---|---|
-| `name-taken` | a flow, dataset or route the project declares is another package's name in that environment |
 | `setting-without-value` | a source's or destination's setting with no default in the code, no value in `fcon.toml`, and no operator's value in that environment |
 
-With an environment, the offline warning `setting-without-value` gives way to the environment's
+Names shared with another package need no check: recording takes only names prefixed with the
+package's own. With an environment, the offline warning `setting-without-value` gives way to the environment's
 answer. A package that cannot be imported, or whose name the catalog cannot take, is not sent.
 
 ## Exit codes
