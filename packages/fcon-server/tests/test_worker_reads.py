@@ -117,6 +117,18 @@ hanging = fc.Dataset("hanging", source=Hanging([], key="id"), key="id", change=f
 hanging_flow = fc.Flow("hanging-copy", hanging, to=[MemoryDestination("hanging-copy-destination")])
 moving = fc.Dataset("moving", source=Hanging([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
 moving_flow = fc.Flow("moving-copy", moving, to=[MemoryDestination("moving-copy-destination")])
+
+
+class Keyless(MemorySource):
+    # A source whose second block has a record without the dataset's key.
+
+    def read(self, ctx, pos, partition=None):
+        yield fc.Block([{"id": 1}], cursor={"offset": 1})
+        yield fc.Block([{"name": "no key"}], cursor={"offset": 2})
+
+
+keyless = fc.Dataset("keyless", source=Keyless([], key="id"), key="id", change=fc.Full())
+keyless_flow = fc.Flow("keyless-copy", keyless, to=[MemoryDestination("keyless-copy-destination")])
 """
 
 
@@ -378,3 +390,19 @@ def test_a_read_whose_host_did_not_start_is_tried_again_without_a_try_or_a_crash
         spent = tx.fetch_one(Spent, _SPENT, {"id": claimed.id})
     assert attempts == [Attempt("retried", "its package failed to start")]
     assert spent == Spent(0, 0)
+
+
+def test_a_read_whose_records_lack_the_key_fails_its_read_cleaned_up_its_host_not_reused(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "keyless")
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert ended == Ended("failed", None)
+    assert attempts == [Attempt("failed", "a record has no id, the dataset's key")]
+    assert stored_ids(store, tenant, recorded.hosted.package, "keyless") == []
+    assert host.is_mid_read or host.is_spent

@@ -419,3 +419,25 @@ def test_the_workers_log_names_tenant_worker_task_run_and_version_never_the_clai
     ]:
         assert any(line.startswith(event) and names in line for line in lines), (event, lines)
     assert str(ran.claim_token) not in caplog.text
+
+
+def test_a_task_whose_host_cannot_be_started_is_tried_again_and_the_worker_goes_on(
+    store: Store,
+    tenant: Context,
+    record_package: Callable[[str], HostedCode],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.WARNING, logger="fcon.worker")
+    code = record_package(DATASETS)
+    nowhere = replace(code, source=tmp_path / "no-such-folder")  # the host's working folder is missing
+    read = queue_read(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant, nowhere):
+        assert wait_for(lambda: bool(attempts_of(store, tenant, read)))
+        alive = [each.is_gone for each in listed(store, tenant)]
+
+    [attempt] = attempts_of(store, tenant, read)
+    assert attempt.startswith("retried: the worker could not run it: ")
+    assert alive == [False]
+    assert any(f"task={read}" in line and "could not run it" in line for line in caplog.messages)
