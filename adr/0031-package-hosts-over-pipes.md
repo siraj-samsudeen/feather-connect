@@ -32,6 +32,12 @@ folder on its import path: no `FCON_*` setting, no database address, no secret k
 lacks carry a type tag. A line over a size limit, or not a known message, ends the host as
 crashed.
 
+A version's hosts are a pool of single-task hosts: a host serves one task at a time (the protocol
+carries no task id), then waits idle for the next task of its version, so a task rarely pays
+seconds to start one; a worker has at most its tasks at once hosts, and one that crashed or was
+killed is never reused. A host that can't load its package's code exits with code 3, so failing
+to start is told from a crash without a new message (engine-workers, design decision 3).
+
 ### Consequences
 
 - Good, because a package's crash or hang is one process to kill, counted against the task it was
