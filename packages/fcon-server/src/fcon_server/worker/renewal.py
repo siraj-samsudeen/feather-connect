@@ -4,9 +4,9 @@ The task's lease is renewed every `renew_every` in a short transaction of its ow
 keeping the time of the last good renewal by `time.monotonic()`, which no change of the system's
 clock moves. A renewal that fails is tried again at the next tick. Once the last good one is older
 than the lease less one renewal (20 s of a 30 s lease), or at once when the claim is someone
-else's, the task is given up: `given_up` is set and `give_up` called (the supervisor kills the
+else's, the task is given up: its `given_up` is set and `give_up` called (the supervisor kills the
 host), and nothing more is written for it; the sweeper returns the task to the queue. A renewal
-that gives back the task's cancel flag sets `cancel_asked`: the read ends after its current block.
+that gives back the task's cancel flag sets its `cancel_asked`: the read ends after its current block.
 """
 
 import logging
@@ -14,32 +14,32 @@ import threading
 import time
 from collections.abc import Callable
 
-from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.leases import renew
-from fcon_server.engine.settings import Settings
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
+from fcon_server.worker.reads import RunningTask
 
 log = logging.getLogger("fcon.worker")
 
 
 class Renewal:
-    """Renews one claimed task's lease until `finish`, or gives the task up; `given_up` says whether it did."""
+    """Renews one running task's lease until `finish`, or gives the task up.
 
-    def __init__(
-        self, store: Store, context: Context, claimed: ClaimedTask, settings: Settings, give_up: Callable[[], None]
-    ) -> None:
+    It sets the task's `given_up` when it gives it up, and its `cancel_asked` when a renewal gives
+    back the cancel flag.
+    """
+
+    def __init__(self, store: Store, context: Context, task: RunningTask, give_up: Callable[[], None]) -> None:
         self._store = store
         self._context = context
-        self._claimed = claimed
-        self._settings = settings
+        self._task = task
+        self._claimed = task.claimed
+        self._settings = task.settings
         self._give_up = give_up
         self._finished = threading.Event()
-        self.given_up = threading.Event()
-        self.cancel_asked = threading.Event()
-        self._thread = threading.Thread(target=self._renew, name=f"fcon-renew-{claimed.id}", daemon=True)
+        self._thread = threading.Thread(target=self._renew, name=f"fcon-renew-{task.claimed.id}", daemon=True)
 
     def start(self) -> None:
         """Starts renewing."""
@@ -55,7 +55,7 @@ class Renewal:
         if self._kept_until_finished():
             return
         log.warning("task %s: given up, its lease is lost; the sweeper returns it", self._claimed.id)
-        self.given_up.set()
+        self._task.given_up.set()
         self._give_up()
 
     def _kept_until_finished(self) -> bool:
@@ -66,7 +66,7 @@ class Renewal:
             try:
                 with self._store.transaction(self._context) as tx:
                     if renew(tx, self._claimed, self._settings):
-                        self.cancel_asked.set()
+                        self._task.cancel_asked.set()
                 last_good = time.monotonic()
             except LeaseLostError:
                 return False

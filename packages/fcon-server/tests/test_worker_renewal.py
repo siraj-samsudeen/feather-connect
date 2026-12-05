@@ -27,6 +27,7 @@ from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import ConnectionSource, Store
+from fcon_server.worker.reads import RunningTask
 from fcon_server.worker.renewal import Renewal
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
@@ -68,7 +69,7 @@ def test_a_running_tasks_lease_is_renewed(
     claimed = claimed_task(store, tenant, flow_id, new_partition(tenant))
     gave_up = threading.Event()
 
-    renewal = Renewal(store, tenant, claimed, QUICK, gave_up.set)
+    renewal = Renewal(store, tenant, RunningTask(claimed, QUICK), gave_up.set)
     renewal.start()
     time.sleep(0.5)  # longer than the lease: only renewals keep it
     renewal.finish()
@@ -86,7 +87,7 @@ def test_a_task_whose_claim_is_someone_elses_is_given_up(
 ):
     claimed = claimed_task(store, tenant, flow_id, new_partition(tenant))
     gave_up = threading.Event()
-    renewal = Renewal(store, tenant, claimed, QUICK, gave_up.set)
+    renewal = Renewal(store, tenant, RunningTask(claimed, QUICK), gave_up.set)
     renewal.start()
 
     force_task(tenant, claimed.id, claim_token=new_id())  # another worker claimed it since
@@ -117,7 +118,7 @@ def test_a_task_whose_renewals_fail_for_the_lease_less_one_renewal_is_given_up(
     store = Store(database, SystemClock(), new_id)
     claimed = claimed_task(store, tenant, flow_id, new_partition(tenant))
     gave_up = threading.Event()
-    renewal = Renewal(store, tenant, claimed, QUICK, gave_up.set)
+    renewal = Renewal(store, tenant, RunningTask(claimed, QUICK), gave_up.set)
     renewal.start()
 
     database.down = True
@@ -135,7 +136,7 @@ def test_a_renewal_that_fails_is_tried_again_at_the_next_tick(
     store = Store(database, SystemClock(), new_id)
     claimed = claimed_task(store, tenant, flow_id, new_partition(tenant))
     gave_up = threading.Event()
-    renewal = Renewal(store, tenant, claimed, QUICK, gave_up.set)
+    renewal = Renewal(store, tenant, RunningTask(claimed, QUICK), gave_up.set)
     renewal.start()
 
     database.down = True
@@ -156,10 +157,11 @@ def test_a_renewal_notes_a_cancel_asked_for(
     force_task: Callable[..., None],
 ):
     claimed = claimed_task(store, tenant, flow_id, new_partition(tenant))
-    renewal = Renewal(store, tenant, claimed, QUICK, lambda: None)
+    task = RunningTask(claimed, QUICK)
+    renewal = Renewal(store, tenant, task, lambda: None)
     renewal.start()
 
     force_task(tenant, claimed.id, is_cancel_requested=True)
 
-    assert renewal.cancel_asked.wait(WITHIN_S)
+    assert task.cancel_asked.wait(WITHIN_S)
     renewal.finish()
