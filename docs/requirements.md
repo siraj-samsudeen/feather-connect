@@ -120,7 +120,7 @@ the requirement. **Status** is **Done** (every issue is closed and the specs sho
 **Partial** (some of it is built; the words after say what is missing), **Planned** (an issue exists,
 nothing is built) or **None** (no issue builds it yet). A Planned row may add what its issue leaves out.
 
-The change that closes an issue updates the Issues and Status of its requirements in the same PR.
+The change that closes an issue updates the Issues and Status of its requirements in the same PR (`AGENTS.md` § Project, convention 18).
 
 ### Area 1 — Writing a flow
 
