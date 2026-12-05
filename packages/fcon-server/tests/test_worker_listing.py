@@ -7,7 +7,7 @@ need that no live worker hosts.
 """
 
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -113,3 +113,24 @@ def test_a_heartbeat_shows_the_state_of_each_host(store: Store, tenant: Context)
     [listed] = list_workers(store, viewer(tenant)).workers
     assert listed.hosts == (ORDERS_1, Hosted("orders", "2.0"))
     assert listed.states == {ORDERS_1: "failing", Hosted("orders", "2.0"): "starting"}
+
+
+@dataclass(frozen=True)
+class WorkerId:
+    id: UUID
+
+
+def test_rows_of_workers_stopped_or_gone_for_over_a_week_are_removed_when_a_worker_starts(
+    store: Store, tenant: Context, force_worker: Callable[..., None]
+):
+    long_ago, days_ago = datetime.now(UTC) - timedelta(days=8), datetime.now(UTC) - timedelta(days=6)
+    stopped_long_ago, gone_long_ago, stopped_days_ago = (start_worker(store, tenant, "0.0.0", ()) for _ in range(3))
+    force_worker(tenant, stopped_long_ago, stopped_at=long_ago)
+    force_worker(tenant, gone_long_ago, last_heard_at=long_ago)
+    force_worker(tenant, stopped_days_ago, stopped_at=days_ago)
+
+    started = start_worker(store, tenant, "0.0.0", ())
+
+    with store.transaction(tenant) as tx:
+        rows = tx.fetch_all(WorkerId, "SELECT id FROM fcon.worker WHERE tenant_id = %(tenant_id)s ORDER BY id", {})
+    assert {row.id for row in rows} == {stopped_days_ago, started}
