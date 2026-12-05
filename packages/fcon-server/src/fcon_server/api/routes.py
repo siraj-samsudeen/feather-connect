@@ -15,9 +15,11 @@ from starlette.requests import Request
 
 from fcon_server.api import runs
 from fcon_server.api.access import api_caller, json_body
+from fcon_server.api.check import CheckFinding, ProjectToCheck, check_project
 from fcon_server.api.environment import LONGEST_REASON, Environment
 from fcon_server.api.errors import ApiRoute, bad_request
 from fcon_server.api.status import Status, environment_status
+from fcon_server.catalog.definitions import CodeValueError, NotDefinitionsError, read_definitions
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller
 
@@ -51,6 +53,26 @@ def _with_reason(caller: Caller, body: dict[str, object]) -> Caller:
     return replace(caller, context=replace(caller.context, reason=reason))
 
 
+def _project(body: dict[str, object]) -> ProjectToCheck:
+    """The project the body sends: its `catalog`, and `settings`, each dataset's or route's settings given values.
+
+    Raises `ApiError` (422) when the catalog is not a package version's definitions, or the
+    settings are not lists of names by full name.
+    """
+    try:
+        definitions = read_definitions(body.get("catalog"))
+    except (NotDefinitionsError, CodeValueError) as err:
+        raise bad_request(
+            f"the catalog is not a package's definitions: {err}", "Send what fcon build writes."
+        ) from None
+    settings: object = body.get("settings", {})
+    lists = cast(dict[str, object], settings) if isinstance(settings, dict) else None
+    if lists is None or not all(isinstance(names, list) for names in lists.values()):
+        raise bad_request("settings is not a list of names for each name", 'Send {"<full name>": ["<setting>", ...]}.')
+    given = {name: frozenset(map(str, cast(list[object], names))) for name, names in lists.items()}
+    return ProjectToCheck(definitions, given)
+
+
 def router(environment: Environment) -> APIRouter:
     """The API's routes, for the server's `environment`."""
     routes = APIRouter(prefix="/api/v1", dependencies=[Depends(api_caller)], route_class=ApiRoute)
@@ -80,5 +102,10 @@ def router(environment: Environment) -> APIRouter:
         """Requeues a failed task at the row version the body names, with its reason."""
         row_version = _row_version(body)
         return runs.retry(_store(request), _with_reason(caller, body), environment, task_id, row_version)
+
+    @routes.post("/check")
+    def check(request: Request, caller: Calling, body: Body) -> dict[str, list[CheckFinding]]:
+        """What the environment finds wrong with the project the body sends."""
+        return {"findings": check_project(_store(request), caller, environment, _project(body))}
 
     return routes
