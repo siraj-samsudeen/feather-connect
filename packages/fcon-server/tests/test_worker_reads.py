@@ -336,3 +336,20 @@ def test_a_read_stopped_over_its_time_limit_is_tried_again_spending_a_try_only_w
     assert tries == Tries("queued", tries_spent)
     assert attempts == [Attempt("retried", "over its time limit")]
     assert stored_ids(store, tenant, recorded.hosted.package, dataset) == []
+
+
+def test_a_read_whose_cancel_is_asked_for_ends_cancelled_after_its_current_block(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, force_task: Callable[..., None]
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "moving")  # it hangs after its first block
+    force_task(tenant, claimed.id, is_cancel_requested=True)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert ended == Ended("cancelled", None)
+    assert attempts == [Attempt("cancelled", None)]
+    assert stored_ids(store, tenant, recorded.hosted.package, "moving") == []
+    assert host.is_spent
