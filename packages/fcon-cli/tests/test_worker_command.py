@@ -29,7 +29,7 @@ from fcon_server.store.tables import CATALOG_ENTRY, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.code import code_checksum
-from fcon_server.worker.heartbeats import Hosted, start_worker
+from fcon_server.worker.heartbeats import Hosted, beat, start_worker
 from fcon_server.worker.listing import list_workers
 
 pytestmark = pytest.mark.database
@@ -95,7 +95,7 @@ def test_the_list_of_workers_as_json_shows_each_worker_and_what_it_hosts(databas
     assert (worker["id"], worker["code_version"], worker["hosts"], worker["gone"]) == (
         str(worker_id),
         "0.0.0",
-        [{"package": "orders", "version": "1.0"}],
+        [{"package": "orders", "version": "1.0", "state": "running"}],
         False,
     )
 
@@ -110,6 +110,18 @@ def test_the_list_of_workers_is_a_table_for_people(database: str, fcon: Fcon):
     assert heading.split() == ["WORKER", "CODE", "HOSTS", "LAST", "HEARD", "FROM", "STATE"]
     assert row.split()[:4] == [str(worker_id), "0.0.0", "orders", "1.0"]
     assert row.split()[-1] == "running"
+
+
+def test_the_table_names_a_host_that_is_not_running_with_its_state(database: str, fcon: Fcon):
+    worker_id = start_worker(store_on(database), DEFAULT, "0.0.0", (Hosted("orders", "1.0"), Hosted("orders", "2.0")))
+    beat(
+        store_on(database), DEFAULT, worker_id, {Hosted("orders", "1.0"): "running", Hosted("orders", "2.0"): "failing"}
+    )
+
+    code, output = fcon("workers")
+
+    assert code == 0
+    assert "orders 1.0, orders 2.0 (failing)" in output
 
 
 def queue_read(database_url: str, version: str) -> None:
