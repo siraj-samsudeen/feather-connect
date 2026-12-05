@@ -83,16 +83,16 @@ When the user lists the runs of "shop-flows.orders-sync" on "staging"
 Then the answer shows the failed run first, with its failed read task
 ```
 
-### Requirement: Retry a failed task
-The system SHALL let an operator retry a failed task, which is queued to run again.
+### Requirement: Retry a failed delivery
+The system SHALL let an operator retry a failed delivery task, which is queued to run again; a failed run itself is final and starts again as a new run.
 
 #### Scenario: The task shows as queued again
 
 ```gherkin
-Given the flow "shop-flows.orders-sync" on "staging" whose last run failed in its read task
+Given the flow "shop-flows.orders-sync" on "staging" whose delivery to "crm" failed
 And the user has an operator's token for "staging"
-When the user retries the failed read task
-Then the answer says the task is queued to run again
+When the user retries the failed delivery
+Then the answer says the delivery is queued to run again
 ```
 
 ### Requirement: A command beyond the token's role is refused and recorded
@@ -101,19 +101,10 @@ The system SHALL refuse a command the token's role does not allow, name the role
 #### Scenario: A viewer's token cannot retry
 
 ```gherkin
-Given the flow "shop-flows.orders-sync" on "staging" whose last run failed in its read task
+Given the flow "shop-flows.orders-sync" on "staging" whose delivery to "crm" failed
 And the user has a viewer's token for "staging"
-When the user retries the failed read task
+When the user retries the failed delivery
 Then the command fails, saying retrying needs an operator
-And the audit log records the refusal
-```
-
-#### Scenario: An operator's token cannot query
-
-```gherkin
-Given the user has an operator's token for "staging"
-When the user queries "staging" counting the orders
-Then the command fails, saying querying needs a developer
 And the audit log records the refusal
 ```
 
@@ -123,42 +114,30 @@ The system SHALL refuse a change made by a server command in a protected environ
 #### Scenario: "production" asks for a reason
 
 ```gherkin
-Given the flow "shop-flows.orders-sync" on the protected environment "production" whose last run failed in its read task
+Given the flow "shop-flows.orders-sync" on the protected environment "production" whose delivery to "crm" failed
 And the user has an operator's token for "production"
-When the user retries the failed read task without a reason
+When the user retries the failed delivery without a reason
 Then the command fails, saying "production" needs a reason for every change
 ```
 
 #### Scenario: The audit log keeps the reason
 
 ```gherkin
-Given the flow "shop-flows.orders-sync" on the protected environment "production" whose last run failed in its read task
+Given the flow "shop-flows.orders-sync" on the protected environment "production" whose delivery to "crm" failed
 And the user has an operator's token for "production"
-When the user retries the failed read task, giving the reason "the shop's server is back"
+When the user retries the failed delivery, giving the reason "the shop's server is back"
 Then the audit log records the retry with the reason "the shop's server is back"
 ```
 
-### Requirement: A name another package declares is found
-The system SHALL, when checking a project against an environment, report each flow, dataset or route name that another package there already declares.
-
-#### Scenario: The check names the other package
-
-```gherkin
-Given the package "returns-flows" on "staging" declares the dataset "shop-flows.orders"
-And the developer has started the flow "orders-sync" in an empty folder named "shop-flows"
-When the developer checks the project against "staging"
-Then the check fails, saying "shop-flows.orders" is already declared by "returns-flows" on "staging"
-```
-
 ### Requirement: A setting with no value anywhere is found
-The system SHALL, when checking a project against an environment, report each setting with no value in the code, the project or the environment.
+The system SHALL check a project against an environment as well as offline, reporting each setting with no value in the code, the project or the environment.
 
 #### Scenario: A value set on the environment passes
 
 ```gherkin
 Given the developer has started the flow "orders-sync" in an empty folder named "shop-flows"
 And its connector needs the setting "region", with no value in the code or the project
-And an operator has set "region" to "eu" on "staging"
+And an earlier version of "shop-flows" is on "staging", where an operator has set "region" to "eu"
 When the developer checks the project against "staging"
 Then the check passes with no finding
 ```
