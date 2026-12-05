@@ -19,7 +19,15 @@ from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_sdk.values import JsonValue
 from fcon_server.data.reading import BLOCK_SIZE, Read, start_read
 from fcon_server.data.versions import Dataset, ReadInProgressError
-from fcon_server.engine.attempts import LastingError, PassingError, end_crashed, fail, finish_read, retry
+from fcon_server.engine.attempts import (
+    LastingError,
+    PassingError,
+    end_crashed,
+    fail,
+    finish_cancelled,
+    finish_read,
+    retry,
+)
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.leases import renew
 from fcon_server.engine.settings import Settings
@@ -43,7 +51,12 @@ class _OverTime:
     moved: bool
 
 
-type _Ending = protocol.Done | protocol.Error | _Crashed | _OverTime
+@dataclass(frozen=True)
+class _Cancelled:
+    """How a read ends whose cancel was asked for: after its current block, its host killed."""
+
+
+type _Ending = protocol.Done | protocol.Error | _Crashed | _OverTime | _Cancelled
 
 OVER_TIME = "over its time limit"
 
@@ -123,25 +136,34 @@ class RunningTask:
     """A claimed task as its thread runs it: its claim, the engine's settings, and why its host was killed, if it was.
 
     `given_up` is set when its renewal gave it up (its lease lost), `over_time` when it ran past
-    its kind's time limit; either is set before the host is killed.
+    its kind's time limit; either is set before the host is killed. `cancel_asked` is set when a
+    renewal gives back the task's cancel flag.
     """
 
     claimed: ClaimedTask
     settings: Settings
     given_up: threading.Event = field(default_factory=threading.Event)
     over_time: threading.Event = field(default_factory=threading.Event)
+    cancel_asked: threading.Event = field(default_factory=threading.Event)
 
     def fence(self, tx: Transaction) -> None:
         """Renews the task's lease with its token inside a block's transaction: a lost claim rolls the block back."""
-        renew(tx, self.claimed, self.settings)
+        if renew(tx, self.claimed, self.settings):
+            self.cancel_asked.set()
 
 
-def _answers_into(read: Read, host: Host, task: RunningTask) -> protocol.Done | protocol.Error:
-    """Writes each block the host answers into the read, and logs its log lines, until its `done` or `error`."""
+def _answers_into(read: Read, host: Host, task: RunningTask) -> protocol.Done | protocol.Error | _Cancelled:
+    """Writes each block the host answers into the read, and logs its log lines, until its `done` or `error`.
+
+    After a block, a cancel asked for ends the read: its host is killed, being part way through.
+    """
     while True:
         answer = host.receive()
         if isinstance(answer, protocol.Block):
             read.add_block(answer.records, answer.cursor, answer.position, fence=task.fence)
+            if task.cancel_asked.is_set():
+                host.kill()
+                return _Cancelled()
         elif isinstance(answer, protocol.Log):
             log.info("task %s: %s", task.claimed.id, answer.message)
         elif isinstance(answer, protocol.Done | protocol.Error):
@@ -183,6 +205,8 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read | None, e
                 finish_read(tx, task.claimed, read.counts())
             case _Crashed():
                 end_crashed(tx, task.claimed, task.settings)
+            case _Cancelled():
+                finish_cancelled(tx, task.claimed)
             case _OverTime(moved=moved):
                 retry(tx, task.claimed, task.settings, PassingError(OVER_TIME, spends_try=not moved))
             case protocol.Error(error_class="passing"):
@@ -198,7 +222,8 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> N
     or answers a line that is not a message, before its `done` or `error` has crashed: the read is
     cleaned up and the crash counted on the task (`end_crashed`). A host killed over the time
     limit (`over_time`) is tried again; a read that was still reading spends no try. A host killed
-    because the task was `given_up` (its lease lost, `renewal.py`) writes nothing more. Raises
+    because the task was `given_up` (its lease lost, `renewal.py`) writes nothing more. A cancel
+    asked for ends the task cancelled after the current block, its read cleaned up. Raises
     `LeaseLostError` when a block finds the task's claim lost: that block is not written.
     """
     partition = _partition_of(store, context, task.claimed)
