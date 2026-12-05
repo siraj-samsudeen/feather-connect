@@ -29,6 +29,7 @@ from fcon_server.worker.renewal import Renewal
 log = logging.getLogger("fcon.worker")
 
 CODE_VERSION = version("fcon-server")  # the product's code a worker runs, shown in the list of workers
+READ_TIME_LIMIT_S = 3600.0  # an operator's setting, FCON_WORKER_READ_TIME_LIMIT (design decision 3)
 TASKS_AT_ONCE = 4  # an operator's setting, FCON_WORKER_TASKS (design decision 3)
 BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
 # On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
@@ -38,9 +39,10 @@ STOP_CHECK_S = 0.5
 
 @dataclass(frozen=True)
 class WorkerSettings:
-    """How a worker runs: how many tasks at once, its heartbeat's period, and the engine's numbers (leases, tries)."""
+    """How a worker runs: tasks at once, a read's time limit, its heartbeat's period, the engine's numbers (leases, tries)."""
 
     tasks_at_once: int = TASKS_AT_ONCE
+    read_time_limit_s: float = READ_TIME_LIMIT_S
     beat_every_s: float = BEAT_EVERY_S
     engine: Settings = field(default_factory=default_settings)
 
@@ -58,22 +60,27 @@ def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading
             log.warning("worker %s: a heartbeat failed, tried again in %.0f s: %s", worker_id, beat_every_s, err)
 
 
-def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: Settings) -> None:
+def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: WorkerSettings) -> None:
     """A task thread's work: runs the claimed read with a host of its version from the pool, its lease renewed.
 
     A lost lease (a renewal or a block finding the claim someone else's) gives the task up: its
-    host is killed and nothing more is written; the sweeper returns it.
+    host is killed and nothing more is written; the sweeper returns it. Past the read's time
+    limit its host is killed, and the read tried again.
     """
     task_context = replace(context, tenant_id=claimed.tenant_id)
     hosted = Hosted(package_of(store, task_context, claimed), claimed.package_version)
     host = hosts.take(hosted)
-    renewal = Renewal(store, task_context, claimed, settings, host.kill)
+    renewal = Renewal(store, task_context, claimed, settings.engine, host.kill)
+    task = RunningTask(claimed, settings.engine, renewal.given_up)
+    time_limit = threading.Timer(settings.read_time_limit_s, lambda: (task.over_time.set(), host.kill()))
     renewal.start()
+    time_limit.start()
     try:
-        run_read(store, task_context, RunningTask(claimed, settings, renewal.given_up), host)
+        run_read(store, task_context, task, host)
     except StoreError as err:
         log.warning("task %s: given up: %s", claimed.id, err)
     finally:
+        time_limit.cancel()
         renewal.finish()
         hosts.give_back(hosted, host)
 
@@ -121,7 +128,7 @@ def run_worker(
             stop.wait(STOP_CHECK_S)
             continue
         task = threading.Thread(
-            target=_run_task, args=(store, context, claimed, hosts, settings.engine), name=f"fcon-task-{claimed.id}"
+            target=_run_task, args=(store, context, claimed, hosts, settings), name=f"fcon-task-{claimed.id}"
         )
         task.start()
         running.append(task)
