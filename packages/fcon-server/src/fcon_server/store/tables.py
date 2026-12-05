@@ -59,6 +59,9 @@ ENGINE = (RUN, TASK, TASK_ATTEMPT)
 # A worker's heartbeat (engine-workers, design decision 6): only fcon_server.worker writes it.
 WORKER = Table("fcon.worker", key=("tenant_id", "id"), changes=True)
 
+# An API token (server-commands, design decision 1): only its SHA-256 is kept, never shown.
+API_TOKEN = Table("fcon.api_token", key=("tenant_id", "id"), changes=True, secret=frozenset({"token_hash"}))
+
 TABLES = (
     TENANT,
     USER,
@@ -71,4 +74,5 @@ TABLES = (
     *STORED_DATA,
     *ENGINE,
     WORKER,
+    API_TOKEN,
 )
