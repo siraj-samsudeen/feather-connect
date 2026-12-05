@@ -2,7 +2,8 @@
 
 The operator commands (`server`, `db`, `users`, `tokens`, `catalog`, `settings`, `data`, `worker`, `workers`) say every problem they stop for
 through the error helper (fcon_cli.problems) on stderr, with exit code 2. The project commands (`new`, `check`, `run`,
-`test`, `build`, fcon_cli.project) print a report of findings, as text or `--json`, and end with 0, 1 or 2.
+`test`, `build`, fcon_cli.project) and the server commands (`status`, `runs`, `retry`, fcon_cli.server_commands) print
+a report, as text or `--json`, and end with 0, 1 or 2.
 """
 
 import argparse
@@ -17,7 +18,7 @@ from typing import Any, NoReturn
 from fcon_cli import catalog as catalog_commands
 from fcon_cli import data as data_commands
 from fcon_cli import operator_settings as settings_commands
-from fcon_cli import problems
+from fcon_cli import problems, server_commands
 from fcon_cli import tokens as token_commands
 from fcon_cli import users as user_commands
 from fcon_cli import worker as worker_command
@@ -115,6 +116,7 @@ def _parser() -> argparse.ArgumentParser:
     workers = commands.add_parser("workers", help="list the workers, and the package versions no worker hosts")
     workers.add_argument("--json", action="store_true", help="answer in JSON")
     project_commands.add_parsers(commands)
+    server_commands.add_parsers(commands)
     return parser
 
 
@@ -312,6 +314,8 @@ def main(
             parser.error(f"unrecognized arguments: {' '.join(rest)}")
         if args.command in project_commands.COMMANDS:
             return project_commands.run_command(args, rest, cwd=Path.cwd(), environ=os.environ, out=sys.stdout)
+        if args.command in server_commands.COMMANDS:
+            return server_commands.run_command(args, cwd=Path.cwd(), environ=os.environ, out=sys.stdout)
         if _operator_command(args, clock):
             return 0
         settings = load_settings(os.environ, Path.cwd(), host=args.host, port=args.port)
