@@ -42,7 +42,7 @@ def _unexpected(environment: Environment, status: int | None = None) -> UsedWron
         environment,
         "unexpected-answer",
         f"{environment.name} {answered} not as Feather Connect's API does",
-        f"Check that {environment.url} is the address of a Feather Connect server of this version.",
+        f"Check that {environment.origin} is the address of a Feather Connect server of this version.",
     )
 
 
@@ -51,7 +51,7 @@ def _cannot_reach(environment: Environment) -> UsedWronglyError:
     return _refused(
         environment,
         "cannot-reach",
-        f"cannot reach {environment.name} at {environment.url}",
+        f"cannot reach {environment.name} at {environment.origin}",
         "Check the address, and that the server is running.",
     )
 
@@ -72,7 +72,7 @@ def _refusal(environment: Environment, err: urllib.error.HTTPError) -> UsedWrong
             environment,
             "redirect-refused",
             f"{environment.name} answered with a redirect, which is never followed, so the token goes nowhere else",
-            f"Give the address the server answers at itself, such as {environment.url} with https://.",
+            f"Give the address the server answers at itself, such as {environment.origin} with https://.",
         )
     if err.code == 401:
         variable = f"FCON_ENV_{environment.name.upper().replace('-', '_')}_TOKEN"

@@ -4,8 +4,9 @@
 `[environments.<name>]` in `fcon.local.toml`; the token is `FCON_ENV_<NAME>_TOKEN`, else `token`
 there (the name upper-cased, `-` as `_`). Neither ever comes from `fcon.toml`: a checked-in address
 paired with a developer's own token could send that token to a host a cloned project names, so
-an `[environments]` table there is refused. An address must be https, except to this machine.
-Every refusal is a `UsedWronglyError`, before anything is sent.
+an `[environments]` table there is refused. An address must be https, except to this machine,
+and name no user or password; its query and fragment are dropped, and messages say only its
+origin. Every refusal is a `UsedWronglyError`, before anything is sent.
 """
 
 import re
@@ -30,6 +31,12 @@ class Environment:
     name: str
     url: str
     token: str = field(repr=False)
+
+    @property
+    def origin(self) -> str:
+        """The address as messages say it: scheme://host[:port], never a path."""
+        parts = urlsplit(self.url)
+        return f"{parts.scheme}://{parts.netloc}"
 
 
 def _variable(name: str, what: str) -> str:
@@ -64,10 +71,20 @@ def _local_table(name: str, start: Path) -> Table:
 
 
 def _checked_url(name: str, url: str) -> str:
-    """The address, once it is https, or http to this machine; raises `UsedWronglyError` otherwise."""
+    """The address without its query or fragment, once it is https, or http to this machine, with no user in it.
+
+    Raises `UsedWronglyError` otherwise, never saying the address: a password in it is a secret.
+    """
     parts = urlsplit(url)
+    if parts.username is not None or parts.password is not None:
+        raise UsedWronglyError(
+            "address-has-user",
+            f"environment {name}",
+            f"the address of {name} names a user or a password",
+            "Put no name or password in the address: the token says who you are.",
+        )
     if (parts.scheme == "https" and parts.hostname) or (parts.scheme == "http" and parts.hostname in THIS_MACHINE):
-        return url
+        return parts._replace(query="", fragment="").geturl()
     raise UsedWronglyError(
         "address-not-https",
         f"environment {name}",

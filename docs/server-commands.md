@@ -60,7 +60,11 @@ token = "fcon_..."
   that token to a host a cloned project names. An `[environments]` table in `fcon.toml` is
   refused.
 - An address must start with `https://`, except to this machine (`localhost`, `127.0.0.1`,
-  `::1`). Anything else is refused before a byte is sent.
+  `::1`), and names no user or password (`https://user:...@host` is refused): the token says who
+  you are. Anything else is refused before a byte is sent. A query or fragment in the address is
+  dropped, and messages show only its `scheme://host:port`.
+- Spaces and line breaks around the token are dropped; a token with any other character than
+  letters, digits, `-` and `_` is refused, without showing it.
 - A redirect is never followed: it would carry the token elsewhere. Give the address the server
   answers at itself.
 - A command waits at most 60 seconds for the answer.
@@ -110,8 +114,9 @@ its `where` `environment <name>`, and the `code` below or the server's own.
 | `environment` | `check --env` | the name given to `--env`, beside the fields `fcon check` gives |
 
 The command line's own codes: `bad-environment-name`, `environments-in-project`, `no-address`,
-`no-token`, `address-not-https`, `bad-toml`, `token-not-valid`, `redirect-refused`,
-`cannot-reach`, `no-answer`, `unexpected-answer`, and `usage` for a bad argument.
+`no-token`, `bad-token`, `address-not-https`, `address-has-user`, `bad-toml`, `token-not-valid`,
+`redirect-refused`, `cannot-reach`, `no-answer`, `unexpected-answer`, and `usage` for a bad
+argument.
 
 ## The API
 

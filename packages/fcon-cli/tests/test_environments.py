@@ -146,3 +146,30 @@ def test_a_bad_token_is_never_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     code, output = fcon("status", "--env", "staging")
 
     assert (code, "firsthalf" in output, "secondhalf" in output) == (2, False, False)
+
+
+@pytest.mark.parametrize(
+    "url", ["https://user:hidden-word@staging.example.com", "http://elsewhere.example.com@localhost"]
+)
+def test_an_address_with_a_name_or_password_is_refused(tmp_path: Path, url: str):
+    environ = {"FCON_ENV_STAGING_URL": url, "FCON_ENV_STAGING_TOKEN": TOKEN}
+
+    assert refusal("staging", tmp_path, environ) == (
+        "address-has-user",
+        "the address of staging names a user or a password",
+        "Put no name or password in the address: the token says who you are.",
+    )
+
+
+def test_the_addresss_query_and_fragment_are_dropped(tmp_path: Path):
+    environ = {"FCON_ENV_STAGING_URL": f"{URL}/fcon?x=1#top", "FCON_ENV_STAGING_TOKEN": TOKEN}
+
+    assert environment("staging", tmp_path, environ).url == f"{URL}/fcon"
+
+
+@pytest.mark.parametrize(
+    ("url", "origin"),
+    [(f"{URL}/fcon/", URL), ("http://[::1]:8080/x", "http://[::1]:8080")],
+)
+def test_the_origin_is_the_scheme_host_and_port(url: str, origin: str):
+    assert Environment("staging", url, TOKEN).origin == origin

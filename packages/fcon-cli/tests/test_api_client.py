@@ -164,3 +164,18 @@ def test_a_token_that_cannot_be_sent_is_never_shown(fake: FakeServer):
         call(Environment("staging", f"http://127.0.0.1:{fake.server_port}", "fcon_firsthalf\nsecondhalf"), "GET", "/")
 
     assert "firsthalf" not in repr(raised.value.finding)
+
+
+def test_a_server_out_of_reach_is_said_by_its_origin_alone(free_port: int):
+    environment = Environment("staging", f"http://127.0.0.1:{free_port}/fcon", TOKEN)
+
+    assert refused(environment)[1] == f"cannot reach staging at http://127.0.0.1:{free_port}"
+
+
+def test_an_unexpected_answer_names_the_origin_alone(fake: FakeServer):
+    fake.body = b"[1]"
+    environment = Environment("staging", f"http://127.0.0.1:{fake.server_port}/fcon", TOKEN)
+
+    assert refused(environment)[2] == (
+        f"Check that http://127.0.0.1:{fake.server_port} is the address of a Feather Connect server of this version."
+    )
