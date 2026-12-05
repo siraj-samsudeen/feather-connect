@@ -260,3 +260,43 @@ def test_a_task_whose_claim_is_lost_mid_read_is_given_up_without_a_write(
         assert wait_for(lambda: f"task {read}: given up" in caplog.text)
 
     assert task_state(store, tenant, read) == "claimed"
+
+
+PID_DATASETS = """
+import os
+from pathlib import Path
+
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+
+class Noting(MemorySource):
+    # A source that notes the id of the process reading it.
+
+    def read(self, ctx, pos, partition=None):
+        with Path(%(pids)r).open("a", encoding="utf-8") as pids:
+            pids.write(str(os.getpid()) + " ")
+        yield from super().read(ctx, pos, partition)
+
+
+orders = fc.Dataset("orders", source=Noting([{"id": 1}], key="id"), key="id", change=fc.Full())
+orders_flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+returns = fc.Dataset("returns", source=Noting([{"id": 1}], key="id"), key="id", change=fc.Full())
+returns_flow = fc.Flow("returns-copy", returns, to=[MemoryDestination("returns-copy-destination")])
+"""
+
+
+def test_the_next_task_of_a_version_takes_its_warm_host(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode], tmp_path: Path
+):
+    pids = tmp_path / "pids.txt"
+    code = record_package(PID_DATASETS % {"pids": str(pids)})
+    first = queue_read(store, tenant, code.hosted.package, "orders")
+
+    with worker_running(store, tenant, code, settings=replace(QUICK, tasks_at_once=1)):
+        assert wait_for(lambda: task_state(store, tenant, first) == "done")
+        second = queue_read(store, tenant, code.hosted.package, "returns")
+        assert wait_for(lambda: task_state(store, tenant, second) == "done")
+
+    first_pid, second_pid = pids.read_text(encoding="utf-8").split()
+    assert second_pid == first_pid
