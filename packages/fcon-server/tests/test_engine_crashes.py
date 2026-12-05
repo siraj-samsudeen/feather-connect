@@ -15,10 +15,12 @@ import pytest
 
 from fcon_server.engine.attempts import end_crashed
 from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
@@ -86,3 +88,21 @@ def test_a_task_whose_host_crashes_three_times_fails(
         Attempt("retried", "its package crashed"),
         Attempt("failed", "its package crashed three times"),
     ]
+
+
+def test_a_crash_of_a_task_whose_claim_is_lost_is_not_counted(
+    store: Store,
+    tenant: Context,
+    flow_id: UUID,
+    new_partition: Callable[[Context], UUID],
+    force_task: Callable[..., None],
+):
+    task_id = queued_read(store, tenant, flow_id, new_partition(tenant))
+    claimed = claimed_now(store, tenant, force_task, task_id)
+    force_task(tenant, task_id, claim_token=new_id())
+
+    with pytest.raises(LeaseLostError), store.transaction(tenant) as tx:
+        end_crashed(tx, claimed, default_settings())
+
+    with store.transaction(tenant) as tx:
+        assert tx.fetch_one(Crashed, _CRASHED, {"id": task_id}) == Crashed("claimed", 0)

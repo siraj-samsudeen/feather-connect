@@ -13,7 +13,7 @@ import pytest
 
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import HostedCode, start_host
-from fcon_server.worker.protocol import Block, Done, Read
+from fcon_server.worker.protocol import Block, Done, ProtocolError, Read
 
 DATASETS = """
 import fcon_sdk as fc
@@ -78,3 +78,14 @@ def test_what_package_code_prints_does_not_break_the_hosts_answers(tmp_path: Pat
     host.stop()
 
     assert answers == [Block(records=[{"id": 1}], cursor={"offset": 1}, position={"offset": 1}), Done(records=1)]
+
+
+def test_a_host_that_writes_a_line_that_is_no_message_is_never_given_another_task(tmp_path: Path):
+    host = start_host(hosted_code(tmp_path, "import os\nos.write(1, b'not a message' + bytes([10]))\n" + DATASETS))
+
+    with pytest.raises(ProtocolError):
+        host.receive()
+    host.kill()
+    host.close()
+
+    assert host.is_spent
