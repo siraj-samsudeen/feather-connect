@@ -55,14 +55,24 @@ class Answer(BaseHTTPRequestHandler):
         """Says nothing: the tests read what was recorded."""
 
 
-@pytest.fixture
-def fake() -> Iterator[FakeServer]:
+def running() -> Iterator[FakeServer]:
     server = FakeServer()
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield server
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def fake() -> Iterator[FakeServer]:
+    yield from running()
+
+
+@pytest.fixture
+def proxy() -> Iterator[FakeServer]:
+    """A server standing in for a proxy the user's settings name."""
+    yield from running()
 
 
 def at(port: int) -> Environment:
@@ -179,3 +189,15 @@ def test_an_unexpected_answer_names_the_origin_alone(fake: FakeServer):
     assert refused(environment)[2] == (
         f"Check that http://127.0.0.1:{fake.server_port} is the address of a Feather Connect server of this version."
     )
+
+
+def test_a_call_to_this_machine_never_goes_through_a_proxy(
+    fake: FakeServer, proxy: FakeServer, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_port}")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    call(at(fake.server_port), "GET", "/api/v1/status")
+
+    assert (fake.paths, proxy.paths) == (["/api/v1/status"], [])

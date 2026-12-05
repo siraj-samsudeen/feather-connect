@@ -12,8 +12,9 @@ import json
 import urllib.error
 import urllib.request
 from typing import Any, cast
+from urllib.parse import urlsplit
 
-from fcon_cli.environments import Environment
+from fcon_cli.environments import THIS_MACHINE, Environment
 from fcon_cli.project.findings import UsedWronglyError
 
 WAIT_S = 60.0  # seconds: the longest a command waits for the server's answer (design decision 4)
@@ -27,8 +28,13 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return
 
 
-def _opener() -> urllib.request.OpenerDirector:
-    """The opener of one call, made anew so it reads the proxy settings as they are now."""
+def _opener(environment: Environment) -> urllib.request.OpenerDirector:
+    """The opener of one call, made anew so it reads the proxy settings as they are now.
+
+    A call to this machine goes through no proxy: it may be plain http, and a proxy would see the token.
+    """
+    if urlsplit(environment.url).hostname in THIS_MACHINE:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
     return urllib.request.build_opener(_NoRedirects())
 
 
@@ -115,7 +121,7 @@ def call(
         },
     )
     try:
-        with _opener().open(request, timeout=timeout_s) as answer:
+        with _opener(environment).open(request, timeout=timeout_s) as answer:
             status, raw = answer.status, answer.read()
     except urllib.error.HTTPError as err:
         with err:  # its body is read, then closed
