@@ -7,8 +7,10 @@ own and logged line by line, each line masked of every secret the host has been 
 `crash_of` classes a host that ended without saying why (host-boundary decision 7).
 """
 
+import contextlib
 import logging
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -118,6 +120,13 @@ class HostProcess:
         """
         if self.stopped_for is None:
             self.stopped_for = why
+        self._kill()
+
+    def _kill(self) -> None:
+        """Kills the host and, where there are process groups, every process it started; waits for the host."""
+        if sys.platform != "win32":
+            with contextlib.suppress(ProcessLookupError):  # a host that has ended has no group left
+                os.killpg(self._process.pid, signal.SIGKILL)  # its own session (`start_host`)
         self._process.kill()
         self._process.wait()
 
@@ -134,7 +143,7 @@ class HostProcess:
         try:
             exit_status = self._process.wait(timeout_s)
         except subprocess.TimeoutExpired:  # it said it crashed, or closed its output, yet runs on
-            self._process.kill()
+            self._kill()
             exit_status = self._process.wait()
         self._output.join(timeout_s)
         return crash_of(exit_status, self.stopped_for)
@@ -145,7 +154,10 @@ class HostProcess:
             self.outgoing.close()
         except OSError:  # a frame the host never read is left over: it has gone
             pass
-        self._process.wait()
+        try:
+            self._process.wait(OUTPUT_WAIT_S)
+        except subprocess.TimeoutExpired:  # a package that ignores its input ending would hold the pool
+            self._kill()
         self._output.join(OUTPUT_WAIT_S)
         self.incoming.close()
         self._folder.cleanup()

@@ -118,6 +118,14 @@ class ReadEnding:
     set_aside_count: int = 0
 
 
+LONGEST_REASON = 2_000  # characters of a host's reason that are kept
+
+
+def _storable(text: str) -> str:
+    """A text the host sent, as Postgres can store it: no NUL character, and cut at `LONGEST_REASON`."""
+    return text.replace("\0", "")[:LONGEST_REASON]
+
+
 class _Lasting(Exception):
     """A read that can't go on whatever is tried: its reason becomes the task's lasting error."""
 
@@ -149,7 +157,7 @@ def _checked(
                     raise _Lasting(f"the shape check failed the read: record {key}: {'; '.join(reasons)}")
                 raise ValueError("; ".join(reasons))
         except ValueError as err:
-            set_aside.append(SetAside(key, str(err)))
+            set_aside.append(SetAside(_storable(key), _storable(str(err))))
             continue
         passing.append(dict(each.record))
     return passing, set_aside
@@ -254,7 +262,7 @@ class _Session:
         return replace(
             self.done,
             outcome=cast(Outcome, outcome),
-            reason=None if reason is None else self.redactor.text(str(reason)),
+            reason=None if reason is None else _storable(self.redactor.text(str(reason))),
             retry_after=None if wait is None else timedelta(seconds=wait),
             complete=frame.header.get("complete") is True,
             calls=self.done.calls + _count(frame.header.get("calls")),

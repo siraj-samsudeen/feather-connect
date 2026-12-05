@@ -175,6 +175,20 @@ def read_cursor(store: Store, tenant: Context, read: Read) -> object:
     return None if row is None else row.read_cursor
 
 
+def test_closing_a_host_that_ignores_its_input_ending_kills_it(tmp_path: Path) -> None:
+    stubborn = subprocess.Popen(  # a package that ignores its input ending
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    host = HostProcess(stubborn, tempfile.TemporaryDirectory(dir=tmp_path))
+
+    host.close()
+
+    assert stubborn.poll() is not None
+
+
 class TestARealHost:
     def test_a_read_crosses_block_by_block_into_open_versions(
         self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
@@ -665,6 +679,15 @@ class TestAHostThatBreaksTheRules:
 
         assert "x****: raw ****" in caplog.text
         assert TOKEN not in caplog.text
+
+    def test_a_reason_is_stored_without_nul_characters(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(({"type": "end", "outcome": "lasting", "reason": "bad\0input"}, b""))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.reason == "badinput"
 
     def test_a_task_logging_without_end_has_its_lines_dropped_past_the_cap(
         self,

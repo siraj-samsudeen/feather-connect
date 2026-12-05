@@ -22,12 +22,13 @@ from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.hosting.session import ReadEnding
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 from fcon_server.worker.hosts import Host, HostedCode, start_host
-from fcon_server.worker.reads import NoLookups, RunningTask, run_read
+from fcon_server.worker.reads import INCOMPLETE, NoLookups, RunningTask, run_read
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
@@ -400,3 +401,22 @@ def test_a_read_whose_write_raises_stops_its_host_and_cleans_up(
 
     assert host.is_spent
     assert stored_ids(store, tenant, recorded.hosted.package) == []
+
+
+def test_a_complete_read_said_done_before_its_last_block_fails_and_writes_nothing(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package)  # orders is read `Full()`
+
+    def done_early(*_args: object) -> ReadEnding:
+        return ReadEnding("done", complete=False)
+
+    monkeypatch.setattr("fcon_server.hosting.session.run_read", done_early)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert ended == Ended("failed", None)
+    assert attempts == [Attempt("failed", INCOMPLETE)]

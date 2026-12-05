@@ -13,7 +13,7 @@ or, when its lease was lost or the worker stopped it, left for the sweeper.
 import logging
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 from uuid import UUID
 
@@ -43,6 +43,7 @@ log = logging.getLogger("fcon.worker")
 
 OVER_TIME = "over its time limit"
 CRASHED = "its package crashed"
+INCOMPLETE = "its package said a complete read was done before its last block"
 
 
 class NoLookups:
@@ -218,4 +219,6 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host, code
         raise
     if ending.crash is not None or host.process.stopped_for is not None:
         host.is_spent = True  # it ended, or the session stopped it
+    if ending.outcome == "done" and complete and not ending.complete:  # a seal would take the unseen keys as gone
+        ending = replace(ending, outcome="lasting", reason=INCOMPLETE)
     _end(store, context, task, read, ending)
