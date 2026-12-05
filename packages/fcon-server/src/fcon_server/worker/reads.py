@@ -201,6 +201,7 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host, code
         with store.transaction(context) as tx:
             retry(tx, task.claimed, task.settings, PassingError(str(err), spends_try=False))  # waiting is no failure
         return
+    host.process.lines_logged = 0  # the host's output is capped per task, so a later task's crash is still logged
     try:
         ending = session.run_read(
             host.process,

@@ -76,6 +76,7 @@ class HostProcess:
         # Every secret the host was ever handed: its output is read on a thread of its own, so a line
         # printed during one task may be logged after it ended (found by the masking test).
         self.redactor = Redactor()
+        self.lines_logged = 0  # of its output, since its current task began: its caller resets it per task
         assert process.stdin is not None and process.stdout is not None and process.stderr is not None  # noqa: S101  # started with pipes
         self.outgoing: IO[bytes] = process.stdin
         self.incoming: IO[bytes] = process.stdout
@@ -93,15 +94,14 @@ class HostProcess:
             self._log_lines(stream)
 
     def _log_lines(self, stream: IO[bytes]) -> None:
-        """Logs the lines of the host's standard error until it ends (`_log_output`); past `LOGGED_LINES`, reads and drops them."""
-        logged = 0
+        """Logs the lines of the host's standard error until it ends (`_log_output`); past `LOGGED_LINES` in a task, reads and drops them."""
         while line := stream.readline(2 * _LONGEST_LINE):
             if not line.endswith(_NEWLINE):
                 while (rest := stream.readline(_LONGEST_LINE)) and not rest.endswith(_NEWLINE):
                     pass
-            logged += 1
-            if logged > LOGGED_LINES:
-                if logged == LOGGED_LINES + 1:
+            self.lines_logged += 1
+            if self.lines_logged > LOGGED_LINES:
+                if self.lines_logged == LOGGED_LINES + 1:
                     _log.warning(
                         "package host %d wrote more than %d lines; the rest are dropped",
                         self._process.pid,

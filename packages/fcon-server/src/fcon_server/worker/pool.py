@@ -42,9 +42,9 @@ class HostPool:
                     return host
                 ended.append(host)  # it died between tasks: no task's crash
             to_stop = self._room_for_one()
-        for each in ended if to_stop is None else [*ended, to_stop]:
-            each.close()
         try:
+            for each in ended if to_stop is None else [*ended, to_stop]:
+                each.close()
             return start_host(self._code_of[hosted])
         except BaseException:
             with self._lock:
