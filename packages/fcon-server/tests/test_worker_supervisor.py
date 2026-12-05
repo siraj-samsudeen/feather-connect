@@ -468,9 +468,13 @@ def test_a_task_whose_attempt_cannot_be_ended_is_logged_and_the_worker_goes_on(
             found = tx.fetch_one(Blocks, _BLOCKS)
         return 0 if found is None else found.count
 
-    with worker_running(Store(flaky, SystemClock(), new_id), tenant, code, settings=replace(QUICK, beat_every_s=60)):
+    with worker_running(
+        Store(flaky, SystemClock(), new_id), tenant, code, settings=replace(QUICK, beat_every_s=60, tasks_at_once=1)
+    ):
         assert wait_for(lambda: blocks() == 1)
-        flaky.failures = 3  # the second block, the read's clean-up and the attempt's end all meet the database down
+        # Running its one task, the worker claims no other: the second block, the read's clean-up and
+        # the attempt's end are the next three connections, and all meet the database down.
+        flaky.failures = 3
         assert wait_for(lambda: any(f"task={read}" in line and "not ended" in line for line in caplog.messages))
         heard = len(listed(store, tenant))
 
