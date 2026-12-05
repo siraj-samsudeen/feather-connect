@@ -1,0 +1,147 @@
+"""Runs and their tasks, and an operator's retry (server-commands, design decisions 5 and 6).
+
+For `fcon runs` and `fcon retry`, and the pages to come. The latest runs come newest first, of
+every flow or of one, each with its failed tasks (id, kind, row version), so a retry names the row
+version it read. A retry calls the engine's `retry_task` at that version (convention 13: changed
+by someone else otherwise); in a protected environment it needs a reason, which its audit record
+keeps.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
+
+from fcon_server.api.environment import Environment, require_a_reason
+from fcon_server.engine.operators import retry_task
+from fcon_server.store.errors import NotFoundError
+from fcon_server.store.tables import TASK
+from fcon_server.store.transaction import Store, Transaction
+from fcon_server.users.rights import Action, Caller, require
+
+LIMIT = 20  # runs listed unless told (design decision 6)
+MOST = 100
+
+
+@dataclass(frozen=True)
+class FailedTask:
+    """A failed task of a run: what a retry names."""
+
+    id: UUID
+    kind: str
+    row_version: int
+
+
+@dataclass(frozen=True)
+class ListedRun:
+    """A run as the list shows it: its flow, state, how and when it started, and its failed tasks."""
+
+    id: UUID
+    flow: str
+    state: str
+    started_by: str
+    created_at: datetime
+    failed_tasks: tuple[FailedTask, ...]
+
+
+@dataclass(frozen=True)
+class ShownTask:
+    """A task, its state and its row version, and its flow's name."""
+
+    id: UUID
+    kind: str
+    state: str
+    row_version: int
+    flow: str
+
+
+@dataclass(frozen=True)
+class _Run:
+    """A run as the list's query reads it."""
+
+    id: UUID
+    flow: str
+    state: str
+    started_by: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class _Failed:
+    """A failed task and the run it is of."""
+
+    id: UUID
+    kind: str
+    row_version: int
+    run_id: UUID
+
+
+_RUNS = """
+    SELECT r.id, e.name AS flow, r.state, r.started_by, r.created_at
+    FROM fcon.run r
+    JOIN fcon.catalog_entry e ON e.tenant_id = r.tenant_id AND e.id = r.flow_id
+    WHERE r.tenant_id = %(tenant_id)s AND e.tenant_id = %(tenant_id)s
+        AND (%(flow)s::text IS NULL OR e.name = %(flow)s)
+    ORDER BY r.created_at DESC, r.id DESC
+    LIMIT %(limit)s
+"""
+
+_FAILED = """
+    SELECT id, kind, row_version, run_id FROM fcon.task
+    WHERE tenant_id = %(tenant_id)s AND run_id = ANY(%(runs)s) AND state = 'failed'
+    ORDER BY created_at, id
+"""
+
+_TASK = """
+    SELECT t.id, t.kind, t.state, t.row_version, e.name AS flow
+    FROM fcon.task t
+    JOIN fcon.catalog_entry e ON e.tenant_id = t.tenant_id AND e.id = t.flow_id
+    WHERE t.tenant_id = %(tenant_id)s AND e.tenant_id = %(tenant_id)s AND t.id = %(id)s
+"""
+
+
+def latest_runs(store: Store, caller: Caller, *, flow: str | None = None, limit: int = LIMIT) -> list[ListedRun]:
+    """The latest `limit` runs, newest first, of the flow named `flow` or of every flow; for anyone who may see runs."""
+    require(store, caller, Action.SEE_RUNS)
+    with store.transaction(caller.context) as tx:
+        runs = tx.fetch_all(_Run, _RUNS, {"flow": flow, "limit": limit})
+        failed = tx.fetch_all(_Failed, _FAILED, {"runs": [run.id for run in runs]})
+    return [
+        ListedRun(
+            run.id,
+            run.flow,
+            run.state,
+            run.started_by,
+            run.created_at,
+            tuple(FailedTask(task.id, task.kind, task.row_version) for task in failed if task.run_id == run.id),
+        )
+        for run in runs
+    ]
+
+
+def _shown(tx: Transaction, task_id: UUID) -> ShownTask:
+    """The task `task_id`; raises `NotFoundError` when the tenant has none."""
+    found = tx.fetch_one(ShownTask, _TASK, {"id": task_id})
+    if found is None:
+        raise NotFoundError
+    return found
+
+
+def task(store: Store, caller: Caller, task_id: UUID) -> ShownTask:
+    """The task `task_id`, for anyone who may see runs; raises `NotFoundError` when the tenant has none."""
+    require(store, caller, Action.SEE_RUNS)
+    with store.transaction(caller.context) as tx:
+        return _shown(tx, task_id)
+
+
+def retry(store: Store, caller: Caller, environment: Environment, task_id: UUID, row_version: int) -> ShownTask:
+    """Requeues the failed task `task_id` at `row_version` for an operator, and gives it as it is now.
+
+    Raises `NeedsAReasonError` in a protected environment when the caller's context gives no
+    reason (audited), `NotFoundError`, `ChangedBySomeoneElseError` when the task is no longer at
+    `row_version`, and the engine's `StateMoveError` for a task a retry cannot requeue.
+    """
+    require(store, caller, Action.RETRY_TASKS)
+    require_a_reason(store, caller, environment, (TASK, str(task_id)))
+    with store.transaction(caller.context) as tx:
+        retry_task(tx, task_id, row_version)
+        return _shown(tx, task_id)
