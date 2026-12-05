@@ -1,0 +1,138 @@
+"""The `ctx` a host hands a connector's call (#49 round 1's table): a client of the supervisor, which holds the database.
+
+`Wire` is the host's end of the frames. `HostContext` carries the task's settings in force
+(resolved from the values read at the claim and the secrets handed over), a logger whose lines
+go to the supervisor with the secrets stripped, the clock, `cancelled`, `lookup(name)` and the
+shared web client. A lookup asks the supervisor once per batch of keys it has not seen in this
+block, and keeps every answer until the block boundary (#49 round 2).
+"""
+
+import logging
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import IO, Self
+
+from fcon_sdk.boundary.blocks import CrossingRecord, decode_block
+from fcon_sdk.boundary.frames import BLOCK_CAP, Frame, ProtocolError, read_frame, write_frame
+from fcon_sdk.boundary.secrets import Redactor
+from fcon_sdk.boundary.web import WebClient
+from fcon_sdk.settings import Settings
+
+type Record = Mapping[str, object]
+
+LONGEST_TEXT = 8_192  # characters of a log line or a reason sent: a header must stay under its cap
+
+
+def cut(text: str) -> str:
+    """`text` cut to `LONGEST_TEXT` characters, so a long message never makes its frame too large to send."""
+    return text[:LONGEST_TEXT]
+
+
+class Wire:
+    """The host's end of the frames: what it sends goes out with secrets stripped from the header's texts."""
+
+    def __init__(self, incoming: IO[bytes], outgoing: IO[bytes], body_cap: int = BLOCK_CAP) -> None:
+        self.incoming = incoming
+        self.outgoing = outgoing
+        self.body_cap = body_cap
+        self.redactor = Redactor()
+
+    def send(self, kind: str, body: bytes = b"", /, **fields: object) -> None:
+        """Sends one frame of type `kind` with `fields`, every text in them masked where it holds a secret.
+
+        Raises `ProtocolError` for a body over the cap.
+        """
+        write_frame(self.outgoing, {"type": kind, **masked(self.redactor, fields)}, body, self.body_cap)
+
+    def receive(self) -> Frame:
+        """The supervisor's next frame; raises `ProtocolError` when it has closed the wire."""
+        frame = read_frame(self.incoming, self.body_cap)
+        if frame is None:
+            raise ProtocolError("the supervisor closed the wire")
+        return frame
+
+
+class _ToSupervisor(logging.Handler):
+    """Sends each log line of a task's connector to the supervisor, as a `log` frame."""
+
+    def __init__(self, wire: Wire) -> None:
+        super().__init__()
+        self._wire = wire
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Sends the line; the wire strips the secrets."""
+        self._wire.send("log", level=record.levelname, logger=cut(record.name), message=cut(record.getMessage()))
+
+
+class Lookup:
+    """Another dataset's records by key, as the supervisor holds them, cached in the host until the block boundary."""
+
+    def __init__(self, name: str, wire: Wire, cache: dict[tuple[str, str], Record | None]) -> None:
+        self._name = name
+        self._wire = wire
+        self._cache = cache
+
+    def get(self, key: str) -> Record | None:
+        """The record of `key`, or None when the dataset has none."""
+        return self.get_many([key])[key]
+
+    def get_many(self, keys: Sequence[str]) -> dict[str, Record | None]:
+        """The records of `keys`, None for each the dataset has none of: one question to the supervisor for those not seen yet.
+
+        Raises `ProtocolError` when the supervisor answers with anything but the lookup's records.
+        """
+        missing = [key for key in dict.fromkeys(keys) if (self._name, key) not in self._cache]
+        if missing:
+            self._wire.send("lookup", dataset=self._name, keys=missing)
+            answer = self._wire.receive()
+            if answer.type != "lookup_result":
+                raise ProtocolError(f"a lookup was answered with {answer.type}")
+            found: dict[str, CrossingRecord] = {each.source_key: each for each in decode_block(answer.body)}
+            for key in missing:
+                self._cache[self._name, key] = found[key].record if key in found else None
+        return {key: self._cache[self._name, key] for key in keys}
+
+
+class HostContext:
+    """The `ctx` of one task in the host: its settings, logger, clock, cancel flag, lookups and web client."""
+
+    def __init__(self, settings: Settings | None, name: str, wire: Wire) -> None:
+        self.settings = settings
+        self.cancelled = False
+        self.http = WebClient()
+        self.log = logging.getLogger(f"fcon.flow.{name}")
+        self._handler = _ToSupervisor(wire)
+        self._wire = wire
+        self._looked_up: dict[tuple[str, str], Record | None] = {}
+
+    def __enter__(self) -> Self:
+        self.log.addHandler(self._handler)
+        self.log.setLevel(logging.INFO)  # the supervisor's own logger decides what it keeps
+        self.log.propagate = False  # the supervisor logs it; it never reaches the host's own output
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.log.removeHandler(self._handler)
+
+    def clock(self) -> datetime:
+        """The time now, in UTC."""
+        return datetime.now(UTC)
+
+    def lookup(self, name: str) -> Lookup:
+        """The dataset `name`'s records by key, as the supervisor serves them."""
+        return Lookup(name, self._wire, self._looked_up)
+
+    def next_block(self) -> None:
+        """Forgets what was looked up: called at each block boundary."""
+        self._looked_up.clear()
+
+
+def masked_record(redactor: Redactor, crossing: CrossingRecord) -> CrossingRecord:
+    """A crossing record with every secret value masked: its fields, its source key and its reason."""
+    invalid = None if crossing.invalid is None else redactor.text(crossing.invalid)
+    return CrossingRecord(redactor.text(crossing.source_key), masked(redactor, crossing.record), invalid)
+
+
+def masked(redactor: Redactor, mapping: Mapping[str, object]) -> dict[str, object]:
+    """The mapping with every secret value in it masked, field names too (#49 round 1: never in a log, an error or a payload)."""
+    return {redactor.text(key): redactor.value(value) for key, value in mapping.items()}

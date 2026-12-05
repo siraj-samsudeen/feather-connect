@@ -7,10 +7,15 @@ passing error (the block is tried again), `Fail` a lasting one of the whole bloc
 data: building one checks only what its own fields allow.
 """
 
+# pyarrow ships no type information; only `Block` uses it, to take an Arrow table as its records.
+# pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
+
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Literal, Self
+from typing import Literal, Protocol, Self, cast
+
+import pyarrow as pa
 
 from fcon_sdk.errors import FlowCodeError
 from fcon_sdk.values import Deleted, Partition, Position, checked_json
@@ -21,13 +26,21 @@ type BlockKind = Literal["complete", "changes", "starting"]
 type Status = Literal["applied", "already_current", "refused"]
 
 
+class Rows(Protocol):
+    """An Arrow table, as a block sees it: rows it can give as mappings."""
+
+    def to_pylist(self) -> list[dict[str, object]]:
+        """The table's rows, one mapping per row."""
+        ...
+
+
 @dataclass(frozen=True)
 class Block:
     """One block a source yields: records, the read cursor to resume after it, deletes, and whether it is the last.
 
     An empty read still yields `Block(last=True)`; a read that ends without a last block is
     incomplete and decides no deletes. `cursor` is None where there is none (`fetch`). Records
-    are plain mappings; Arrow tables come with the host boundary (build 4).
+    are plain mappings; an Arrow table given as the records becomes one mapping per row.
     """
 
     records: tuple[Record, ...] = ()
@@ -37,12 +50,13 @@ class Block:
 
     def __init__(
         self,
-        records: Iterable[Record] = (),
+        records: Iterable[Record] | Rows = (),
         cursor: Position = None,
         deletes: Iterable[Deleted] = (),
         last: bool = False,
     ) -> None:
-        object.__setattr__(self, "records", tuple(records))
+        rows = cast(Rows, records).to_pylist() if isinstance(records, pa.Table) else cast(Iterable[Record], records)
+        object.__setattr__(self, "records", tuple(rows))
         object.__setattr__(self, "cursor", checked_json(cursor, "a block's read cursor"))
         object.__setattr__(self, "deletes", tuple(deletes))
         object.__setattr__(self, "last", last)

@@ -162,6 +162,11 @@ class Read:
         self._records_read = 0
         self._unchanged = 0
 
+    @property
+    def dataset(self) -> Dataset:
+        """The dataset the read writes into."""
+        return self._dataset
+
     def add(self, records: Iterable[Mapping[str, object]]) -> None:
         """Adds the records in blocks of the settings' size, each with no cursor of its own."""
         for block in batched(records, self._settings.block_size, strict=False):
@@ -172,18 +177,17 @@ class Read:
         records: Sequence[Mapping[str, object]],
         cursor: object = None,
         position: object = None,
-        fence: Callable[[Transaction], None] | None = None,
+        fence: Callable[[Transaction], object] | None = None,
     ) -> None:
         """Adds one block of records in one short transaction, with the read cursor and a renewed lease.
 
         `cursor` is where the source is after these records (kept so a resumed read goes on from
         it); `position`, the dataset position they bring the read to, moved when it seals. A
         changes-only read whose candidates reach the settings' `seal_every` seals there.
-        `fence`, when given, runs first in the block's transaction: a worker's renews its task's
-        lease with the claim's token, so a block from a worker that lost its claim, raising there,
-        is rolled back (engine-workers, design decision 7).
-        Raises `ReadInProgressError` when a record's slice has another read open, and
-        `ValueError` for a record without its key or its slice's fields.
+        `fence`, when given, is called first in the block's transaction: a read task's lease
+        renewal (host-boundary decision 6), whose raise rolls the block back.
+        Raises `ReadInProgressError` when a record's slice has another read open, `ValueError`
+        for a record without its key or its slice's fields, and what `fence` raises.
         """
         rows = [self._record(fields) for fields in records]
         self._blocks += 1

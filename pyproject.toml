@@ -135,4 +135,8 @@ ignore_names = [
     "cancelled",
     "fetch",
     "list_all",
+    # Called from outside our code: `ctx.lookup` by a package's transforms; a test web API's handlers by http.server.
+    "lookup",
+    "do_GET",
+    "log_message",
 ]

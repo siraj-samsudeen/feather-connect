@@ -1,0 +1,749 @@
+"""One read task through a package host, from the supervisor's side (host-boundary tasks 3.1 to 3.3 and 5).
+
+Most tests start a real host process on a package module written for the test, and write into
+open versions in a real Postgres, fenced by a claimed task's lease. A host that breaks the rules
+(skipping its own checks, forging frames) is a scripted stand-in, since the real host keeps them.
+"""
+
+import io
+import logging
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import IO
+from uuid import UUID
+
+import pytest
+
+from fcon_sdk.boundary.blocks import CrossingRecord, encode_block
+from fcon_sdk.boundary.frames import Frame, read_frame, write_frame
+from fcon_sdk.boundary.secrets import Redactor
+from fcon_sdk.core.shape import read_shape
+from fcon_sdk.values import Partition
+from fcon_server.data.blocks import decode_records
+from fcon_server.data.reading import Read, start_read
+from fcon_server.data.versions import Dataset
+from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.settings import default_settings
+from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.hosting.process import Crash, HostProcess, StopReason, crash_of, host_environment, start_host
+from fcon_server.hosting.session import DatasetChecks, ReadRequest, run_read
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import Store
+
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
+
+TOKEN = "tok-3f9a-secret"
+ENGINE = default_settings()
+CHECKS = DatasetChecks(read_shape({"order_id": int, "amount": int}))
+
+SHOP = """
+import fcon_sdk as fc
+
+class ShopSettings(fc.Settings):
+    token: fc.Secret = fc.Secret("shop_token")
+
+class Shop(fc.Source):
+    settings = ShopSettings
+
+    def read(self, ctx, pos, partition=None):
+        print("the package printed", ctx.settings.token.reveal())
+        ctx.log.info("reading with %s", ctx.settings.token.reveal())
+        yield fc.Block([{"order_id": 1, "amount": 10, "note": "token " + ctx.settings.token.reveal()},
+                        {"order_id": 2, "amount": "ten"}], cursor={"page": 1})
+        yield fc.Block([{"order_id": 3, "amount": 30}], cursor={"page": 2}, last=True)
+
+orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
+"""
+
+
+def source(body: str) -> str:
+    """A package whose source runs `body` (indented as the read's own) and then yields one record."""
+    return f"""
+import os, time
+import fcon_sdk as fc
+from datetime import UTC, datetime, timedelta
+
+class Shop(fc.Source):
+    def read(self, ctx, pos, partition=None):
+{textwrap.indent(textwrap.dedent(body), " " * 8)}
+        yield fc.Block([{{"order_id": 1, "amount": 1}}], last=True)
+
+orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
+"""
+
+
+@dataclass
+class Package:
+    """A package folder for the test, and the module it holds."""
+
+    folder: Path
+    module: str = ""
+
+    def write(self, code: str) -> str:
+        self.module = f"shop_flows_{uuid.uuid4().hex}"
+        (self.folder / f"{self.module}.py").write_text(code, encoding="utf-8")
+        return self.module
+
+    def request(self, **changes: object) -> ReadRequest:
+        request = ReadRequest("shop-flows", 1, (self.module,), "orders", secrets={"shop_token": TOKEN})
+        return replace(request, **changes)  # pyright: ignore[reportArgumentType]  # the test's own changes
+
+
+@pytest.fixture
+def package(tmp_path: Path) -> Package:
+    return Package(tmp_path)
+
+
+@pytest.fixture
+def host(package: Package) -> Iterator[HostProcess]:
+    running = start_host([str(package.folder)])
+    yield running
+    running.close()
+
+
+def claimed_task(store: Store, tenant: Context, flow_id: UUID) -> ClaimedTask:
+    with store.transaction(tenant) as tx:
+        add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()))
+    with store.transaction(tenant) as tx:
+        claimed = claim(tx, ENGINE)
+    assert claimed is not None
+    return claimed
+
+
+@pytest.fixture
+def claimed(store: Store, tenant: Context, flow_id: UUID) -> ClaimedTask:
+    return claimed_task(store, tenant, flow_id)
+
+
+@pytest.fixture
+def read(store: Store, tenant: Context) -> Read:
+    return start_read(store, tenant, Dataset(id=new_id(), key_field="order_id"))
+
+
+class Customers:
+    """The lookups a test's supervisor serves: one customer."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, list[str]]] = []
+
+    def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
+        self.asked.append((dataset, list(keys)))
+        return {"c1": {"id": "c1", "name": "Ada"}} if "c1" in keys else {}
+
+
+def stored(store: Store, tenant: Context, read: Read) -> list[dict[str, object]]:
+    with store.transaction(tenant) as tx:
+        rows = tx.fetch_all(
+            Data,
+            "SELECT b.data FROM fcon.record_block b WHERE b.tenant_id = %(tenant_id)s AND b.kind = 'records'"
+            " AND b.version_id IN (SELECT v.id FROM fcon.version v"
+            " WHERE v.tenant_id = %(tenant_id)s AND v.read_id = %(read_id)s) ORDER BY b.number",
+            {"read_id": read.read_id},
+        )
+    return [record.fields for row in rows for record in decode_records(row.data)]
+
+
+@dataclass(frozen=True)
+class Data:
+    data: bytes
+
+
+@dataclass(frozen=True)
+class Cursor:
+    read_cursor: object
+
+
+def read_cursor(store: Store, tenant: Context, read: Read) -> object:
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            Cursor,
+            "SELECT read_cursor FROM fcon.version WHERE tenant_id = %(tenant_id)s AND read_id = %(read_id)s",
+            {"read_id": read.read_id},
+        )
+    return None if row is None else row.read_cursor
+
+
+class TestARealHost:
+    def test_a_read_crosses_block_by_block_into_open_versions(
+        self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(SHOP)
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert (ending.outcome, ending.complete, ending.blocks, ending.records) == ("done", True, 2, 2)
+        assert [(each.key, each.reason) for each in ending.set_aside] == [("2", "amount is a text, not a whole number")]
+        assert [record["order_id"] for record in stored(store, tenant, read)] == [1, 3]
+        assert read_cursor(store, tenant, read) == {"page": 2}
+
+    def test_a_secret_never_reaches_a_stored_record_a_log_line_or_the_hosts_output(
+        self,
+        store: Store,
+        tenant: Context,
+        host: HostProcess,
+        package: Package,
+        claimed: ClaimedTask,
+        read: Read,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        package.write(SHOP)
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+            host.close()
+
+        assert stored(store, tenant, read)[0]["note"] == "token ****"
+        assert "reading with ****" in caplog.text
+        assert "the package printed ****" in caplog.text
+        assert TOKEN not in caplog.text
+
+    def test_a_secret_used_as_a_field_name_is_stored_masked(
+        self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(
+            source(
+                'yield fc.Block([{"order_id": 2, "amount": 1, os.environ.get("X", "") + ctx.settings.token.reveal(): 1}])'
+            ).replace(
+                "class Shop(fc.Source):",
+                "class S(fc.Settings):\n    token: fc.Secret = fc.Secret('shop_token')\n\nclass Shop(fc.Source):\n    settings = S",
+            )
+        )
+
+        run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert "****" in stored(store, tenant, read)[0]
+        assert TOKEN not in str(stored(store, tenant, read))
+
+    def test_the_host_finds_no_server_variable_and_no_database_address(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        package.write(source('raise fc.Fail(" ".join(sorted(os.environ)))'))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert ending.outcome == "lasting"
+        assert "PYTHONPATH" in str(ending.reason)
+        assert "FCON_" not in str(ending.reason)
+
+    def test_only_allowlisted_variables_and_the_packages_path_are_kept(self) -> None:
+        parent = {"Path": "/bin", "FCON_DATABASE_URL": "postgresql://x", "AWS_SECRET": "s", "COVERAGE_RUN": "1"}
+
+        assert host_environment(parent, ["/pkg", "/lib"]) == {
+            "Path": "/bin",
+            "COVERAGE_RUN": "1",
+            "PYTHONPATH": os.pathsep.join(["/pkg", "/lib"]),
+        }
+
+    def test_the_host_does_not_start_in_the_workers_folder(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(source("raise fc.Fail(os.getcwd())"))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert ending.reason not in (os.getcwd(), str(package.folder))
+
+    def test_a_long_line_of_output_is_masked_before_it_is_cut(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        package.write(source(f'print("x" * 4090 + "{TOKEN}" + "y" * 100_000)'))
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+            host.close()
+
+        (said,) = [record.getMessage() for record in caplog.records if "said:" in record.getMessage()]
+        assert TOKEN[:6] not in said
+        assert len(said) < 4_200
+
+    def test_a_slice_read_hands_the_host_its_partition(
+        self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(source('yield fc.Block([{"order_id": 9, "amount": 1, "day": partition.values["day"]}])'))
+        day = Partition({"day": "2026-10-18"}, datetime(2026, 10, 18, tzinfo=UTC), datetime(2026, 10, 19, tzinfo=UTC))
+
+        run_read(host, claimed, ENGINE, read, package.request(partition=day), DatasetChecks(), Customers())
+
+        assert stored(store, tenant, read)[0]["day"] == "2026-10-18"
+
+    def test_a_retry_ends_passing_with_its_wait(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(source('raise fc.Retry(timedelta(seconds=90), "busy")'))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert (ending.outcome, ending.reason, ending.retry_after) == ("passing", "busy", timedelta(seconds=90))
+
+    def test_lookups_are_answered_by_the_supervisor(
+        self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(
+            SHOP
+            + textwrap.dedent("""
+                @orders.transform
+                def add_name(change, ctx):
+                    customer = ctx.lookup("customers").get("c1")
+                    return fc.SourceChange(change.key, {**change.record, "customer": customer["name"]})
+            """)
+        )
+        customers = Customers()
+
+        run_read(host, claimed, ENGINE, read, package.request(), CHECKS, customers)
+
+        assert customers.asked == [("customers", ["c1"]), ("customers", ["c1"])]  # once per block
+        assert {record["customer"] for record in stored(store, tenant, read)} == {"Ada"}
+
+    def test_a_cancel_asked_for_stops_the_read_at_the_next_block(
+        self,
+        store: Store,
+        tenant: Context,
+        host: HostProcess,
+        package: Package,
+        claimed: ClaimedTask,
+        read: Read,
+        force_task: Callable[..., None],
+    ) -> None:
+        package.write(SHOP)
+        force_task(tenant, claimed.id, is_cancel_requested=True)
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert (ending.outcome, ending.blocks) == ("cancelled", 1)
+
+    def test_a_lost_lease_writes_nothing_and_stops_the_task_not_the_host(
+        self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(SHOP)
+        stale = replace(claimed, claim_token=new_id())
+
+        ending = run_read(host, stale, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert (ending.outcome, ending.blocks) == ("lease_lost", 0)
+        assert stored(store, tenant, read) == []
+        again = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+        assert again.outcome == "done"
+
+    def test_running_out_of_memory_is_a_crash_the_task_caused(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(source("raise MemoryError()"))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert ending.outcome == "crashed"
+        assert ending.crash == Crash("out_of_memory", caused_by_task=True, exit_status=3)
+
+    def test_a_host_that_dies_mid_task_is_a_crash_the_task_caused(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(source("os._exit(5)"))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert (ending.outcome, ending.crash) == ("crashed", Crash("exited", caused_by_task=True, exit_status=5))
+
+    def test_a_host_stopped_for_its_time_limit_is_a_crash_the_task_caused(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
+    ) -> None:
+        package.write(source("time.sleep(60)"))
+        timer = threading.Timer(1.0, host.stop, args=("time_limit",))
+        timer.start()
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert ending.outcome == "crashed"
+        assert ending.crash is not None
+        assert (ending.crash.kind, ending.crash.caused_by_task) == ("time_limit", True)
+
+    def test_the_session_logs_one_line_when_it_ends_without_the_claims_token(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        package.write(SHOP)
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert f"read task {claimed.id} of tenant {claimed.tenant_id}, dataset orders, ended done" in caplog.text
+        assert "2 blocks, 2 records, 1 set aside, 0 calls" in caplog.text
+        assert str(claimed.claim_token) not in caplog.text
+
+
+def test_closing_a_host_whose_child_holds_its_output_does_not_wait_for_the_child(
+    package: Package, claimed: ClaimedTask, read: Read, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    package.write(
+        source('import subprocess, sys\nsubprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])')
+    )
+    running = start_host([str(package.folder)])
+    ending = run_read(
+        running, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers()
+    )  # starts the child
+    monkeypatch.setattr("fcon_server.hosting.process.OUTPUT_WAIT_S", 1.0)
+    started = time.monotonic()
+
+    running.close()
+
+    assert ending.outcome == "done"
+    assert time.monotonic() - started < 10
+
+
+def test_closing_a_host_whose_input_cannot_be_closed_still_ends_it(package: Package) -> None:
+    running = start_host([str(package.folder)])
+    real_input = running.outgoing
+    running.outgoing = _Unclosable()
+    running.stop("worker_stopping")
+
+    running.close()
+
+    assert running.ended().kind == "stopped"
+    real_input.close()
+
+
+class _Unclosable(io.BytesIO):
+    """An input whose first closing fails, as a pipe does on Windows with a frame left in it."""
+
+    failed = False
+
+    def close(self) -> None:
+        if not self.failed:
+            self.failed = True
+            raise OSError(22, "Invalid argument")
+        super().close()
+
+
+class TestCrashKinds:
+    @pytest.mark.parametrize(
+        ("status", "stopped_for", "crash"),
+        [
+            (-9, "lease_lost", Crash("stopped", caused_by_task=False, exit_status=-9)),
+            (1, "worker_stopping", Crash("stopped", caused_by_task=False, exit_status=1)),
+            (-9, "time_limit", Crash("time_limit", caused_by_task=True, exit_status=-9)),
+            (3, None, Crash("out_of_memory", caused_by_task=True, exit_status=3)),
+            (-11, None, Crash("signal", caused_by_task=True, exit_status=-11)),
+            (1, None, Crash("exited", caused_by_task=True, exit_status=1)),
+        ],
+    )
+    def test_how_a_host_ended_says_whether_its_task_caused_it(
+        self, status: int, stopped_for: StopReason | None, crash: Crash
+    ) -> None:
+        assert crash_of(status, stopped_for) == crash
+
+
+def test_a_host_that_stops_talking_but_runs_on_is_killed_when_its_end_is_awaited(tmp_path: Path) -> None:
+    pipe = subprocess.PIPE
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], stdin=pipe, stdout=pipe, stderr=pipe
+    )
+    host = HostProcess(process, tempfile.TemporaryDirectory(dir=tmp_path))
+
+    crash = host.ended(timeout_s=0.5)
+    host.close()
+
+    assert crash.caused_by_task
+
+
+class ScriptedHost:
+    """A host that sends frames written ahead, whatever it is told, and keeps what the supervisor sent it."""
+
+    def __init__(self, *frames: tuple[dict[str, object], bytes], broken: bool = False) -> None:
+        self.incoming: IO[bytes] = io.BytesIO()
+        for header, body in frames:
+            write_frame(self.incoming, header, body)
+        self.incoming.seek(0)
+        self.outgoing: IO[bytes] = _BrokenPipe() if broken else io.BytesIO()
+        self.redactor = Redactor()
+        self.stopped_for: StopReason | None = None
+
+    def stop(self, why: StopReason) -> None:
+        self.stopped_for = why
+
+    def ended(self, timeout_s: float = 10.0) -> Crash:
+        return crash_of(1, self.stopped_for)
+
+    def told(self) -> list[Frame]:
+        self.outgoing.seek(0)
+        return list(iter(lambda: read_frame(self.outgoing), None))
+
+
+class _BrokenPipe(io.BytesIO):
+    def write(self, data: object) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]  # refuses everything
+        raise BrokenPipeError
+
+
+def block(*records: CrossingRecord, **header: object) -> tuple[dict[str, object], bytes]:
+    fields: dict[str, object] = {"type": "block", "cursor": 1, "deletes": 0, "last": True, "read": len(records)}
+    return fields | {"calls": 2} | header, encode_block(records)
+
+
+END: tuple[dict[str, object], bytes] = ({"type": "end", "outcome": "done", "complete": True, "calls": 1}, b"")
+
+
+class TestAHostThatBreaksTheRules:
+    def test_records_that_skipped_the_hosts_checks_are_set_aside_by_the_supervisors(
+        self, store: Store, tenant: Context, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(
+            block(
+                CrossingRecord("1", {"order_id": 1, "amount": 10}),
+                CrossingRecord("2", {"order_id": 99, "amount": 20}),
+                CrossingRecord("3", {"order_id": 3, "amount": "thirty"}),
+                CrossingRecord("4", {"amount": 40}),
+                CrossingRecord("", {"amount": 50}, "the record has no order_id, the dataset's key"),
+            ),
+            END,
+        )
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert (ending.outcome, ending.records, ending.calls) == ("done", 1, 3)
+        assert [(each.key, each.reason) for each in ending.set_aside] == [
+            ("99", "a dataset transform changed the key from 2 to 99"),
+            ("3", "amount is a text, not a whole number"),
+            ("4", "a record has no order_id, the dataset's key"),
+            ("(no key)", "the record has no order_id, the dataset's key"),
+        ]
+        assert [record["order_id"] for record in stored(store, tenant, read)] == [1]
+        assert [frame.header for frame in host.told()][1:] == [{"type": "ack", "cancel": False}]
+
+    def test_a_misfit_fails_the_read_when_the_dataset_asks_and_the_host_is_told_to_stop(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(block(CrossingRecord("3", {"order_id": 3, "amount": "thirty"})))
+
+        ending = run_read(
+            host, claimed, ENGINE, read, package.request(), replace(CHECKS, fail_version=True), Customers()
+        )
+
+        assert (ending.outcome, ending.reason) == (
+            "lasting",
+            "the shape check failed the read: record 3: amount is a text, not a whole number",
+        )
+        assert host.told()[-1].header == {"type": "stop", "reason": ending.reason}
+
+    def test_deletes_a_source_reports_fail_the_read_until_they_can_be_stored(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(block(deletes=1))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert (ending.outcome, ending.reason) == (
+            "lasting",
+            "the source reported deletes; storing them from a read is not built yet",
+        )
+
+    def test_set_aside_reasons_and_keys_are_masked_and_logged_once_per_block(
+        self, claimed: ClaimedTask, read: Read, package: Package, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        host = ScriptedHost(
+            block(
+                CrossingRecord(TOKEN, {"order_id": TOKEN, "amount": 1}, f"a dataset transform failed: {TOKEN}"),
+                CrossingRecord("3", {"order_id": 3, "amount": "thirty"}),
+            ),
+            END,
+        )
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert next((each.key, each.reason) for each in ending.set_aside) == (
+            "****",
+            "a dataset transform failed: ****",
+        )
+        assert TOKEN not in caplog.text
+        assert (
+            len([record for record in caplog.records if "aside" in record.getMessage()]) == 2
+        )  # the block's, the end's
+
+    def test_calls_that_are_not_a_count_are_not_counted(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(block(calls=-5), ({"type": "end", "outcome": "done", "calls": True}, b""))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.calls == 0
+
+    @pytest.mark.parametrize(
+        "frame",
+        [
+            {"type": TOKEN},
+            {"type": "end", "outcome": TOKEN},
+            {"type": "end", "outcome": "passing", "retry_after_s": TOKEN},
+        ],
+    )
+    def test_a_reason_built_from_what_the_host_sent_is_masked(
+        self, claimed: ClaimedTask, read: Read, package: Package, frame: dict[str, object]
+    ) -> None:
+        ending = run_read(ScriptedHost((frame, b"")), claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.outcome == "lasting"
+        assert TOKEN not in str(ending.reason)
+
+    def test_a_key_the_store_cannot_keep_is_set_aside_and_a_cursor_it_cannot_keep_fails_the_read(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(
+            block(CrossingRecord("a\x00b", {"order_id": "a\x00b", "amount": 1}), cursor=None),
+            block(CrossingRecord("1", {"order_id": 1, "amount": 1}), cursor="a\x00b"),
+        )
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+
+        assert [(each.key, each.reason) for each in ending.set_aside] == [
+            ("a\x00b", "the key holds a NUL character, which the store cannot keep")
+        ]
+        assert (ending.outcome, ending.reason) == (
+            "lasting",
+            "the read cursor holds a NUL character, which the store cannot keep",
+        )
+
+    def test_a_slice_another_read_holds_ends_the_task_passing_and_stops_its_read(
+        self, store: Store, tenant: Context, package: Package, claimed: ClaimedTask
+    ) -> None:
+        dataset = Dataset(id=new_id(), key_field="order_id")
+        start_read(store, tenant, dataset, slices=[{}])  # a complete read holds the dataset's one slice
+        host = ScriptedHost(block(CrossingRecord("1", {"order_id": 1, "amount": 1})))
+
+        ending = run_read(
+            host, claimed, ENGINE, start_read(store, tenant, dataset), package.request(), CHECKS, Customers()
+        )
+
+        assert (ending.outcome, ending.blocks) == ("passing", 0)
+        assert str(ending.reason).startswith("another read holds a slice of the dataset")
+        assert host.told()[-1].header == {"type": "stop", "reason": ending.reason}
+
+    def test_a_host_gone_with_an_os_error_has_crashed(self, claimed: ClaimedTask, read: Read, package: Package) -> None:
+        host = ScriptedHost(block(CrossingRecord("1", {"order_id": 1, "amount": 1})))
+        host.outgoing = _Refusing(OSError(22, "Invalid argument"))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.outcome == "crashed"
+
+    def test_a_log_line_is_masked_again_by_the_supervisor(
+        self, claimed: ClaimedTask, read: Read, package: Package, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        host = ScriptedHost(
+            ({"type": "log", "level": "ERROR", "logger": f"x{TOKEN}", "message": f"raw {TOKEN}"}, b""), END
+        )
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert "x****: raw ****" in caplog.text
+        assert TOKEN not in caplog.text
+
+    def test_a_lookups_answer_over_the_block_cap_ends_the_task_lasting(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(({"type": "lookup", "dataset": "customers", "keys": ["c1"]}, b""))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(block_cap=100), CHECKS, Customers())
+
+        assert (ending.outcome, ending.reason) == (
+            "lasting",
+            "the answer to a lookup of customers is over the block cap of 100 bytes",
+        )
+
+    def test_a_forged_lookup_breaks_the_protocol(self, claimed: ClaimedTask, read: Read, package: Package) -> None:
+        host = ScriptedHost(({"type": "lookup", "dataset": "customers", "keys": [1]}, b""))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert (ending.outcome, host.stopped_for) == ("lasting", "protocol")
+        assert ending.reason == (
+            "the package host broke the protocol: a lookup must name a dataset and give keys as texts"
+        )
+
+    @pytest.mark.parametrize(
+        ("frame", "reason"),
+        [
+            (({"type": "shell"}, b""), "the host sent shell"),
+            (({"type": "block", "cursor": 1}, b"not arrow"), "the block is not Arrow IPC"),
+            (({"type": "end", "outcome": "won"}, b""), "a task cannot end won"),
+            (
+                ({"type": "end", "outcome": "passing", "retry_after_s": 1e300}, b""),
+                "a wait of 1e+300 seconds is not one a task can ask for",
+            ),
+            (({"type": "block"}, b"x" * 101), "a frame's body of 101 bytes is over the cap of 100"),
+        ],
+    )
+    def test_a_forged_frame_ends_the_task_lasting_and_stops_the_host(
+        self, claimed: ClaimedTask, read: Read, package: Package, frame: tuple[dict[str, object], bytes], reason: str
+    ) -> None:
+        host = ScriptedHost(frame)
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(block_cap=100), CHECKS, Customers())
+
+        assert (ending.outcome, ending.reason) == ("lasting", f"the package host broke the protocol: {reason}")
+        assert host.stopped_for == "protocol"
+
+    def test_a_host_that_sends_nothing_has_crashed(self, claimed: ClaimedTask, read: Read, package: Package) -> None:
+        ending = run_read(ScriptedHost(), claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert (ending.outcome, ending.crash) == ("crashed", Crash("exited", caused_by_task=True, exit_status=1))
+
+    def test_a_host_gone_in_the_middle_of_a_frame_has_crashed(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost()
+        host.incoming = io.BytesIO((256).to_bytes(4, "big") + b"{")  # a header of 256 bytes, cut after one
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.outcome == "crashed"
+
+    def test_a_host_gone_while_the_supervisor_talks_to_it_has_crashed(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        ending = run_read(ScriptedHost(broken=True), claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.outcome == "crashed"
+
+    def test_a_host_gone_before_it_is_told_to_stop_is_left(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(block(deletes=1))
+        host.outgoing = _BrokenAfter(1)
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.outcome == "lasting"
+
+
+class _Refusing(io.BytesIO):
+    """Refuses every write with the error it is given."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__()
+        self.error = error
+
+    def write(self, data: object) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]  # refuses everything
+        raise self.error
+
+
+class _BrokenAfter(io.BytesIO):
+    """Takes `frames` writes, then refuses."""
+
+    def __init__(self, frames: int) -> None:
+        super().__init__()
+        self.left = frames
+
+    def write(self, data: object) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]  # refuses after a few
+        if self.left == 0:
+            raise BrokenPipeError
+        self.left -= 1
+        return super().write(data)  # pyright: ignore[reportArgumentType]  # bytes, from write_frame

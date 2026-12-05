@@ -95,12 +95,44 @@ seal task, its row locked first. The sweeper reclaims expired leases (failing a 
 claims with no recorded end), catches missed wakes and closes ended days. The scheduler (#44)
 and the workers (#45) will run it.
 
+## The host boundary: package code apart from the database
+
+A package's code runs in a **package host**, a process started as `python -m fcon_sdk.boundary`
+with no `FCON_*` variable and no database address in its environment (R2.17). Its **supervisor**,
+in the worker, holds the database. They speak frames on the host's standard input and output: a
+JSON header and an optional Arrow IPC body, each length-prefixed and capped before it is read;
+nothing is ever unpickled (ADR 0031).
+
+```mermaid
+sequenceDiagram
+    participant S as Supervisor (fcon_server.hosting)
+    participant H as Package host (fcon_sdk.boundary)
+    S->>H: read (package, dataset, position, settings read at the claim, the task's own secrets)
+    loop each block
+        H->>S: lookup (keys) when a transform looks up
+        S->>H: lookup_result
+        H->>S: block (records beside their source keys, cursor, counted calls)
+        Note over S: second shape check and key check;<br/>write the block and renew the lease in one transaction
+        S->>H: ack (cancel asked for?) or stop (lease lost)
+    end
+    H->>S: end (done, cancelled, passing, lasting) or crash (out of memory)
+```
+
+The host runs the read, the dataset transforms and the shape check, masks the task's secrets in
+every record, log line and error, and waits for the answer to each block. The supervisor masks
+again, checks each record again, sets aside what fails with its reason, and writes the rest
+fenced by the task's lease, so a lost lease writes nothing and a cancel stops at the next block.
+A host that breaks the protocol ends its task with a lasting error and is stopped. How a host
+ended without saying is classed as the task's doing (out of memory, a signal, the time limit) or
+not (stopped for a lost lease or a stopping worker). The workers (#45) start and stop hosts and
+turn each ending into the engine's finish, retry, fail or cancel.
+
 ## Code: the three packages
 
 | Package | Holds | Never |
 |---|---|---|
-| `fcon-sdk` | The library flows are written with: declarations, connector base classes, settings and secrets, reading a package's declarations and writing its catalog file; `fcon_sdk.core`, the pure rules the server and the in-memory engine both run (ADR 0025); `fcon_sdk.engine`, the in-memory engine that runs a flow in one process; and `fcon_sdk.testing`, the test kit and the contract scenarios every engine passes (ADR 0026) | imports the server or the command line |
-| `fcon-server` | The web app, the store (database access), users and sessions, the catalog and operator settings, stored data, the engine; imports the flow library's core | is imported by flow code |
+| `fcon-sdk` | The library flows are written with: declarations, connector base classes, settings and secrets, reading a package's declarations and writing its catalog file; `fcon_sdk.core`, the pure rules the server and the in-memory engine both run (ADR 0025); `fcon_sdk.engine`, the in-memory engine that runs a flow in one process; `fcon_sdk.testing`, the test kit and the contract scenarios every engine passes (ADR 0026); and `fcon_sdk.boundary`, the package host and the frames it speaks | imports the server or the command line |
+| `fcon-server` | The web app, the store (database access), users and sessions, the catalog and operator settings, stored data, the engine, the supervisor's side of the host boundary; imports the flow library's core and boundary | is imported by flow code |
 | `fcon-cli` | The `fcon` command | holds business rules of its own |
 
 ## Data: the catalog and operator settings
