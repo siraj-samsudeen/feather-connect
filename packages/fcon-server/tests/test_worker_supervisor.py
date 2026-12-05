@@ -22,9 +22,11 @@ from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import ConnectionSource, Store
 from fcon_server.users.rights import Caller, Role
+from fcon_server.worker import supervisor
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import HostedCode
 from fcon_server.worker.listing import ListedWorker, list_workers
@@ -248,6 +250,25 @@ def test_a_worker_runs_a_read_of_a_version_it_hosts_to_its_end(
 
     with worker_running(store, tenant, code):
         assert wait_for(lambda: task_state(store, tenant, read) == "done")
+
+
+def test_a_task_whose_store_fails_is_given_up_and_the_worker_goes_on(
+    store: Store,
+    tenant: Context,
+    record_package: Callable[[str], HostedCode],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    code = record_package(DATASETS)
+    queue_read(store, tenant, code.hosted.package)
+
+    def raising(*_args: object) -> None:
+        raise StoreError("the database went away")
+
+    monkeypatch.setattr(supervisor, "run_read", raising)
+    caplog.set_level(logging.WARNING, logger="fcon.worker")
+    with worker_running(store, tenant, code):
+        assert wait_for(lambda: "given up: the database went away" in caplog.text)
 
 
 def test_a_worker_hosting_no_package_beats_and_claims_nothing(

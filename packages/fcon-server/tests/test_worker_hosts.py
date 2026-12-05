@@ -40,6 +40,7 @@ def test_a_stopped_host_is_spent_and_its_end_is_not_its_tasks_doing(tmp_path: Pa
     host = start_host(hosted_code(tmp_path))
 
     host.stop("lease_lost")
+    host.stop("time_limit")  # a time limit racing the lost lease: the first reason stands
     crash = host.ended()
     host.close()
 

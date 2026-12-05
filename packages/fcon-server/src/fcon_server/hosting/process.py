@@ -168,5 +168,9 @@ def start_host(package_paths: Sequence[str], parent: Mapping[str, str] | None = 
         stderr=subprocess.PIPE,
         env=host_environment(os.environ if parent is None else parent, [os.path.abspath(p) for p in package_paths]),
         cwd=folder.name,  # an empty folder, not the worker's, whose .env holds the server's secrets in development
+        # A process group (Windows) or session (elsewhere) of its own: a stop signal sent to the
+        # worker's group reaches the worker alone, which lets the current read end (engine-workers).
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
+        start_new_session=sys.platform != "win32",
     )
     return HostProcess(process, folder)

@@ -8,12 +8,14 @@ starts with no other tenant's task queued (`empty_queue`).
 
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from uuid import UUID
 
 import pytest
 
+from fcon_sdk.boundary.frames import ProtocolError
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.partitions import ensure_partition, parse_scheme
 from fcon_server.engine.claims import ClaimedTask, claim
@@ -21,10 +23,11 @@ from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 from fcon_server.worker.hosts import Host, HostedCode, start_host
-from fcon_server.worker.reads import RunningTask, run_read
+from fcon_server.worker.reads import NoLookups, RunningTask, run_read
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 
@@ -311,15 +314,41 @@ class Tries:
     tries_spent: int
 
 
+def read_moved(store: Store, tenant: Context, claimed: ClaimedTask) -> bool:
+    """Whether the task's read has written a block: an open version of its dataset has a read cursor."""
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(
+            Moved,
+            "SELECT count(*) > 0 AS moved FROM fcon.version AS version JOIN fcon.partition AS partition"
+            " ON partition.tenant_id = version.tenant_id AND partition.dataset_id = version.dataset_id"
+            " WHERE version.tenant_id = %(tenant_id)s AND partition.tenant_id = %(tenant_id)s"
+            " AND partition.id = %(partition_id)s AND version.state = 'open' AND version.read_cursor IS NOT NULL",
+            {"partition_id": claimed.partition_id},
+        )
+    return found is not None and found.moved
+
+
+@dataclass(frozen=True)
+class Moved:
+    moved: bool
+
+
 @pytest.mark.parametrize(("dataset", "tries_spent"), [("hanging", 1), ("moving", 0)])
 def test_a_read_stopped_over_its_time_limit_is_tried_again_spending_a_try_only_when_stuck(
     store: Store, tenant: Context, recorded: HostedCode, host: Host, dataset: str, tries_spent: int
 ):
     claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
     task = RunningTask(claimed, default_settings())
-    timer = threading.Timer(
-        3.0, lambda: host.stop("time_limit")
-    )  # time for a cold host to write a block  # as the supervisor stops it
+
+    def stop_over_time() -> None:
+        """As the supervisor stops it: 1 s after the read wrote its first block when it moves, else after 1 s."""
+        deadline = time.monotonic() + 30
+        while dataset == "moving" and not read_moved(store, tenant, claimed) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(1.0)
+        host.stop("time_limit")
+
+    timer = threading.Thread(target=stop_over_time)
     timer.start()
 
     run_read(store, tenant, task, host, recorded)
@@ -350,3 +379,24 @@ def test_a_read_whose_cancel_is_asked_for_ends_cancelled_after_its_current_block
     assert ended == Ended("cancelled", None)
     assert attempts == [Attempt("cancelled", None)]
     assert stored_ids(store, tenant, recorded.hosted.package, "moving") == []
+
+
+def test_a_lookup_is_refused_until_lookups_are_built():
+    with pytest.raises(ProtocolError, match="looking up customers is not built yet"):
+        NoLookups().records("customers", ["c1"])
+
+
+def test_a_read_whose_write_raises_stops_its_host_and_cleans_up(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package)
+
+    def raising(*_args: object) -> None:
+        raise StoreError("the database went away")
+
+    monkeypatch.setattr("fcon_server.hosting.session.run_read", raising)
+    with pytest.raises(StoreError):
+        run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    assert host.is_spent
+    assert stored_ids(store, tenant, recorded.hosted.package) == []
