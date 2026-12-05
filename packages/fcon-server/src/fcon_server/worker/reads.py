@@ -19,7 +19,7 @@ from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_sdk.values import JsonValue
 from fcon_server.data.reading import BLOCK_SIZE, Read, start_read
 from fcon_server.data.versions import Dataset, ReadInProgressError
-from fcon_server.engine.attempts import LastingError, PassingError, fail, finish_read, retry
+from fcon_server.engine.attempts import LastingError, PassingError, end_crashed, fail, finish_read, retry
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.leases import renew
 from fcon_server.engine.settings import Settings
@@ -30,7 +30,13 @@ from fcon_server.worker.hosts import Host
 
 log = logging.getLogger("fcon.worker")
 
-CRASHED = "its package crashed"  # a read's attempt whose host ended, or broke the protocol, before its answer
+
+@dataclass(frozen=True)
+class _Crashed:
+    """How a read ends whose host ended, or broke the protocol, before its answer."""
+
+
+type _Ending = protocol.Done | protocol.Error | _Crashed
 
 
 @dataclass(frozen=True)
@@ -139,7 +145,7 @@ def _partition_of(store: Store, context: Context, claimed: ClaimedTask) -> _Part
     return partition
 
 
-def _answer(read: Read, host: Host, task: RunningTask) -> protocol.Done | protocol.Error | None:
+def _answer(read: Read, host: Host, task: RunningTask) -> _Ending | None:
     """The host's last answer to the read, its blocks written; a crash's passing error; None when the task was given up."""
     try:
         return _answers_into(read, host, task)
@@ -147,23 +153,24 @@ def _answer(read: Read, host: Host, task: RunningTask) -> protocol.Done | protoc
         if task.given_up.is_set():
             return None
         log.warning("task %s: its package's host crashed: %s", task.claimed.id, err or "it ended")
-        return protocol.Error("passing", CRASHED)
+        return _Crashed()
 
 
-def _end(
-    store: Store, context: Context, task: RunningTask, read: Read | None, answer: protocol.Done | protocol.Error
-) -> None:
-    """Ends the task as the answer says: done with the read's counts, or tried again or failed, its read cleaned up."""
-    if read is not None and isinstance(answer, protocol.Error):
+def _end(store: Store, context: Context, task: RunningTask, read: Read | None, ending: _Ending) -> None:
+    """Ends the task as the read ended: done with its counts; else its read cleaned up, then tried again or failed."""
+    if read is not None and not isinstance(ending, protocol.Done):
         read.clean_up()
     with store.transaction(context) as tx:
-        if isinstance(answer, protocol.Done):
-            assert read is not None  # noqa: S101 - only a read that was started is done
-            finish_read(tx, task.claimed, read.counts())
-        elif answer.error_class == "passing":
-            retry(tx, task.claimed, task.settings, PassingError(answer.message))
-        else:
-            fail(tx, task.claimed, LastingError(answer.message))
+        match ending:
+            case protocol.Done():
+                assert read is not None  # noqa: S101 - only a read that was started is done
+                finish_read(tx, task.claimed, read.counts())
+            case _Crashed():
+                end_crashed(tx, task.claimed, task.settings)
+            case protocol.Error(error_class="passing"):
+                retry(tx, task.claimed, task.settings, PassingError(ending.message))
+            case _:  # a lasting error
+                fail(tx, task.claimed, LastingError(ending.message))
 
 
 def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> None:
@@ -171,7 +178,7 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> N
 
     A slice with a read open already is tried again later, as a passing error. A host that ends,
     or answers a line that is not a message, before its `done` or `error` has crashed: the read is
-    cleaned up and the task tried again, unless the task was `given_up` (its lease lost,
+    cleaned up and the crash counted on the task (`end_crashed`), unless the task was `given_up` (its lease lost,
     `renewal.py`), whose host is killed for it: then nothing more is written. Raises
     `LeaseLostError` when a block finds the task's claim lost: that block is not written.
     """
