@@ -174,8 +174,9 @@ def test_a_worker_runs_listed_until_a_stop_signal_then_ends_well(database: str, 
     process = subprocess.Popen(
         [sys.executable, "-m", "fcon_cli", "worker", "--package", str(folder)],
         cwd=tmp_path,
-        env={**os.environ, "FCON_DATABASE_URL": database},
+        env={**os.environ, "FCON_DATABASE_URL": database, "FCON_LOG_FORMAT": "text"},
         stdin=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         # Its own process group, so the stop signal reaches it alone.
         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         start_new_session=sys.platform != "win32",
@@ -187,8 +188,11 @@ def test_a_worker_runs_listed_until_a_stop_signal_then_ends_well(database: str, 
 
     stop_signal(process)
 
-    assert process.wait(timeout=WITHIN_S) == 0
+    _, log = process.communicate(timeout=WITHIN_S)
+    assert process.returncode == 0
     assert list_workers(store, viewer).workers == ()
+    assert b"INFO worker started: tenant=default worker=" in log
+    assert b"INFO worker stopped: tenant=default worker=" in log
 
 
 def test_a_worker_for_code_that_cannot_be_imported_does_not_start(database: str, fcon: Fcon, tmp_path: Path):
