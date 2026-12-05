@@ -37,6 +37,20 @@ def step_token_made(context, token, role, environment):
     _server(context).own_token(token, role)
 
 
+@given('the administrator has revoked the token "{token:Name}"')
+def step_token_revoked(context, token):
+    _server(context).revoke(token)
+
+
+@given('an administrator made the token "{token:Name}" with the {role:Name} role on "{environment:Name}" to last '
+       "{days:d} day, {ago:d} days ago")  # fmt: skip
+def step_token_made_days_ago(context, token, role, environment, days, ago):
+    _server(context).start(environment)
+    _server(context).add_token(token, role, expires_in_days=days)
+    _server(context).made_days_ago(token, ago)
+    _server(context).use_token(token)
+
+
 # -- When ------------------------------------------------------------------
 
 
@@ -56,3 +70,19 @@ def step_program_status(context, environment):
 @then('the answer names the environment "{environment:Name}"')
 def step_names_environment(context, environment):
     _ok(_server(context).names_environment(environment))
+
+
+@then('the command fails, saying the token is not valid for "{environment:Name}"')
+def step_token_not_valid(context, environment):
+    assert _server(context).environment == environment, _server(context).environment
+    _ok(_server(context).token_not_valid())
+
+
+@then("it says to ask an administrator for a new token")
+def step_ask_for_new_token(context):
+    _ok(_server(context).says_ask_for_new_token())
+
+
+@then('the audit log records the revocation of "{token:Name}"')
+def step_audit_revocation(context, token):
+    _ok(context.audit_log.token_revocation_problems(token))
