@@ -55,6 +55,7 @@ class Host:
         self._stdin = stdin
         self._stdout = stdout
         self.is_spent = False  # killed, ended, or broke the protocol: never given another task
+        self.has_answered = False  # it gave an answer: it started
 
     def send(self, message: Message) -> None:
         """Writes the message to the host's standard input; to a host that has ended, nothing: its answers end."""
@@ -71,10 +72,12 @@ class Host:
             self.is_spent = True
             raise EOFError
         try:
-            return decode_message(line)
+            answer = decode_message(line)
         except ProtocolError:
             self.is_spent = True
             raise
+        self.has_answered = True
+        return answer
 
     def stop(self) -> None:
         """Asks the host to leave and waits for it; kills it if it does not leave in time."""
