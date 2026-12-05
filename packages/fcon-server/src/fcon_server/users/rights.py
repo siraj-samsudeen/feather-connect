@@ -39,7 +39,6 @@ class Action(StrEnum):
     SEE_RUNS = "see runs"
     RETRY_TASKS = "retry tasks"
     CHECK_PROJECT = "check a project"
-    RUN_QUERY = "run queries"
     MANAGE_TOKENS = "manage API tokens"
 
 
@@ -52,7 +51,6 @@ RIGHTS = {
     Action.SEE_RUNS: Role.VIEWER,
     Action.RETRY_TASKS: Role.OPERATOR,
     Action.CHECK_PROJECT: Role.DEVELOPER,
-    Action.RUN_QUERY: Role.DEVELOPER,
     Action.MANAGE_TOKENS: Role.ADMINISTRATOR,
 }
 
