@@ -74,7 +74,7 @@ def test_a_heartbeat_shows_the_worker_heard_from_now(store: Store, tenant: Conte
     worker_id = start_worker(store, tenant, "0.0.0", (ORDERS_1,))
     force_worker(tenant, worker_id, last_heard_at=datetime.now(UTC) - timedelta(seconds=31))
 
-    beat(store, tenant, worker_id)
+    beat(store, tenant, worker_id, {ORDERS_1: "running"})
 
     [listed] = list_workers(store, viewer(tenant)).workers
     assert not listed.is_gone
@@ -95,3 +95,21 @@ def test_a_version_queued_reads_need_and_no_worker_hosts_is_pointed_out(
     start_worker(store, tenant, "0.0.0", (Hosted("orders", "2.0"),))
 
     assert list_workers(store, viewer(tenant)).unhosted == (ORDERS_1,)
+
+
+def test_a_started_worker_shows_its_hosts_running(store: Store, tenant: Context):
+    start_worker(store, tenant, "0.0.0", (ORDERS_1,))
+
+    [listed] = list_workers(store, viewer(tenant)).workers
+
+    assert listed.states == {ORDERS_1: "running"}
+
+
+def test_a_heartbeat_shows_the_state_of_each_host(store: Store, tenant: Context):
+    worker_id = start_worker(store, tenant, "0.0.0", (ORDERS_1, Hosted("orders", "2.0")))
+
+    beat(store, tenant, worker_id, {ORDERS_1: "failing", Hosted("orders", "2.0"): "starting"})
+
+    [listed] = list_workers(store, viewer(tenant)).workers
+    assert listed.hosts == (ORDERS_1, Hosted("orders", "2.0"))
+    assert listed.states == {ORDERS_1: "failing", Hosted("orders", "2.0"): "starting"}
