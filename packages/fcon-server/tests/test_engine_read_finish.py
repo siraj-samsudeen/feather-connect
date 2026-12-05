@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 
 from fcon_server.data.reading import ReadCounts
-from fcon_server.engine.attempts import finish_read
+from fcon_server.engine.attempts import PassingError, finish_read, retry
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
@@ -55,3 +55,27 @@ def test_a_finished_read_is_done_with_its_counts(
             {"id": claimed.id},
         )
     assert ended == Ended("done", [3, 1, 2])
+
+
+@dataclass(frozen=True)
+class Tries:
+    state: str
+    tries_spent: int
+
+
+def test_a_retry_that_spends_no_try_leaves_the_tries_spent(
+    store: Store, tenant: Context, flow_id: UUID, new_partition: Callable[[Context], UUID]
+):
+    """Engine-workers decision 3: a read over its time limit that was still moving its cursor spends no try."""
+    claimed = claimed_read(store, tenant, flow_id, new_partition(tenant))
+
+    with store.transaction(tenant) as tx:
+        retry(tx, claimed, default_settings(), PassingError("over its time limit", spends_try=False))
+
+    with store.transaction(tenant) as tx:
+        tries = tx.fetch_one(
+            Tries,
+            "SELECT state, tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": claimed.id},
+        )
+    assert tries == Tries("queued", 0)
