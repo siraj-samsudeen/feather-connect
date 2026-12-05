@@ -173,8 +173,9 @@ Package code is outside input to the supervisor (`security-baseline`):
 
 - [The host shares the worker's libraries until D-06] → One package's dependency clash shows as
   its host failing to start, shown as failing (R2.18), not as a crash of others.
-- [Threads and kills on Windows] → Kills use `Popen.kill()` on the host, which has no children of
-  its own; the inner tests run on Windows in CI (non-blocking until M1).
+- [Threads and kills on Windows] → A kill ends the host's whole process group (its tree on
+  Windows, `taskkill /T`), so a child process package code started can't hold the host's answers
+  open; the inner tests run on Windows in CI (non-blocking until M1).
 - [A worker's tenant until M2] → The claim still reads across tenants; the heartbeat's tenant is
   only the one it started in. M2 revisits, with the catalog check.
 
