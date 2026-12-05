@@ -5,6 +5,7 @@ Workers not stopped, each shown as gone once silent for `GONE_AFTER` by the data
 operator sees why that work waits. A read's package is its flow's, from the catalog.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import cast
@@ -12,18 +13,19 @@ from uuid import UUID
 
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Action, Caller, require
-from fcon_server.worker.heartbeats import Hosted
+from fcon_server.worker.heartbeats import Hosted, HostState
 
 GONE_AFTER = timedelta(seconds=30)  # three heartbeats of 10 s missed (#42 round 3)
 
 
 @dataclass(frozen=True)
 class ListedWorker:
-    """A worker as the list shows it: what it runs and hosts, when last heard from, and whether it is gone."""
+    """A worker as the list shows it: what it runs and hosts, each host's state, when last heard from, and whether it is gone."""
 
     id: UUID
     code_version: str
     hosts: tuple[Hosted, ...]
+    states: Mapping[Hosted, HostState]
     last_heard_at: datetime
     is_gone: bool
 
@@ -72,9 +74,12 @@ _UNHOSTED = """
 """
 
 
-def _hosted(hosts: object) -> tuple[Hosted, ...]:
-    """The package versions in a row's `hosts`, as the heartbeat wrote them."""
-    return tuple(Hosted(each["package"], each["version"]) for each in cast(list[dict[str, str]], hosts))
+def _states(hosts: object) -> dict[Hosted, HostState]:
+    """The package versions in a row's `hosts` and their states, as the heartbeat wrote them, in its order."""
+    return {
+        Hosted(each["package"], each["version"]): cast(HostState, each["state"])
+        for each in cast(list[dict[str, str]], hosts)
+    }
 
 
 def list_workers(store: Store, caller: Caller) -> WorkerListing:
@@ -84,6 +89,8 @@ def list_workers(store: Store, caller: Caller) -> WorkerListing:
         rows = tx.fetch_all(_Worker, _WORKERS, {"gone_after": GONE_AFTER})
         unhosted = tx.fetch_all(Hosted, _UNHOSTED, {"gone_after": GONE_AFTER})
     workers = (
-        ListedWorker(row.id, row.code_version, _hosted(row.hosts), row.last_heard_at, row.is_gone) for row in rows
+        ListedWorker(row.id, row.code_version, tuple(states), states, row.last_heard_at, row.is_gone)
+        for row in rows
+        for states in [_states(row.hosts)]
     )
     return WorkerListing(tuple(workers), tuple(unhosted))

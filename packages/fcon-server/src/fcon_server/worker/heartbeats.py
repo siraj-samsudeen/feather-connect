@@ -5,7 +5,9 @@ move only their own columns, by the database's clock (ADR 0029), without an audi
 lease's renewal does: they are no edit a person makes.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
@@ -23,30 +25,38 @@ class Hosted:
     version: str
 
 
-def hosts_json(hosted: tuple[Hosted, ...]) -> Jsonb:
-    """The hosted package versions as the row's `hosts` holds them: a list of {"package", "version"}."""
-    return Jsonb([{"package": each.package, "version": each.version} for each in hosted])
+# A hosted version's state (R2.18): running while the worker serves it (its hosts started on
+# demand), starting while its first host has not answered yet, failing once its host failed to
+# start, until a host of it answers.
+type HostState = Literal["starting", "running", "failing"]
+
+
+def hosts_json(states: Mapping[Hosted, HostState]) -> Jsonb:
+    """The hosted package versions as the row's `hosts` holds them: a list of {"package", "version", "state"}."""
+    return Jsonb([{"package": each.package, "version": each.version, "state": state} for each, state in states.items()])
 
 
 def start_worker(store: Store, context: Context, code_version: str, hosted: tuple[Hosted, ...]) -> UUID:
-    """Adds the row of a worker starting now, running the product's `code_version`; gives its id."""
+    """Adds the row of a worker starting now, running the product's `code_version`, its hosts running; gives its id."""
     with store.transaction(context) as tx:
-        values = {"code_version": code_version, "hosts": hosts_json(hosted), "started_at": tx.now()}
+        hosts = hosts_json(dict.fromkeys(hosted, "running"))
+        values = {"code_version": code_version, "hosts": hosts, "started_at": tx.now()}
         key = tx.insert(WORKER, values)
     return UUID(str(key["id"]))
 
 
-# Only when it was last heard from moves: no new row version, no audit record (see above).
+# Only when it was last heard from and its hosts' states move: no new row version, no audit
+# record (see above).
 _BEAT = """
-    UPDATE fcon.worker SET last_heard_at = statement_timestamp()
+    UPDATE fcon.worker SET last_heard_at = statement_timestamp(), hosts = %(hosts)s
     WHERE tenant_id = %(tenant_id)s AND id = %(id)s
 """
 
 
-def beat(store: Store, context: Context, worker_id: UUID) -> None:
-    """Marks the worker as heard from now, by the database's clock, in a short transaction of its own."""
+def beat(store: Store, context: Context, worker_id: UUID, states: Mapping[Hosted, HostState]) -> None:
+    """Marks the worker as heard from now, by the database's clock, with its hosts' `states`, in a transaction of its own."""
     with store.transaction(context) as tx:
-        tx.execute(_BEAT, {"id": worker_id})
+        tx.execute(_BEAT, {"id": worker_id, "hosts": hosts_json(states)})
 
 
 _STOP = """

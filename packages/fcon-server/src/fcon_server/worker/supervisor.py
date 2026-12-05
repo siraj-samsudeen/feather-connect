@@ -10,17 +10,17 @@ is running end, stops its hosts, and marks its row stopped.
 
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from importlib.metadata import version
-from uuid import UUID
 
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import Settings, default_settings
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
-from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
+from fcon_server.worker.heartbeats import Hosted, HostState, beat, start_worker, stop_worker
 from fcon_server.worker.hosts import HostedCode
 from fcon_server.worker.pool import HostPool
 from fcon_server.worker.reads import RunningTask, package_of, run_read
@@ -47,17 +47,23 @@ class WorkerSettings:
     engine: Settings = field(default_factory=default_settings)
 
 
-def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading.Event, beat_every_s: float) -> None:
-    """Marks the worker as heard from every `beat_every_s` until `stop` is set: the heartbeat thread's work.
+def _beat_until(
+    beat_now: Callable[[Mapping[Hosted, HostState]], None],
+    states: Callable[[], Mapping[Hosted, HostState]],
+    stop: threading.Event,
+    beat_every_s: float,
+) -> None:
+    """Marks the worker as heard from, with its hosts' `states`, every `beat_every_s` until `stop` is set.
 
-    A beat that fails (the database out of reach) is logged and tried again at the next one, so a
-    worker that is running is not shown as gone once the database is back.
+    The heartbeat thread's work. A beat that fails (the database out of reach) is logged and
+    tried again at the next one, so a worker that is running is not shown as gone once the
+    database is back.
     """
     while not stop.wait(beat_every_s):
         try:
-            beat(store, context, worker_id)
+            beat_now(states())
         except StoreError as err:
-            log.warning("worker %s: a heartbeat failed, tried again in %.0f s: %s", worker_id, beat_every_s, err)
+            log.warning("a heartbeat failed, tried again in %.0f s: %s", beat_every_s, err)
 
 
 def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: WorkerSettings) -> None:
@@ -110,14 +116,19 @@ def run_worker(
     Once stopped, its row says so, and the list of workers leaves it out.
     """
     worker_id = start_worker(store, context, CODE_VERSION, tuple(each.hosted for each in code))
+    code_of = {each.hosted: each for each in code}
     heartbeat = threading.Thread(
         target=_beat_until,
-        args=(store, context, worker_id, stop, settings.beat_every_s),
+        args=(
+            partial(beat, store, context, worker_id),
+            lambda: dict.fromkeys(code_of, "running"),
+            stop,
+            settings.beat_every_s,
+        ),
         name="fcon-heartbeat",
         daemon=True,
     )
     heartbeat.start()
-    code_of = {each.hosted: each for each in code}
     hosts = HostPool(code_of, settings.tasks_at_once)
     running: list[threading.Thread] = []
     while not stop.is_set():
