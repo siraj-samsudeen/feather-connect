@@ -7,6 +7,7 @@ lease's renewal does: they are no edit a person makes.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Literal
 from uuid import UUID
 
@@ -36,9 +37,23 @@ def hosts_json(states: Mapping[Hosted, HostState]) -> Jsonb:
     return Jsonb([{"package": each.package, "version": each.version, "state": state} for each, state in states.items()])
 
 
+# Rows of workers stopped or silent for over a week, removed as housekeeping when a worker starts
+# so the table stays small (decision 6): no edit a person makes, so no audit record.
+_REMOVE_OLD = """
+    DELETE FROM fcon.worker
+    WHERE tenant_id = %(tenant_id)s
+        AND (stopped_at < statement_timestamp() - %(kept)s OR last_heard_at < statement_timestamp() - %(kept)s)
+"""
+KEPT_FOR = timedelta(days=7)
+
+
 def start_worker(store: Store, context: Context, code_version: str, hosted: tuple[Hosted, ...]) -> UUID:
-    """Adds the row of a worker starting now, running the product's `code_version`, its hosts running; gives its id."""
+    """Adds the row of a worker starting now, running the product's `code_version`, its hosts running; gives its id.
+
+    Rows of workers stopped or gone for over `KEPT_FOR` are removed first.
+    """
     with store.transaction(context) as tx:
+        tx.execute(_REMOVE_OLD, {"kept": KEPT_FOR})
         hosts = hosts_json(dict.fromkeys(hosted, "running"))
         values = {"code_version": code_version, "hosts": hosts, "started_at": tx.now()}
         key = tx.insert(WORKER, values)
