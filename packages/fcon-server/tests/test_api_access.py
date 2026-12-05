@@ -17,9 +17,10 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.types import Message
 
+from fcon_server.api.access import api_caller
 from fcon_server.api.environment import Environment
 from fcon_server.api.routes import PREFIX, router
-from fcon_server.app import create_app
+from fcon_server.app import build_app, create_app
 from fcon_server.signing import SecretKeys
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store
@@ -180,3 +181,18 @@ def test_the_api_answers_503_when_the_database_does_not(make_token: MakeToken):
     answer = client.get("/api/v1/status", headers={"Authorization": f"Bearer {token}"})
 
     assert (answer.status_code, answer.json()["error"]["code"]) == (503, "database-unavailable")
+
+
+def test_a_bug_behind_an_api_route_stays_a_bug():
+    """Only the refusals the services define take the API's form; anything else reaches the error page."""
+
+    def broken() -> None:
+        raise RuntimeError("a bug")
+
+    app = build_app("postgresql://nobody:secret@127.0.0.1:9/nowhere", keys=KEYS, pool_size=1)
+    app.dependency_overrides[api_caller] = broken
+    client = TestClient(app, raise_server_exceptions=False)
+
+    answer = client.get("/api/v1/status")
+
+    assert (answer.status_code, answer.headers["content-type"].startswith("text/html")) == (500, True)
