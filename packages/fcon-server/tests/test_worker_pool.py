@@ -141,3 +141,18 @@ def test_a_version_is_starting_until_its_host_answers_then_running(code_of: dict
     pool.stop_all()
 
     assert (starting, answering) == ("starting", "running")
+
+
+def test_a_host_given_back_mid_read_is_killed_and_the_next_task_gets_a_fresh_one(code_of: dict[Hosted, HostedCode]):
+    pool = HostPool(code_of, size=2)
+    mid_read = pool.take(ORDERS_1)
+    mid_read.send(Read(dataset="orders", slice_values={}, position=None, block_size=5_000))
+    mid_read.receive()  # its first block; its `done` is still to come when its task ends in an error
+
+    pool.give_back(ORDERS_1, mid_read)
+    taken = pool.take(ORDERS_1)
+    pool.give_back(ORDERS_1, taken)
+    pool.stop_all()
+
+    assert taken is not mid_read
+    assert mid_read.exit_code() is not None
