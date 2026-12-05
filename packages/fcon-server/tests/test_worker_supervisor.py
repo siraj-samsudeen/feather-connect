@@ -362,7 +362,7 @@ def test_a_worker_asked_to_stop_mid_read_lets_the_read_end_and_claims_no_more(
 
 
 def test_a_version_whose_host_fails_to_start_is_shown_failing_its_read_tried_again(
-    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode], force_task: Callable[..., None]
 ):
     code = record_package(DATASETS)
     not_loading = replace(code, module=f"{code.module}_missing")
@@ -370,8 +370,11 @@ def test_a_version_whose_host_fails_to_start_is_shown_failing_its_read_tried_aga
 
     with worker_running(store, tenant, not_loading):
         assert wait_for(lambda: [each.states for each in listed(store, tenant)] == [{code.hosted: "failing"}])
+        force_task(tenant, read, not_before=datetime.now(UTC) - timedelta(minutes=1))  # its wait skipped
+        time.sleep(1)  # within the version's first pause: the worker leaves its work alone
 
     assert attempts_of(store, tenant, read) == ["retried: its package failed to start"]
+    assert task_state(store, tenant, read) == "queued"
 
 
 @dataclass(frozen=True)
