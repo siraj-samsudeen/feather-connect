@@ -36,7 +36,16 @@ class _Crashed:
     """How a read ends whose host ended, or broke the protocol, before its answer."""
 
 
-type _Ending = protocol.Done | protocol.Error | _Crashed
+@dataclass(frozen=True)
+class _OverTime:
+    """How a read ends whose host was killed over the read's time limit; `moved`, whether it had read anything."""
+
+    moved: bool
+
+
+type _Ending = protocol.Done | protocol.Error | _Crashed | _OverTime
+
+OVER_TIME = "over its time limit"
 
 
 @dataclass(frozen=True)
@@ -111,11 +120,16 @@ def _is_complete(partition: _Partition) -> bool:
 
 @dataclass(frozen=True)
 class RunningTask:
-    """A claimed task as its thread runs it: its claim, the engine's settings, and whether its renewal gave it up."""
+    """A claimed task as its thread runs it: its claim, the engine's settings, and why its host was killed, if it was.
+
+    `given_up` is set when its renewal gave it up (its lease lost), `over_time` when it ran past
+    its kind's time limit; either is set before the host is killed.
+    """
 
     claimed: ClaimedTask
     settings: Settings
     given_up: threading.Event = field(default_factory=threading.Event)
+    over_time: threading.Event = field(default_factory=threading.Event)
 
     def fence(self, tx: Transaction) -> None:
         """Renews the task's lease with its token inside a block's transaction: a lost claim rolls the block back."""
@@ -152,6 +166,8 @@ def _answer(read: Read, host: Host, task: RunningTask) -> _Ending | None:
     except (EOFError, protocol.ProtocolError) as err:
         if task.given_up.is_set():
             return None
+        if task.over_time.is_set():
+            return _OverTime(moved=read.counts().records_read > 0)
         log.warning("task %s: its package's host crashed: %s", task.claimed.id, err or "it ended")
         return _Crashed()
 
@@ -167,6 +183,8 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read | None, e
                 finish_read(tx, task.claimed, read.counts())
             case _Crashed():
                 end_crashed(tx, task.claimed, task.settings)
+            case _OverTime(moved=moved):
+                retry(tx, task.claimed, task.settings, PassingError(OVER_TIME, spends_try=not moved))
             case protocol.Error(error_class="passing"):
                 retry(tx, task.claimed, task.settings, PassingError(ending.message))
             case _:  # a lasting error
@@ -178,8 +196,9 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> N
 
     A slice with a read open already is tried again later, as a passing error. A host that ends,
     or answers a line that is not a message, before its `done` or `error` has crashed: the read is
-    cleaned up and the crash counted on the task (`end_crashed`), unless the task was `given_up` (its lease lost,
-    `renewal.py`), whose host is killed for it: then nothing more is written. Raises
+    cleaned up and the crash counted on the task (`end_crashed`). A host killed over the time
+    limit (`over_time`) is tried again; a read that was still reading spends no try. A host killed
+    because the task was `given_up` (its lease lost, `renewal.py`) writes nothing more. Raises
     `LeaseLostError` when a block finds the task's claim lost: that block is not written.
     """
     partition = _partition_of(store, context, task.claimed)
