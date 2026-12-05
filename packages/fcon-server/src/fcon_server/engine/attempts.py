@@ -28,10 +28,13 @@ class PassingError:
     """An error the other system may not give again (a timeout, too many requests, a 5xx), as the connector classed it.
 
     `retry_after` is how long the other system asked to be left alone, when it said (#42 point 4).
+    `spends_try` is false for a read stopped over its time limit while still moving its cursor
+    (engine-workers, design decision 3): it waits as a retry does, but its try is not spent.
     """
 
     message: str
     retry_after: timedelta | None = None
+    spends_try: bool = True
 
 
 @dataclass(frozen=True)
@@ -159,16 +162,18 @@ def retry(
 ) -> Literal["queued", "failed"]:
     """Ends the claimed task's attempt on a passing error: back in the queue after its wait, or failed at its last try.
 
-    The try is spent either way; the wait grows with the tries spent (`retry_wait`), shortened by
-    `jitter()`, and counts from the database's clock. Gives the task's new state. Raises
-    `LeaseLostError` when the claim's token is no longer the task's.
+    The try is spent either way, unless the error says it spends none; the wait grows with the
+    tries spent (`retry_wait`), shortened by `jitter()`, and counts from the database's clock.
+    Gives the task's new state. Raises `LeaseLostError` when the claim's token is no longer the task's.
     """
-    try_number = claimed.tries_spent + 1
-    recorded = {"tries": 1, "error_class": "passing", "error_message": error.message}
-    if try_number >= settings.tries:
+    tries = 1 if error.spends_try else 0
+    try_number = claimed.tries_spent + tries
+    recorded = {"tries": tries, "error_class": "passing", "error_message": error.message}
+    if tries and try_number >= settings.tries:
         _end(tx, claimed, "failed", **recorded)
         return "failed"
-    _end(tx, claimed, "queued", wait=retry_wait(settings, try_number, jitter(), error.retry_after), **recorded)
+    wait = retry_wait(settings, max(try_number, 1), jitter(), error.retry_after)
+    _end(tx, claimed, "queued", wait=wait, **recorded)
     return "queued"
 
 
