@@ -1,0 +1,225 @@
+## Context
+
+Reads are stored as sealed versions of slices, with record state, commit numbers and the
+current-state snapshot (issue 35, `fcon_server.data`). The engine has runs and tasks, and a
+deliver task's row already names its delivery, with no foreign key yet (issue 43). This change
+builds the delivery half of issue 31's data model (build c, issue 36): points 6, 7, 9, 14 and
+15, with review rounds 1 to 3 (later rounds win) and round 3's state machines, which list every
+allowed move. The deliver task on workers, which runs a package's destination through a package
+host, is issue 82's: this change gives it the ledger and the services it calls, each taking the
+caller's transaction, as the engine's task moves do, so a delivery's move and its task's move
+commit together.
+
+ADRs `adr/0033` (the ledger) and `adr/0034` (a route's starting point) carry the reasons for the
+decisions that are hard to undo.
+
+```mermaid
+flowchart LR
+    read["fcon data read<br/>(stand-in for the read task)"] --> seal["sealing<br/>fcon_server.data"]
+    seal -- "same transaction" --> ledger["the ledger<br/>fcon_server.delivery"]
+    catalog["catalog recording<br/>and route settings"] -- "a new or re-enabled route" --> starts["route starts<br/>from the snapshot"]
+    starts --> ledger
+    deliver["fcon data deliver<br/>(stand-in for #82's deliver task)"] -- "start, block done, fail, finish" --> ledger
+    deliver -- "write, find, reverse" --> dest["the route's destination<br/>(package code)"]
+    holds["fcon holds<br/>(API, approver token)"] --> ledger
+    ops["fcon data skip, supersede,<br/>replay, reverse, xref, set-aside"] --> ledger
+```
+
+## Decisions
+
+### 1. A delivery per route, slice and commit, sending changes or the slice's state
+
+A delivery is a row of `fcon.delivery`: its route, its dataset and slice, the commit number it
+stands at (its version's, or the commit a state is read as of), and what it sends: `changes`
+(its version's blocks, one to one) or `state` (the slice's every present record as of its
+commit, read from the snapshot, in blocks of the route's batch size). Its *kind* says why it
+exists: `live` (made by a seal), `starting` (a route's first, decision 6), `catch_up` (after a
+failed delivery is skipped, round 1 fix 1), `moved_out` (a replace-whole-slices route's old
+slice after a record left it, round 1 fix 5), `replay`, `released` (records released from a hold
+or by their parent, decision 8). A route that replaces whole slices always gets `state`. A
+superseding version's delivery is switched to `state`, so the route gets everything the failed
+one held, never only the newer changes (round 1 fix 1).
+
+- Rejected: starting versions as `fcon.version` rows of kind `starting`. A version is the
+  source's, numbered in its slice and seen by every route; a route's starting point is that
+  route's alone, and the snapshot as of N already holds it without copying a record.
+- Rejected: one "last applied" mark per route and slice (issue 31 rejects it: no history).
+
+### 2. Deliveries are made in the seal's transaction, after the commit number
+
+`seal` calls `add_deliveries` last, inside its transaction, after `_commit` has locked the
+dataset's progress row: one `live` delivery per stored version for every route of the dataset
+whose current definition is in the code and that is on (a paused route included, round 2 fix
+3), each with `ON CONFLICT DO NOTHING` on (route, version). The routes are read after that lock,
+so a route being added (decision 6, which takes the same lock after the sealing locks) is either
+seen by this seal or starts from a commit that includes it. A version whose records moved from
+other slices also gets a `moved_out` `state` delivery of each old slice, for the routes that
+replace whole slices. Under the route's `approval` setting `always`, each delivery is made
+`held` with its hold.
+
+- Rejected: a job that makes deliveries after sealing (a crash in between loses a version for a
+  route; round 1 fix 3).
+
+### 3. Order: per route and slice, by commit number, one writer at a time
+
+A delivery may start when every earlier one of its route and slice (a lower commit number, or
+the same commit made earlier) is done for ordering: applied, skipped, superseded, reversed or
+lost (`fcon_sdk.core.order`). `start` takes a transaction lock on the route and slice
+(`pg_advisory_xact_lock`, a class of its own), reads the earlier deliveries, and either moves
+the delivery to `applying` or answers *waiting behind* the first not done; another delivery of
+that route and slice already applying also makes it wait, so one writer works on a route's slice
+whatever the engine does. A paused route answers *paused until*.
+
+- Rejected: relying on the engine's one open task per delivery (one per delivery, not per slice).
+
+### 4. Attempts, blocks and answers: marked done once, with what was sent
+
+- `fcon.delivery_attempt` (rows change): inserted `running` by `start`, before anything is sent,
+  with the block size the delivery keeps from its first attempt; ended `succeeded`, `retried`,
+  `failed` or `crashed`, with the error's kind (`passing` or `lasting`) and its message cleaned of
+  secrets by the caller (R10.10). A `running` attempt found by the next `start` was cut short by
+  a crash: it is ended `crashed`, and its first block not done is *maybe sent*
+  (`fcon_sdk.core.sending`).
+- `fcon.delivery_block` (rows only added): one per delivery and block number, inserted with
+  `ON CONFLICT DO NOTHING` by `block_done`, in the transaction that also writes the block's
+  answers, its cross-references, the delivery's counts and any set-aside or waiting records.
+  A block is done only after the destination answered for every change (R6.3, HC-09). Its
+  idempotency key is `fcon_sdk.core.keys.block_key(delivery, block)`, the same on every retry of
+  that delivery; a replay is a new delivery with its own.
+- `fcon.delivery_answer` (rows only added, bulk, ADR 0022): one zstd Parquet block per attempt and
+  block, in a table split by day like record blocks (ADR 0023), whose days the upgrade makes ahead
+  beside theirs: per change its `change_id`, key, operation, the exact payload sent, the outcome
+  (applied, already current, refused, skipped or unanswered), the destination's id and reason.
+- The delivery's counts (applied, already current, refused, set aside, waiting for approval,
+  waiting for a parent, replaced) are added to in `block_done` (R7.23).
+
+- Rejected: a "blocks done" counter on the delivery (a racing retry can lose an update, and it
+  cannot say which block); a row per record for answers (too large at Q-02's volumes; issue 31).
+
+### 5. The moves of round 3's state machine, and nothing else
+
+`fcon_server.delivery.ledger.move` checks every move against round 3's table and writes it
+through `tx.update` at the row version read (convention 13: a racing move gets "changed by
+someone else"). The operator's moves: retry (failed → waiting), skip with a reason (waiting or
+failed → skipped; a failed one also gets a `catch_up` `state` delivery at its commit, so the
+route still receives the slice as it was), supersede (failed → superseded, only by a later
+delivery of the same route and slice that holds everything: a complete version, or one already
+sending `state`; a changes-only version is refused, naming why), replay (a new delivery of a
+kept version, refused naming the newer delivery when one of that route and slice is waiting,
+applying or applied, and refused when the version is lost or expired), reverse with a reason
+(applied → reversing; the deliver side ends it reversed). A seal supersedes a failed delivery
+automatically when the route's `supersede-automatically` setting is on and the new version
+holds everything. A version marked lost marks its deliveries lost.
+
+### 6. A route's starting point: the snapshot as of the dataset's last commit
+
+`start_route` takes every slice's sealing lock in id order, then the dataset's progress row
+lock, reads the last commit N, adds a `starting` `state` delivery as of N for each slice that has
+a sealed version, pins N in the snapshot until those deliveries are done, and records a
+`fcon.route_start` row (rows only added: the route, N, `added` or `restarted`, when). It runs
+when the catalog records a route new to its dataset, and when an operator switches a route on
+again (the setting `on` going from off to on), in that same transaction. While a route is off,
+seals make it no deliveries (round 2 fix 4).
+
+- Rejected: keeping deliveries while off and sending them all when switched on (round 2 fix 4).
+
+### 7. Holds, kept apart from set-aside records
+
+- `fcon.hold` (rows change): kind `delivery` or `records` (and `shape_change`, reserved for R3.14),
+  its route, dataset and delivery, its state (waiting → approved or rejected), who decided, when
+  and why. Only a caller with the approver grant decides (R6.7, decision 9). Approving a delivery
+  hold moves the delivery held → waiting; rejecting moves it held → skipped with the reason.
+  Approving a records hold makes a `released` delivery of its records alone; rejecting sets them
+  aside as "rejected".
+- `fcon.set_aside_record` (rows change): its dataset, its route (none when set aside at read, so
+  for every route), the version, block and row it points to (never a copy), its key, its reason's
+  kind (invalid, transform error, refused, parent missing, rejected, fetch failed) and text, and
+  round 3's states: open → retrying → resolved, or back to open; open → dismissed; open →
+  replaced. `block_done` resolves an open record as replaced when a newer version of its key is
+  applied on its route (HC-10). Retrying makes a `released` delivery of that record.
+- Rejected: one list for both (issue 31: mixes actions and permissions).
+
+### 8. Records taken out of a delivery wait in one table, for approval or a parent
+
+`fcon.waiting_record` (rows change): a record taken out of its delivery, pointing to its block
+and row, waiting for `approval` (its hold) or for its `parent` (the parent's key and route), and
+its state: waiting, released, set aside, replaced or rejected. `split_children` gives the deliver
+side, for a child block, the children whose parent's cross-reference exists on the parent's route
+(they go now) and records the rest as waiting. `block_done` on a parent route releases the
+children waiting for the keys it applied, as one `released` delivery per child route and slice.
+`expire_waiting_children` sets aside as "parent missing", naming the parent's key, every child
+waiting longer than its route's `parent-wait-limit` (round 3 of point 15). A released child whose
+key reached the route in a newer version meanwhile is replaced.
+
+### 9. Cross-references and the approver grant
+
+- `fcon.cross_reference` (rows change): one per route and `change_id` (a record's key and its
+  piece), the destination's id (or none, for a destination that gives none: the row still says
+  the record arrived, for parent before child), the delivery that set it. Written by
+  `block_done`; a delete removes its row. An operator corrects an id with a reason, through
+  `tx.update`, so the audit log keeps who, why and the old value. Kept while the dataset exists.
+- API tokens get `is_hold_approver`: a token decides holds only when it and its user both have
+  the grant now (as for personal data, ADR 0032), and its role is an operator's or above. The
+  rights check gets `Action.DECIDE_HOLDS`, whose refusal says the grant is missing.
+
+### 10. Until issue 82: `fcon data deliver` runs a route's deliveries in its own process
+
+Subject to the owner's answer on issue 36. `fcon data deliver <route>`, in a project's folder,
+loads the project's declarations as `fcon run` does, takes the route's destination, and works
+the route's deliveries that may start, oldest first, through the ledger's services and the
+shared sending rules (`fcon_sdk.core.sending`, `keys`, `pieces`): start, send each block not
+done (asking a search-first destination's `find()` for a maybe-sent block), block done, finish;
+a passing error ends the attempt `retried`, and the delivery stays applying for the next run; a
+lasting one, or the route's last try, fails it. A reversing delivery calls the destination's
+`reverse`, a new optional method of `Destination`. The other developer commands of this change
+sit beside it under `fcon data`: `deliveries`, `follow`, `retry`, `skip`, `supersede`,
+`replay`, `reverse`, `xref`, `set-aside`. `fcon holds` is a server command on the API (issue 57's
+plumbing), as issue 57 agreed.
+
+- Rejected: scenarios that call the services from the steps (they would not show what a person
+  does, and the stand-in is what a developer uses until issue 82).
+
+## Tables
+
+Every table: `tenant_id` first in its key and every index; `created_at`, `created_by`, and for
+rows that change `updated_at`, `updated_by`, `row_version`; fixed sets as text with a `CHECK`.
+Migration `20261206T0900Z_delivery_ledger.sql`, expand-only:
+
+| Table | Rows | Key columns and indexes |
+|---|---|---|
+| `fcon.route_start` | added | route, dataset, `as_of_commit`, reason; index (tenant, route) |
+| `fcon.delivery` | change | route, dataset, partition, version (null for a state read), `commit_number`, kind, content, state, reason, `waits_behind_id`, `replay_of_id`, hold, package version, block size, the counts; unique (tenant, route, version) where kind is live; index (tenant, route, partition, commit_number); every reference indexed |
+| `fcon.delivery_attempt` | change | delivery, number, state, error kind and message, started and ended; unique (tenant, delivery, number) |
+| `fcon.delivery_block` | added | delivery, number, idempotency key, attempt; unique (tenant, delivery, number) |
+| `fcon.delivery_answer` | added, by day | attempt, delivery, block number, data; split by `created_at` |
+| `fcon.cross_reference` | change | route, dataset, key, `change_id`, destination id, delivery; unique (tenant, route, change_id); index (tenant, route, key) |
+| `fcon.hold` | change | kind, route, dataset, delivery, state, decided by, decided at, reason |
+| `fcon.set_aside_record` | change | dataset, route, version, block and row, key, reason kind and text, state, delivery |
+| `fcon.waiting_record` | change | route, delivery, version, block and row, key, waits for, hold, parent key, parent route, state, released delivery |
+
+Plus `fcon.task`'s foreign key on its delivery (owed by issue 43), and `fcon.api_token`'s
+`is_hold_approver` (not null, default false).
+
+## How it is undone
+
+The migration only adds tables, constraints and one column with a default, so the previous
+version runs on the new database: it never reads the new tables, and sealing there makes no
+deliveries. Nothing is delivered by this change on its own: `fcon data deliver` is a
+developer's command, and the deliver task comes with issue 82.
+
+## Threats
+
+- **A user with less permission decides a hold.** Only a caller with the approver grant, as a
+  user and on the token, and an operator's role decides (`require`, `DECIDE_HOLDS`); refusals are
+  audited. Tests: a token without the grant, a user without it, a viewer's token.
+- **A caller of one tenant reaches another's deliveries, holds or ids.** Every query scopes the
+  tenant through the store (`tx.execute` refuses unscoped SQL); the API takes the tenant from the
+  token. Test: another tenant's hold and delivery are never found.
+- **Secrets in a destination's error or answer reach the ledger.** The deliver side cleans error
+  text (`fcon_sdk.boundary` secrets) before `fail` and `block_done` store it; the stand-in masks
+  the project's secret values. Test: a secret in an error is stored masked.
+- **A racing retry and supersede (or two workers) apply a version twice.** Every move is made at
+  the row version read; `start` holds the route and slice lock; a block is marked done once
+  (unique, `ON CONFLICT DO NOTHING`). Tests: two starts of one slice, a move at an old version.
+- **A hold's reason, or a corrected id, injects into a page or a log.** Reasons are plain text
+  checked at the API's edge (length, no control characters), as issue 57's reasons are.
