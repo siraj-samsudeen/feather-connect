@@ -2,7 +2,7 @@
 
 - [ ] 1.1 A page object for an environment: starts the server of the scenario's own (its database, `FCON_ENVIRONMENT`, `FCON_PROTECTED`, `FCON_QUERY_ROW_CAP`, `FCON_QUERY_TIME_LIMIT`), runs `fcon tokens add|revoke` on it, sets `FCON_ENV_<NAME>_URL` and `_TOKEN` for the user's commands, runs the server commands with `--json` and keeps exit code, output and JSON, reads the audit log; the texts the steps rely on live in it
 - [ ] 1.2 Helpers for the scenarios' data: a flow whose last run failed in its read task (through the engine's functions, as the scheduler doesn't exist yet), a dataset holding given orders with an optional personal field and a second read changing one, another tenant with its own dataset, another package declaring a name, an operator's setting value
-- [ ] 1.3 The migration that only adds `fcon.api_token`, `fcon.query_login` and `fcon.query_run` (design decisions 1, 7 and 12), arriving with the first test that needs it
+- [ ] 1.3 The migration that only adds `fcon.api_token`, `fcon.query_login` and `fcon.query_run` (design decisions 1, 7 and 12), arriving with the first test that needs it (part 1: `fcon.api_token`, its own migration; `query_login` and `query_run` come with part 2)
 
 ## 2. Step definitions — one task per pending step group; each = fails for the right reason → implement → passes → commit
 
@@ -35,11 +35,11 @@
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
-- [ ] 3.1 Tokens (decision 1): the token's form and SHA-256, unique name per tenant, roles, expiry bounds, revoke, `fcon tokens list` never showing a token; made and revoked through the store (audited)
-- [ ] 3.2 The API (decision 2): the gate's `/api/` prefix, the router's token check on every route (a test calls each route without a token), the same 401 for unknown, revoked and expired, the JSON error form and status codes, the 1 MB body limit, a foreign Origin still refused
-- [ ] 3.3 The server's settings: `FCON_PROTECTED`, `FCON_QUERY_ROW_CAP`, `FCON_QUERY_TIME_LIMIT` with their bounds and problems
-- [ ] 3.4 The command line (decision 4): `--env` names, addresses and tokens from the environment and `fcon.local.toml`, `[environments]` in `fcon.toml` refused, no redirect followed, https except to the same machine, answers as text and `--json`, exit codes, unreachable server, timeouts
-- [ ] 3.5 Status, runs, retry and check services (decisions 5 and 6): rights per action, reasons in protected environments, 409 on a changed task, a task that is not failed
+- [x] 3.1 Tokens (decision 1): the token's form and SHA-256, unique name per tenant, roles, expiry bounds, revoke, `fcon tokens list` never showing a token; made and revoked through the store (audited)
+- [x] 3.2 The API (decision 2): the gate's `/api/` prefix, the router's token check on every route (a test calls each route without a token), the same 401 for unknown, revoked and expired, the JSON error form and status codes, the 1 MB body limit, a foreign Origin still refused
+- [ ] 3.3 The server's settings: `FCON_PROTECTED`, `FCON_QUERY_ROW_CAP`, `FCON_QUERY_TIME_LIMIT` with their bounds and problems (part 1: `FCON_PROTECTED` done)
+- [x] 3.4 The command line (decision 4): `--env` names, addresses and tokens from the environment and `fcon.local.toml`, `[environments]` in `fcon.toml` refused, no redirect followed, https except to the same machine, answers as text and `--json`, exit codes, unreachable server, timeouts
+- [x] 3.5 Status, runs, retry and check services (decisions 5 and 6): rights per action, reasons in protected environments, 409 on a changed task, a task that is not failed
 - [ ] 3.6 Query logins (decision 7): `fcon db upgrade` makes each tenant's login, schema and views, sets a new salt and a SCRAM verifier each time, warns without `FCON_SECRET_KEY`; role names per database; logins dropped with their database (`worktree_env.py --drop`, the tests' throwaway databases); the previous key tried; 503 when the login is refused
 - [ ] 3.7 Decoding (decision 9): datasets named in the text, current records and changes, masking of personal fields and a personal key, the decode cap, the rollback
 - [ ] 3.8 Checking the query (decision 10): sqlglot added (ADR 0034); one parsed select, the node-kind, function, cast and table allowlists, the regenerated text parsed again to the same tree and run with one statement only, read-only, the time limit, the row and size caps, the server-wide cap, Postgres errors reduced
