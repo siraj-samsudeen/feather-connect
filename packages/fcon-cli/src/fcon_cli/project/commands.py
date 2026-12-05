@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
+from fcon_cli.environments import environment
 from fcon_cli.project.build import build
 from fcon_cli.project.check import check
 from fcon_cli.project.findings import Report, UsedWronglyError
@@ -27,7 +28,10 @@ def add_parsers(commands: Any) -> None:
     new_parser.add_argument("kind", choices=["flow", "connector"], help="what to start")
     new_parser.add_argument("name", help="its name: a letter, then up to 63 of a-z, 0-9, - and _")
     new_parser.add_argument("--package", help="the new project's package name (default: the folder's name)")
-    commands.add_parser("check", help="check the project without running it: every finding, with how to fix it")
+    check_parser = commands.add_parser(
+        "check", help="check the project without running it: every finding, with how to fix it"
+    )
+    check_parser.add_argument("--env", help="check it against this environment too (docs/server-commands.md)")
     run_parser = commands.add_parser("run", help="run a flow once on this machine, in memory, with fcon.local.toml")
     run_parser.add_argument("flow", help="the flow's name, such as orders-sync")
     commands.add_parser("test", help="run the project's tests with pytest; other arguments go to pytest")
@@ -42,7 +46,7 @@ def _report(args: argparse.Namespace, pytest_args: Sequence[str], cwd: Path, env
         case "new":
             return new(cwd, args.kind, args.name, args.package)
         case "check":
-            return check(cwd)
+            return check(cwd, environment(args.env, cwd, environ) if args.env else None)
         case "run":
             return run(cwd, args.flow, environ)
         case "test":
