@@ -89,6 +89,15 @@ rather than paying seconds to start one (#42 point 6). A worker has at most its 
 hosts; an idle host of another version is stopped to make room. A host that crashed, was killed
 or broke the protocol is never reused. Idle hosts stop with the worker.
 
+A host whose package's code cannot be loaded says why on standard error and exits with its own
+code (3), so failing to start is told from a crash without a new message (R2.18). The task it was
+given never ran: it is retried with a passing error "its package failed to start", spending no
+try and counting no crash. Its version is shown as failing and is not claimed for a pause that
+doubles at each failure in a row (5 s up to 5 min); then the next task of it starts a host again,
+and a host that answers ends the failures. Other versions, the one before it included, go on.
+The heartbeat writes each version's state: starting while its first host is yet to answer,
+failing as above, running otherwise (hosts start on demand).
+
 Rejected: asyncio (the store and engine are synchronous; two styles in one process); a process
 per task (#42 point 6 rejects it); one host running several tasks at once (the protocol would
 need a task id on every line, and a crash could not be laid on one task).
