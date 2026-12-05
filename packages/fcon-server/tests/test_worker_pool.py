@@ -44,3 +44,39 @@ def test_a_host_given_back_is_taken_by_the_next_task_of_its_version(code_of: dic
     pool.stop_all()
 
     assert second is first
+
+
+def test_a_killed_host_is_never_taken_again(code_of: dict[Hosted, HostedCode]):
+    pool = HostPool(code_of, size=2)
+    killed = pool.take(ORDERS_1)
+    killed.kill()
+
+    pool.give_back(ORDERS_1, killed)
+    taken = pool.take(ORDERS_1)
+    pool.give_back(ORDERS_1, taken)
+    pool.stop_all()
+
+    assert taken is not killed
+
+
+def test_a_full_pool_stops_an_idle_host_of_another_version_to_start_one(code_of: dict[Hosted, HostedCode]):
+    pool = HostPool(code_of, size=1)
+    first = pool.take(ORDERS_1)
+    pool.give_back(ORDERS_1, first)
+
+    other = pool.take(ORDERS_2)
+    stopped = first.exit_code() is not None
+    pool.give_back(ORDERS_2, other)
+    pool.stop_all()
+
+    assert stopped
+
+
+def test_idle_hosts_stop_with_the_worker(code_of: dict[Hosted, HostedCode]):
+    pool = HostPool(code_of, size=2)
+    host = pool.take(ORDERS_1)
+    pool.give_back(ORDERS_1, host)
+
+    pool.stop_all()
+
+    assert host.exit_code() == 0
