@@ -24,7 +24,8 @@ Sources and destinations arrive with the first connectors; each has a fake and a
 flowchart LR
   browser["Browser"] --> proxy["Caddy: https and certificates (production)"]
   proxy --> server["fcon server: FastAPI and Jinja2 under Uvicorn"]
-  cli["fcon command line: users, db upgrade and status, the catalog and settings, data"] --> db
+  cli["fcon command line: users, tokens, db upgrade and status, the catalog and settings, data"] --> db
+  remote["fcon server commands on any machine: status, runs, retry, check --env"] -- "https, token" --> proxy
   server --> db[("Postgres 18: schema fcon")]
   migrate["fcon db upgrade: one-shot, before the server starts"] --> db
   worker["fcon worker (planned): runs the flows"] -.-> db
@@ -32,8 +33,8 @@ flowchart LR
 
 | Container | What it does | Talks to |
 |---|---|---|
-| `fcon server` | The dashboard: signed-in pages rendered on the server, `/healthz` and `/readyz` | Postgres |
-| `fcon` command line | Adding and managing users, upgrading the database, recording the catalog, operator settings, starting the server; for a developer, reading a file into a dataset and following its records (`fcon data`); and the project commands, offline (`fcon new`, `check`, `run`, `test`, `build`; `docs/project-commands.md`) | Postgres; the project commands reach no database, they run the flow library, pytest and `uv build` |
+| `fcon server` | The dashboard: signed-in pages rendered on the server, `/healthz` and `/readyz`; the JSON API under `/api/v1/`, answered to an API token only (ADR 0032, `docs/server-commands.md`) | Postgres |
+| `fcon` command line | Adding and managing users and API tokens, upgrading the database, recording the catalog, operator settings, starting the server; for a developer, reading a file into a dataset and following its records (`fcon data`); and the project commands, offline (`fcon new`, `check`, `run`, `test`, `build`; `docs/project-commands.md`); the server commands from any machine (`fcon status`, `runs`, `retry`, `check --env`; `docs/server-commands.md`) | Postgres; the project commands reach no database, they run the flow library, pytest and `uv build`; the server commands reach only an environment's API, with its token |
 | `fcon db upgrade` | Applies the database's waiting upgrades, under a lock, before the server starts | Postgres |
 | Postgres 18 | Every table in the schema `fcon`, each keyed by tenant | — |
 | Caddy | In production only: https with automatic certificates, in front of the server | `fcon server` |
