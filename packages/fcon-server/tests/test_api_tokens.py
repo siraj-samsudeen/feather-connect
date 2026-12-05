@@ -1,0 +1,207 @@
+"""API tokens: made, listed and revoked by an administrator, found by the API (server-commands, design decision 1).
+
+A token is `fcon_` and 43 URL-safe characters, shown once; only its SHA-256 is kept. Unknown,
+revoked and expired tokens find no caller alike. Every change is a store write, so it is audited.
+"""
+
+import hashlib
+import re
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import psycopg
+import pytest
+
+from fcon_server.store.clock import FixedClock
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import ConnectionSource, Store
+from fcon_server.users.rights import Caller, NotAllowedError, Role
+from fcon_server.users.tokens import (
+    ExpiryOutOfRangeError,
+    NewToken,
+    NoSuchTokenError,
+    RoleNotAllowedError,
+    TokenNameNotAllowedError,
+    TokenNameTakenError,
+    list_tokens,
+    make_token,
+    revoke_token,
+    token_caller,
+)
+
+pytestmark = pytest.mark.database
+
+NOW = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+TOKEN_FORM = r"fcon_[A-Za-z0-9_-]{43}"
+
+
+@pytest.fixture
+def clock() -> FixedClock:
+    return FixedClock(NOW)
+
+
+@pytest.fixture
+def at_now(store_source: ConnectionSource, clock: FixedClock) -> Store:
+    """The store on the session's database, on a clock the test moves."""
+    return Store(store_source, clock, new_id)
+
+
+def administrator(context: Context) -> Caller:
+    return Caller(replace(context, actor="system:fcon-tokens"), Role.ADMINISTRATOR)
+
+
+def rows(database_url: str, query: str, tenant: Context) -> list[tuple[object, ...]]:
+    with psycopg.connect(database_url) as connection:
+        return connection.execute(query.encode(), [tenant.tenant_id]).fetchall()
+
+
+def test_a_token_is_fcon_and_43_url_safe_characters(at_now: Store, tenant: Context):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+
+    assert re.fullmatch(TOKEN_FORM, made.token)
+
+
+def test_only_the_tokens_sha_256_is_kept(at_now: Store, tenant: Context, database_url: str):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+
+    kept = rows(database_url, "SELECT token_hash FROM fcon.api_token WHERE tenant_id = %s", tenant)
+
+    assert kept == [(hashlib.sha256(made.token.encode()).hexdigest(),)]
+
+
+def test_a_token_lasts_90_days_unless_told_otherwise(at_now: Store, tenant: Context):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+
+    assert made.expires_at == NOW + timedelta(days=90)
+
+
+@pytest.mark.parametrize("days", [0, 366], ids=["none", "over-a-year"])
+def test_a_token_lasts_from_1_to_365_days(at_now: Store, tenant: Context, days: int):
+    with pytest.raises(ExpiryOutOfRangeError):
+        make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER, expires_in_days=days))
+
+
+def test_no_token_has_the_administrators_role(at_now: Store, tenant: Context):
+    with pytest.raises(RoleNotAllowedError):
+        make_token(at_now, administrator(tenant), NewToken("ci", Role.ADMINISTRATOR))
+
+
+@pytest.mark.parametrize("name", ["", "CI", "ci token", "x" * 65, "-ci"], ids=["empty", "upper", "space", "long", "dash"])
+def test_a_token_name_is_lowercase_letters_digits_and_dot_dash_underscore(at_now: Store, tenant: Context, name: str):
+    with pytest.raises(TokenNameNotAllowedError):
+        make_token(at_now, administrator(tenant), NewToken(name, Role.DEVELOPER))
+
+
+def test_two_tokens_of_a_tenant_never_share_a_name(at_now: Store, tenant: Context):
+    make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+
+    with pytest.raises(TokenNameTakenError):
+        make_token(at_now, administrator(tenant), NewToken("ci", Role.VIEWER))
+
+
+def test_only_an_administrator_makes_tokens(at_now: Store, tenant: Context):
+    with pytest.raises(NotAllowedError):
+        make_token(at_now, Caller(tenant, Role.DEVELOPER), NewToken("ci", Role.VIEWER))
+
+
+def test_making_a_token_is_audited_without_its_hash(at_now: Store, tenant: Context, database_url: str):
+    make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER))
+
+    audited = rows(
+        database_url,
+        "SELECT action, after ->> 'name', after ->> 'token_hash' FROM fcon.audit"
+        " WHERE tenant_id = %s AND table_name = 'fcon.api_token'",
+        tenant,
+    )
+
+    assert audited == [("insert", "ci", "(secret changed)")]
+
+
+def test_a_live_token_gives_its_role_and_grant(at_now: Store, tenant: Context):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR, may_see_personal_data=True))
+
+    caller = token_caller(at_now, tenant, made.token)
+
+    assert caller is not None and (caller.role, caller.may_see_personal_data) == (Role.OPERATOR, True)
+
+
+def test_a_tokens_caller_acts_as_the_token(at_now: Store, tenant: Context, database_url: str):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+    [(token_id,)] = rows(database_url, "SELECT id FROM fcon.api_token WHERE tenant_id = %s", tenant)
+
+    caller = token_caller(at_now, tenant, made.token)
+
+    assert caller is not None and caller.context == replace(tenant, actor=f"token:{token_id}")
+
+
+def test_an_unknown_token_gives_no_caller(at_now: Store, tenant: Context):
+    assert token_caller(at_now, tenant, "fcon_" + "x" * 43) is None
+
+
+def test_text_that_is_no_token_gives_no_caller(at_now: Store, tenant: Context):
+    assert token_caller(at_now, tenant, "Basic abc") is None
+
+
+def test_another_tenants_token_gives_no_caller(at_now: Store, tenant: Context, new_tenant: Callable[[], Context]):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+
+    assert token_caller(at_now, new_tenant(), made.token) is None
+
+
+def test_an_expired_token_gives_no_caller(at_now: Store, tenant: Context, clock: FixedClock):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR, expires_in_days=1))
+    clock.at = NOW + timedelta(days=1)
+
+    assert token_caller(at_now, tenant, made.token) is None
+
+
+def test_a_revoked_token_gives_no_caller(at_now: Store, tenant: Context):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+
+    revoke_token(at_now, administrator(tenant), "ci")
+
+    assert token_caller(at_now, tenant, made.token) is None
+
+
+def test_revoking_is_audited(at_now: Store, tenant: Context, database_url: str):
+    make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+
+    revoke_token(at_now, administrator(tenant), "ci")
+
+    audited = rows(
+        database_url,
+        "SELECT action, after ->> 'name', after ->> 'revoked_at' IS NOT NULL FROM fcon.audit"
+        " WHERE tenant_id = %s AND table_name = 'fcon.api_token' AND action = 'update'",
+        tenant,
+    )
+    assert audited == [("update", "ci", True)]
+
+
+def test_revoking_a_revoked_token_changes_nothing(at_now: Store, tenant: Context):
+    make_token(at_now, administrator(tenant), NewToken("ci", Role.OPERATOR))
+    revoke_token(at_now, administrator(tenant), "ci")
+
+    assert revoke_token(at_now, administrator(tenant), "ci") is False
+
+
+def test_revoking_a_token_no_one_made_is_refused(at_now: Store, tenant: Context):
+    with pytest.raises(NoSuchTokenError):
+        revoke_token(at_now, administrator(tenant), "ci")
+
+
+def test_the_list_shows_each_tokens_state_never_the_token(at_now: Store, tenant: Context, clock: FixedClock):
+    make_token(at_now, administrator(tenant), NewToken("old", Role.VIEWER, expires_in_days=1))
+    make_token(at_now, administrator(tenant), NewToken("ci", Role.DEVELOPER, may_see_personal_data=True))
+    make_token(at_now, administrator(tenant), NewToken("gone", Role.OPERATOR))
+    revoke_token(at_now, administrator(tenant), "gone")
+    clock.at = NOW + timedelta(days=2)
+
+    listed = list_tokens(at_now, administrator(tenant))
+
+    assert [(each.name, each.role, each.may_see_personal_data, each.state) for each in listed] == [
+        ("ci", Role.DEVELOPER, True, "active"),
+        ("gone", Role.OPERATOR, False, "revoked"),
+        ("old", Role.VIEWER, False, "expired"),
+    ]
