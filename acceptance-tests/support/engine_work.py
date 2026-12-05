@@ -85,8 +85,24 @@ def stored(store, context, asked):
     """The records in the open versions of the dataset, each a dict of its fields."""
     name = "%s.%s" % (asked["package"], asked["dataset"])
     with store.transaction(context) as tx:
-        blocks = [row.data for row in tx.fetch_all(_Data, _OPEN_BLOCKS, {"name": name})]
+        tx.execute("SET LOCAL lock_timeout = '20s'")  # a lock held elsewhere is reported, not waited on
+        try:
+            blocks = [row.data for row in tx.fetch_all(_Data, _OPEN_BLOCKS, {"name": name})]
+        except Exception:
+            print(_others(asked["database_url"]), file=sys.stderr)
+            raise
     return {"records": [record.fields for data in blocks for record in decode_records(data)]}
+
+
+def _others(database_url):
+    """The database's other sessions, what they run and wait on: why a query waited on a lock."""
+    import psycopg
+
+    with psycopg.connect(database_url, autocommit=True) as connection:
+        return connection.execute(
+            "SELECT pid, state, wait_event_type, wait_event, left(query, 200) FROM pg_stat_activity"
+            " WHERE datname = current_database() AND pid <> pg_backend_pid()"
+        ).fetchall()
 
 
 WORK = {"queue-read": queue_read, "stored": stored}
