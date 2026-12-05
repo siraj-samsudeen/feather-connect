@@ -27,6 +27,7 @@ class FakeServer(ThreadingHTTPServer):
     status = 200
     headers: tuple[tuple[str, str], ...] = (("Content-Type", "application/json"),)
     body = b"{}"
+    raw: bytes | None = None  # when set, the whole answer, status line and all, as it is sent
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), Answer)
@@ -41,6 +42,9 @@ class Answer(BaseHTTPRequestHandler):
         fake = cast(FakeServer, self.server)
         fake.paths.append(self.path)
         fake.authorization.append(self.headers.get("Authorization"))
+        if fake.raw is not None:
+            self.wfile.write(fake.raw)
+            return
         self.send_response(fake.status)
         for name, value in fake.headers:
             self.send_header(name, value)
@@ -135,3 +139,28 @@ def test_a_server_out_of_reach_is_said(free_port: int):
 
 def test_a_server_that_does_not_answer_in_time_is_said(silent_port: int):
     assert refused(at(silent_port), timeout_s=0.2)[:2] == ("no-answer", "staging did not answer within 0.2 seconds")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"not http at all\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}"],
+    ids=["bad-status-line", "cut-short"],
+)
+def test_an_answer_broken_off_or_not_http_is_unexpected(fake: FakeServer, raw: bytes):
+    fake.raw = raw
+
+    assert refused(at(fake.server_port))[0] == "unexpected-answer"
+
+
+@pytest.mark.parametrize(
+    "url", ["http://127.0.0.1:notaport", "https://" + "a" * 64 + ".example.com"], ids=["bad-port", "bad-host"]
+)
+def test_an_address_that_cannot_be_called_cannot_be_reached(url: str):
+    assert refused(Environment("staging", url, TOKEN))[0] == "cannot-reach"
+
+
+def test_a_token_that_cannot_be_sent_is_never_shown(fake: FakeServer):
+    with pytest.raises(UsedWronglyError) as raised:
+        call(Environment("staging", f"http://127.0.0.1:{fake.server_port}", "fcon_firsthalf\nsecondhalf"), "GET", "/")
+
+    assert "firsthalf" not in repr(raised.value.finding)

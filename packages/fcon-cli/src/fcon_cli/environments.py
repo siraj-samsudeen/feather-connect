@@ -19,6 +19,7 @@ from fcon_cli.project.findings import UsedWronglyError
 from fcon_cli.project.layout import LOCAL_FILE, PROJECT_FILE, Table, as_table, find_root
 
 NAME = re.compile(r"[A-Za-z0-9_-]+")
+TOKEN = re.compile(r"[A-Za-z0-9_-]+")  # a token's characters (fcon_server.users.tokens), so none breaks a header
 THIS_MACHINE = frozenset({"localhost", "127.0.0.1", "::1"})  # the only hosts plain http may reach
 
 
@@ -79,8 +80,9 @@ def environment(name: str, start: Path, environ: Mapping[str, str]) -> Environme
     """The environment `name`, from `environ` over the local file of the project found from `start`.
 
     Raises `UsedWronglyError` for a name not of letters, digits, `-` and `_`, `[environments]` in
-    `fcon.toml`, a local file that is not TOML, no address or no token, and an address that is
-    not https, or http to this machine.
+    `fcon.toml`, a local file that is not TOML, no address or no token, a token (spaces around it
+    dropped) not of letters, digits, `-` and `_`, and an address that is not https, or http to
+    this machine.
     """
     if not NAME.fullmatch(name) or not name.isascii():
         raise UsedWronglyError(
@@ -99,12 +101,19 @@ def environment(name: str, start: Path, environ: Mapping[str, str]) -> Environme
             f"there is no address for the environment {name}",
             f"Set {_variable(name, 'URL')}, or url {where}.",
         )
-    token = environ.get(_variable(name, "TOKEN")) or str(local.get("token", ""))
+    token = (environ.get(_variable(name, "TOKEN")) or str(local.get("token", ""))).strip()
     if not token:
         raise UsedWronglyError(
             "no-token",
             f"environment {name}",
             f"there is no token for the environment {name}",
             f"Ask an administrator of {name} for a token, then set {_variable(name, 'TOKEN')}, or token {where}.",
+        )
+    if not TOKEN.fullmatch(token) or not token.isascii():
+        raise UsedWronglyError(  # never with the token itself: it is a secret, however mangled
+            "bad-token",
+            f"environment {name}",
+            f"the token for the environment {name} is not a token: it has a character other than letters, digits, - and _",
+            f"Copy the token again, whole and alone, into {_variable(name, 'TOKEN')}, or token {where}.",
         )
     return Environment(name, _checked_url(name, url), token)

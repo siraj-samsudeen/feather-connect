@@ -7,6 +7,7 @@ an answer not of the API's form, a server out of reach or silent) is a `UsedWron
 finding a person can act on, never a traceback. The token is never in a finding.
 """
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -34,13 +35,24 @@ def _refused(environment: Environment, code: str, message: str, fix: str) -> Use
     return UsedWronglyError(code, f"environment {environment.name}", message, fix)
 
 
-def _unexpected(environment: Environment, status: int) -> UsedWronglyError:
-    """The finding for an answer not of the API's form."""
+def _unexpected(environment: Environment, status: int | None = None) -> UsedWronglyError:
+    """The finding for an answer not of the API's form; `status` is None when it was not even HTTP."""
+    answered = "answered" if status is None else f"answered {status},"
     return _refused(
         environment,
         "unexpected-answer",
-        f"{environment.name} answered {status}, not as Feather Connect's API does",
+        f"{environment.name} {answered} not as Feather Connect's API does",
         f"Check that {environment.url} is the address of a Feather Connect server of this version.",
+    )
+
+
+def _cannot_reach(environment: Environment) -> UsedWronglyError:
+    """The finding for a server that cannot be called at its address."""
+    return _refused(
+        environment,
+        "cannot-reach",
+        f"cannot reach {environment.name} at {environment.url}",
+        "Check the address, and that the server is running.",
     )
 
 
@@ -106,6 +118,11 @@ def call(
     except urllib.error.HTTPError as err:
         with err:  # its body is read, then closed
             raise _refusal(environment, err) from None
+    except ValueError, http.client.InvalidURL:  # an address or header http.client refuses (a
+        # UnicodeError for a bad host name among them); its text may quote the token, so none is said
+        raise _cannot_reach(environment) from None
+    except http.client.HTTPException:  # not HTTP, or cut short; its text may quote the answer
+        raise _unexpected(environment) from None
     except (TimeoutError, urllib.error.URLError) as err:
         if isinstance(err, TimeoutError) or isinstance(err.reason, TimeoutError):
             raise _refused(
@@ -114,12 +131,7 @@ def call(
                 f"{environment.name} did not answer within {timeout_s:g} seconds",
                 "Try again; if it keeps happening, ask whoever runs the server.",
             ) from None
-        raise _refused(
-            environment,
-            "cannot-reach",
-            f"cannot reach {environment.name} at {environment.url}",
-            "Check the address, and that the server is running.",
-        ) from None
+        raise _cannot_reach(environment) from None
     found = _object(raw)
     if found is None:
         raise _unexpected(environment, status)

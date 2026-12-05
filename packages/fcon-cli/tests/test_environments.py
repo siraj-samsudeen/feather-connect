@@ -5,6 +5,7 @@ token likewise. Neither ever comes from `fcon.toml`, whose `[environments]` is r
 is https, or http to this machine only. Every refusal is a finding, exit code 2.
 """
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from fcon_cli.project.findings import UsedWronglyError
 
 URL = "https://staging.example.com"
 TOKEN = "fcon_" + "t" * 43
+type Fcon = Callable[..., tuple[int, str]]
 
 
 def local_file(folder: Path, text: str) -> None:
@@ -121,3 +123,26 @@ def test_the_token_is_never_shown_in_the_environments_text(tmp_path: Path):
     environ = {"FCON_ENV_STAGING_URL": URL, "FCON_ENV_STAGING_TOKEN": TOKEN}
 
     assert TOKEN not in repr(environment("staging", tmp_path, environ))
+
+
+def test_spaces_around_the_token_are_dropped(tmp_path: Path):
+    environ = {"FCON_ENV_STAGING_URL": URL, "FCON_ENV_STAGING_TOKEN": f" {TOKEN}\n"}
+
+    assert environment("staging", tmp_path, environ).token == TOKEN
+
+
+@pytest.mark.parametrize("token", ["fcon_se cret", "fcon_se\ncret", "fcon_sé"])
+def test_a_token_not_of_letters_digits_dash_and_underscore_is_refused(tmp_path: Path, token: str):
+    environ = {"FCON_ENV_STAGING_URL": URL, "FCON_ENV_STAGING_TOKEN": token}
+
+    assert refusal("staging", tmp_path, environ)[0] == "bad-token"
+
+
+def test_a_bad_token_is_never_shown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fcon: Fcon):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FCON_ENV_STAGING_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("FCON_ENV_STAGING_TOKEN", "fcon_firsthalf\nsecondhalf")
+
+    code, output = fcon("status", "--env", "staging")
+
+    assert (code, "firsthalf" in output, "secondhalf" in output) == (2, False, False)
