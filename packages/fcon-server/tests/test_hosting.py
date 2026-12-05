@@ -637,7 +637,7 @@ class TestAHostThatBreaksTheRules:
         ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
 
         assert [(each.key, each.reason) for each in ending.set_aside] == [
-            ("a\x00b", "the key holds a NUL character, which the store cannot keep")
+            ("ab", "the key holds a NUL character, which the store cannot keep")  # kept without it
         ]
         assert (ending.outcome, ending.reason) == (
             "lasting",
