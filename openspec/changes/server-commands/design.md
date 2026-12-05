@@ -34,24 +34,29 @@ on the dashboard; per-package token limits.
 
 ## Decisions
 
-### 1. A token is its own row, made by an administrator on the server's machine
+### 1. A token is its own row, belongs to a user, and is made by an administrator on the server's machine
 
-`fcon tokens add <name> --role viewer|operator|developer [--personal-data] [--expires-in-days N]`
-(default 90, at most 365), `fcon tokens list`, `fcon tokens revoke <name>`, run like `fcon
-users`, as `system:fcon-tokens`, on the database the settings name. No token carries the
-administrator's role: administration stays on the server's machine. The token is `fcon_` and 43
-URL-safe characters (32 random bytes), printed once; the table `fcon.api_token` keeps its
-SHA-256 (a secret column, indexed), its name (unique per tenant), role, personal-data grant,
-expiry and revocation time. The lookup is scoped to the request's tenant like every other read (in M1
-`default`, from `request_tenant()`), never read across tenants. A request's actor is
-`token:<id>`; its role and grant are read fresh from the row on each request. A token lives in
-one server's database, so it works only in its environment.
+`fcon tokens add <name> --user <user> --role viewer|operator|developer [--personal-data]
+[--expires-in-days N]` (default 90, at most 365), `fcon tokens list`, `fcon tokens revoke <name>`,
+run like `fcon users`, as `system:fcon-tokens`, on the database the settings name. No token carries
+the administrator's role: administration stays on the server's machine. The token is `fcon_` and
+43 URL-safe characters (32 random bytes), printed once; the table `fcon.api_token` keeps its
+SHA-256 (a secret column, indexed), its name (unique per tenant), its user, role, personal-data
+grant, expiry and revocation time. The lookup is scoped to the request's tenant like every other
+read (in M1 `default`, from `request_tenant()`), never read across tenants. A request's actor is
+`token:<id>`.
 
-- Rejected: a token owned by a user, its rights capped by the user's (CI and agents have no
-  user; two rules to read on every request). Argon2 for the hash: a 256-bit random token can't
-  be guessed, and a slow hash on every API call only costs.
-- Rejected: tokens that never expire (a forgotten token in an old CI secret stays valid);
-  administrator tokens (no API action needs one).
+**A token never acts above its user (owner, 5-Dec-2026, answer A on #57; R10.13).** At each
+request the token and its user are read together: the token acts with the lower of its own role
+and the user's role now, and the personal-data grant needs the user's grant too; a disabled user's
+token is refused with the same 401 as any token that is not valid. CI and agents get users of
+their own. Users are never removed, only disabled, so "revoked when the user is removed" has
+nothing to act on yet. The user column is added by its own migration, optional for the rows a
+development database may already hold; a token with no user is refused like an unknown one.
+
+- Rejected (by the owner): tokens apart from users, revoked by hand.
+- Rejected: Argon2 for the hash (a 256-bit random token can't be guessed, and a slow hash on every
+  API call only costs); tokens that never expire; administrator tokens.
 
 ### 2. One JSON API under `/api/v1/`, closed by the router's own check
 
@@ -146,7 +151,8 @@ the owner moved the query to M1.1 on 5-Dec-2026, so they went with it to issue 8
 
 ## Migration Plan
 
-Adds only (convention 15): the table `fcon.api_token`. To undo: make no tokens; the API answers
+Adds only (convention 15): the table `fcon.api_token`, then its optional user column with its
+index and reference to the user. To undo: make no tokens; the API answers
 401 to every call. The previous release runs on the new table.
 
 ## Council

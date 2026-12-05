@@ -4,8 +4,9 @@ A developer, an operator, CI or an AI agent reaches a server from the command li
 machine, without signing in to the dashboard and without the database's address. An
 environment is one server with its own database, such as staging or production; the command
 line knows each by a name the user gives it. A token is a long secret an administrator makes for
-one environment: it carries a role (viewer, operator or developer, with the same rights as a
-user of that role; administration stays on the server's machine) and, when needed, the right to see personal data. Every server
+one environment and belongs to one of its users: it carries a role (viewer, operator or
+developer, with the same rights as a user of that role; administration stays on the server's
+machine), and never acts above its user and, when needed, the right to see personal data. Every server
 command takes the environment's name, sends the token, and answers as text or in the same form
 a program reads from the project commands. In a protected environment, such as production,
 every change needs a reason, the same rule as for operator settings. Covers R1.5 (in part),
@@ -14,14 +15,36 @@ R1.10 and R10.4.
 ## ADDED Requirements
 
 ### Requirement: An administrator gives out tokens
-The system SHALL let an administrator make a token for an environment, with a role and, when asked, the right to see personal data.
+The system SHALL let an administrator make a token for one of the environment's users, with a role and, when asked, the right to see personal data.
 
 #### Scenario: The new token shows the environment's name
 
 ```gherkin
-Given an administrator has made the token "ci" with the developer role on "staging"
+Given an administrator has made the token "ci" for the user "build-bot" with the developer role on "staging"
 When the user asks for the status of "staging" with that token
 Then the answer names the environment "staging"
+```
+
+### Requirement: A token never acts above its user
+The system SHALL let a token do only what both its own role and its user's role allow, at each request, and refuse it while its user is disabled.
+
+#### Scenario: A token whose user became a viewer cannot retry
+
+```gherkin
+Given the flow "shop-flows.orders-sync" on "staging" whose delivery to "crm" failed
+And an administrator has made the token "ci" for the user "build-bot" with the operator role on "staging"
+And the administrator has made "build-bot" a viewer
+When the user retries the failed delivery with that token
+Then the command fails, saying retrying needs an operator
+```
+
+#### Scenario: A disabled user's token is refused
+
+```gherkin
+Given an administrator has made the token "ci" for the user "build-bot" with the developer role on "staging"
+And the administrator has disabled "build-bot"
+When the user asks for the status of "staging" with that token
+Then the command fails, saying the token is not valid for "staging"
 ```
 
 ### Requirement: An administrator revokes a token
@@ -30,7 +53,7 @@ The system SHALL let an administrator revoke a token, which stops working at onc
 #### Scenario: A revoked token is refused
 
 ```gherkin
-Given an administrator has made the token "ci" with the developer role on "staging"
+Given an administrator has made the token "ci" for the user "build-bot" with the developer role on "staging"
 And the administrator has revoked the token "ci"
 When the user asks for the status of "staging" with that token
 Then the command fails, saying the token is not valid for "staging"
@@ -44,7 +67,7 @@ The system SHALL refuse a token after its expiry, the same way as an unknown or 
 #### Scenario: The token's last day has passed
 
 ```gherkin
-Given an administrator made the token "ci" with the developer role on "staging" to last 1 day, 2 days ago
+Given an administrator made the token "ci" for the user "build-bot" with the developer role on "staging" to last 1 day, 2 days ago
 When the user asks for the status of "staging" with that token
 Then the command fails, saying the token is not valid for "staging"
 ```
@@ -157,7 +180,7 @@ The system SHALL give every server command's answer in the project commands' rea
 #### Scenario: A program reads the environment's name
 
 ```gherkin
-Given an administrator has made the token "ci" with the developer role on "staging"
+Given an administrator has made the token "ci" for the user "build-bot" with the developer role on "staging"
 When a program asks for the status of "staging" with that token
 Then the answer names the environment "staging"
 And the exit code says the command was fine
