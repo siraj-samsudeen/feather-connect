@@ -27,7 +27,9 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return
 
 
-_OPENER = urllib.request.build_opener(_NoRedirects())
+def _opener() -> urllib.request.OpenerDirector:
+    """The opener of one call, made anew so it reads the proxy settings as they are now."""
+    return urllib.request.build_opener(_NoRedirects())
 
 
 def _refused(environment: Environment, code: str, message: str, fix: str) -> UsedWronglyError:
@@ -113,7 +115,7 @@ def call(
         },
     )
     try:
-        with _OPENER.open(request, timeout=timeout_s) as answer:
+        with _opener().open(request, timeout=timeout_s) as answer:
             status, raw = answer.status, answer.read()
     except urllib.error.HTTPError as err:
         with err:  # its body is read, then closed
