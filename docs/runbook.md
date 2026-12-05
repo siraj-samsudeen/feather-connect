@@ -14,6 +14,11 @@ not build the feature. A change that adds an alert adds its entry here (`change-
   and those waiting; it changes nothing. `fcon db upgrade` applies the waiting ones.
 - **Logs:** one JSON object per line, each with the `tenant` and a `request_id`; follow one
   request by its id. A password, a session id or a form token never appears in a log line.
+- **The workers:** `fcon workers` (`--json` for a program) lists each worker not stopped: the
+  package versions it hosts with their state (running; starting; failing), when it was last heard
+  from, and "gone" once silent for 30 s; then each package version that waiting reads need and
+  no live worker hosts. A worker's log lines are under `fcon.worker`, each naming the tenant,
+  worker, task, run and package version; follow one task by its `task=` id.
 
 ## Common situations
 
@@ -61,6 +66,41 @@ not build the feature. A change that adds an alert adds its entry here (`change-
   code"; ask the package's developer whether the name was renamed without `renamed_from`.
 - **What to do:** if the name was renamed, set the value again on the new name; then, or if the
   name is gone for good, `fcon settings clear <name> <setting> --reason "..."`.
+
+### A worker is shown as gone
+
+- **What it means:** the worker has not been heard from for 30 s: its process died or was killed,
+  its machine stopped, or it can't reach the database. The tasks it was running stay claimed until
+  their leases end, then the sweeper returns them to the queue: nothing is lost, they run again
+  on another worker.
+- **First checks:** whether the process or container is running; its last log lines ("a heartbeat
+  failed" means it can't reach the database); the database's own health.
+- **What to do:** start it again (`fcon worker --package ...`), or reach the database. A gone
+  worker's row leaves the list once a week has passed and a worker starts.
+
+### Waiting work for a version no worker hosts
+
+- **What it means:** `fcon workers` says "no worker hosts <package> <version>, which waiting work
+  needs": reads of that version are queued, and no live worker runs its code, so they wait.
+  Nothing fails; they run once a worker hosts it.
+- **First checks:** which version the running workers host (`fcon workers`); whether that
+  version is recorded (`fcon catalog list`).
+- **What to do:** start a worker with that version's package folder; a worker refuses a folder
+  whose code differs from the recorded version, so record it first if the code changed.
+
+### A host is failing
+
+- **What it means:** a worker shows a package version as failing: its host could not load the
+  package's code (a missing library, an error at import), and exited before answering. Its read
+  was put back, spending no try, and the worker leaves that version's work alone for a pause
+  that doubles at each failure in a row (5 s, then 10 s, up to 5 minutes), then tries again.
+  Other versions on that worker, the one before it included, go on.
+- **First checks:** the worker's log: "host failed to start" names the version, and the host's
+  own lines just before it (`host <package> <version>: ...`) give the error and its traceback.
+- **What to do:** a missing library: install it where the worker runs (hosts share the worker's
+  libraries until D-06); the next try after the pause picks it up. An error in the code: the fix is
+  a new version, so record it and start a worker for it. The failing state clears by itself once
+  a host of that version answers.
 
 ## Alerts
 

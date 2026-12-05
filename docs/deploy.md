@@ -226,6 +226,38 @@ The same image runs twice per deploy: once for the upgrade, then as the product.
   the service, if it has one.
 - **A host that reaches containers over IPv6 only:** set `FCON_HOST=::`.
 
+## Running a worker
+
+The flows' work (reading a dataset, for now) is done by workers: `fcon worker` processes, from the
+same image, with the same database address. Run as many as you need, on one machine or several.
+
+Until the product installs packages itself (D-06), a worker is started with the folders of the
+packages it should run, each the version recorded in the catalog:
+
+```sh
+fcon worker --package /srv/packages/shop-flows --package /srv/packages/invoices
+```
+
+It refuses to start if a folder's code differs from the version the catalog recorded: record it
+first (`fcon catalog record`). It runs until it gets a stop signal (Ctrl+C, or a container's
+stop); then it takes no more work, lets the reads it is running end, and stops. Give the
+container's stop at least as long as a read takes, or the read is tried again later.
+
+- **Its settings:** `FCON_DATABASE_URL` (the app user's), and optionally `FCON_WORKER_TASKS`,
+  `FCON_WORKER_READ_TIME_LIMIT` and `FCON_LOG_FORMAT` (below). A worker needs no secret key.
+- **Keep secrets out of files its user can read.** Each package version's code runs in a host:
+  a child process that gets no `FCON_*` setting and no database address. But until packages are
+  installed in their own environments (D-06), a host runs as the worker's operating-system user,
+  so it can read any file that user can. Give the worker its settings in its environment (the
+  container's, or the service's), never in a `.env` file it can read, and don't leave the secret
+  key or the owner user's address in a file on that machine.
+- **Is it working?** `fcon workers` lists each worker, the package versions it hosts and their
+  state, and when it was last heard from; `docs/runbook.md` says what to do when one is gone or
+  failing. Its log lines are under `fcon.worker`.
+
+The setup on one machine (`deploy/compose.yaml`) has no worker service yet: it needs a package
+folder to run, so it waits for packages to be installed by the product.
+
 ## The settings
 
 | Name | Where | What |
@@ -245,6 +277,8 @@ The same image runs twice per deploy: once for the upgrade, then as the product.
 | `FCON_ENVIRONMENT` | Either | The install's name, shown on every page, such as `production` or `staging`. Default `development`. |
 | `FCON_DATABASE_POOL_SIZE` | Either | The product's connections to the database. Default 5. |
 | `FCON_DATABASE_PREPARE` | Either | `off` behind a connection pooler that cannot keep prepared statements. Default `on`. |
+| `FCON_WORKER_TASKS` | A worker | How many tasks a worker runs at once, and so its most package hosts. A whole number from 1. Default 4. |
+| `FCON_WORKER_READ_TIME_LIMIT` | A worker | Seconds a read may run before its host is killed and the read tried again (a read still moving spends no try). A whole number from 1. Default 3600. |
 
 **Changing the secret key:** set the new one as `FCON_SECRET_KEY` and the old one as
 `FCON_SECRET_KEY_PREVIOUS`, restart, and remove the old one a day later. Signed-in users stay

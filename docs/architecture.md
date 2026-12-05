@@ -27,7 +27,8 @@ flowchart LR
   cli["fcon command line: users, db upgrade and status, the catalog and settings, data"] --> db
   server --> db[("Postgres 18: schema fcon")]
   migrate["fcon db upgrade: one-shot, before the server starts"] --> db
-  worker["fcon worker (planned): runs the flows"] -.-> db
+  worker["fcon worker: claims tasks, runs each in a package host"] --> db
+  worker --> host["package hosts: one package version's code each, no database"]
 ```
 
 | Container | What it does | Talks to |
@@ -37,7 +38,8 @@ flowchart LR
 | `fcon db upgrade` | Applies the database's waiting upgrades, under a lock, before the server starts | Postgres |
 | Postgres 18 | Every table in the schema `fcon`, each keyed by tenant | — |
 | Caddy | In production only: https with automatic certificates, in front of the server | `fcon server` |
-| `fcon worker` (planned) | Runs flows: reads from sources, delivers to destinations | Postgres, sources, destinations |
+| `fcon worker` | Claims the read tasks of the package versions it hosts and runs each in a package host; renews leases, kills hosts that hang or crash, writes the blocks read and ends the attempts; a heartbeat every 10 s | Postgres; its package hosts over pipes |
+| Package host | A child process of the worker running one package version's code: reads a source block by block and answers in JSON lines; sees no database address or secret | Sources (destinations come with the deliver effect) |
 
 One container image, `fcon`, runs every role; the command decides which (`docs/deploy.md`).
 
@@ -93,7 +95,38 @@ are the database's clock (ADR 0029). The engine's own moves write no audit recor
 cancel or retry does (ADR 0030). A run ends in the transaction that ends its last plan, read or
 seal task, its row locked first. The sweeper reclaims expired leases (failing a task at three
 claims with no recorded end), catches missed wakes and closes ended days. The scheduler (#44)
-and the workers (#45) will run it.
+will run it.
+
+## Workers and package hosts
+
+A worker (`fcon worker --package <folder>`, ADR 0031) claims the read tasks of the package
+versions it hosts, up to its tasks at once (`FCON_WORKER_TASKS`), and runs each on a thread of
+its own:
+
+```mermaid
+flowchart LR
+  supervisor["Supervisor: claims, renews leases, kills, ends attempts"] -->|"read / stop, as JSON lines"| host["Package host: python -m fcon_server.worker.host"]
+  host -->|"block, done, error, log"| supervisor
+  supervisor -->|"each block, fenced by the claim's token"| db[("Postgres")]
+  beat["Heartbeat: every 10 s"] -->|"fcon.worker: hosts and their states"| db
+```
+
+- **Hosts.** Package code runs only in a host: a child process started with an environment
+  built from nothing (no `FCON_*` setting, no database address), the package's `src` folder on
+  its path, in a process group of its own. A worker keeps a **pool** of hosts per package
+  version, at most its tasks at once: a host serves one task at a time, so a crash is always one
+  task's, then waits idle for the next task of its version, so that task doesn't pay seconds to
+  start one. A host that crashed or was killed is never reused; idle hosts stop with the worker.
+- **What goes wrong.** A host that hangs is killed at the read's time limit
+  (`FCON_WORKER_READ_TIME_LIMIT`), the read tried again; one that crashes is counted on the task,
+  failed at three crashes. A host whose package can't be loaded exits with code 3: its version
+  is shown as failing and not claimed for a pause that doubles at each failure (5 s up to 5 min).
+  A lease not renewed for 20 s gives the task up, its host killed, nothing more written.
+- **Seen at work.** `fcon workers` lists the workers, each host's state (starting, running,
+  failing), those silent for 30 s as gone, and the package versions waiting reads need that no
+  worker hosts. A clean stop lets the running reads end, then sets `stopped_at`. The code is
+  `fcon_server.worker`; its lines are logged under `fcon.worker`, naming tenant, worker, task,
+  run and package version, never a claim token.
 
 ## Code: the three packages
 
