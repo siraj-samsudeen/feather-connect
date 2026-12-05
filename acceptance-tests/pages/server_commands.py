@@ -5,6 +5,11 @@ started on its own upgraded database with FCON_ENVIRONMENT naming it (and
 FCON_PROTECTED=on when the scenario says it is protected), as World starts a
 product of the scenario's own. An administrator makes and revokes its tokens
 with `fcon tokens add|revoke` on that database, as on the server's machine.
+A token belongs to a user and never acts above them: the user is added with
+`fcon users add` (pages/user_commands.py), with the token's role, before the
+token is made for them, and is demoted or disabled with `fcon users set-role`
+and `fcon users disable`. A token the scenario made without naming a user
+belongs to a user of its own, "<token>-bot".
 The user's commands (`fcon status`, `runs`, `retry`, `check --env`) find the
 environment through FCON_ENV_<NAME>_URL and FCON_ENV_<NAME>_TOKEN, and run
 through the project commands' page object, which keeps each exit code, output
@@ -51,6 +56,7 @@ DATABASE_SETTING = "FCON_DATABASE_URL"
 # The commands and their flags.
 TOKENS, ADD, REVOKE = "tokens", "add", "revoke"
 ROLE_FLAG = "--role"
+USER_FLAG = "--user"
 EXPIRES_FLAG = "--expires-in-days"
 STATUS, RUNS, RETRY, CHECK = "status", "runs", "retry", "check"
 ENV_FLAG = "--env"
@@ -65,6 +71,9 @@ FINE, FAILING, REFUSED = 0, 1, 2
 # The token the user's commands send when the scenario gives them none: a developer's.
 USERS_TOKEN = "user"
 USERS_ROLE = "developer"
+VIEWER = "viewer"
+TOKENS_OWN_USER = "%s-bot"  # the user of a token whose scenario named none
+GIVEN_PASSWORD = "given-%s-0001"  # a token's user never signs in: the password `fcon users add` is given
 
 # What the commands say.
 STATUS_HEADINGS = ("FLOW", "LAST RUN", "WHEN")
@@ -165,10 +174,11 @@ class Listener:
 class ServerCommands:
     """The scenario's environment, its tokens and data, and the user's server commands."""
 
-    def __init__(self, world, catalog, project):
+    def __init__(self, world, catalog, project, users):
         self.world = world
         self.catalog = catalog
         self.project = project
+        self.users = users  # pages/user_commands.py, on the environment's database once it is started
         self.environment = None  # the name of the environment started
         self.protected = False
         self.tokens = {}  # name -> the token `fcon tokens add` printed
@@ -216,9 +226,15 @@ class ServerCommands:
             )
         return out
 
-    def add_token(self, name, role, expires_in_days=None):
-        """`fcon tokens add <name> --role <role>`: the token it printed, kept by its name."""
-        arguments = [TOKENS, ADD, name, ROLE_FLAG, role]
+    def _user(self, name, role):
+        """The user `name` with `role`, added by `fcon users add` unless the scenario has them already."""
+        if name not in self.users.given_passwords:
+            self.users.add_with_given_password(name, role, GIVEN_PASSWORD % name)
+
+    def add_token(self, name, role, user, expires_in_days=None):
+        """`fcon tokens add <name> --user <user> --role <role>`, the user added first: the token it printed, kept."""
+        self._user(user, role)
+        arguments = [TOKENS, ADD, name, USER_FLAG, user, ROLE_FLAG, role]
         if expires_in_days is not None:
             arguments += [EXPIRES_FLAG, str(expires_in_days)]
         printed = [line for line in self._admin(arguments).splitlines() if line.startswith(TOKEN_PREFIX)]
@@ -228,6 +244,18 @@ class ServerCommands:
 
     def revoke(self, name):
         self._admin([TOKENS, REVOKE, name])
+
+    def _user_changed(self, result):
+        if not result.ended_well():
+            raise AssertionError("an administrator's command failed: %r" % result)
+
+    def make_viewer(self, user):
+        """`fcon users set-role <user> viewer`."""
+        self._user_changed(self.users.set_role(user, VIEWER))
+
+    def disable(self, user):
+        """`fcon users disable <user>`."""
+        self._user_changed(self.users.disable(user))
 
     def made_days_ago(self, name, days):
         """The token's times moved back `days` days, as if it had been made then."""
@@ -241,9 +269,9 @@ class ServerCommands:
         self.settings[_variable(self.environment, "TOKEN")] = self.tokens[name]
         self.world.screen.note("%s set to the token %s" % (_variable(self.environment, "TOKEN"), name))
 
-    def own_token(self, name, role):
-        """A token `name` with `role` made for the user, and used."""
-        self.add_token(name, role)
+    def own_token(self, name, role, user=None):
+        """A token `name` with `role`, belonging to `user` or a user of its own, made and used."""
+        self.add_token(name, role, user or TOKENS_OWN_USER % name)
         self.use_token(name)
 
     def on_another_machine(self, environment):

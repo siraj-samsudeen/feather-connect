@@ -97,7 +97,7 @@ def before_scenario(context, scenario):
     context.project_commands = ProjectCommands(context.world)
     context.server_log = ServerLog(context.world)
     context.workers = Workers(context.world, context.catalog)
-    context.server_commands = ServerCommands(context.world, context.catalog, context.project_commands)
+    context.server_commands = ServerCommands(context.world, context.catalog, context.project_commands, context.user_commands)
     context.container_host = ContainerHost(context.world)
     context.standard_setup = StandardSetup(context.world, context.container_host)
     if scenario.feature.name in SCREEN_FEATURES:

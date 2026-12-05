@@ -25,7 +25,7 @@
 
 ### A token belongs to its user (owner, 5-Dec-2026)
 
-- [ ] 2.8 server-commands: an administrator has made the token "ci" for the user "build-bot" (every token step now names its user); the administrator has made "build-bot" a viewer, or has disabled "build-bot"; Then retrying needs an operator; or the token is not valid — red → green → commit
+- [x] 2.8 server-commands: an administrator has made the token "ci" for the user "build-bot" (every token step now names its user); the administrator has made "build-bot" a viewer, or has disabled "build-bot"; Then retrying needs an operator; or the token is not valid — red → green → commit
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
@@ -34,6 +34,6 @@
 - [x] 3.3 The server's settings: `FCON_PROTECTED`
 - [x] 3.4 The command line (decision 4): `--env` names, addresses and tokens from the environment and `fcon.local.toml`, `[environments]` in `fcon.toml` refused, no redirect followed, https except to the same machine, answers as text and `--json`, exit codes, unreachable server, timeouts
 - [x] 3.5 Status, runs, retry and check services (decisions 5 and 6): rights per action, reasons in protected environments, 409 on a changed task, a task that is not failed
-- [ ] 3.8 Tokens belong to users (design decision 1): the migration adding the optional user column (indexed, referencing the user), `--user` on `fcon tokens add` (an unknown or disabled user refused) and the user in `fcon tokens list`, the lower of the two roles and both grants at each request, a disabled user's or user-less token refused as not valid; docs and ADR 0032
+- [x] 3.8 Tokens belong to users (design decision 1): the migration adding the optional user column (indexed, referencing the user), `--user` on `fcon tokens add` (an unknown or disabled user refused) and the user in `fcon tokens list`, the lower of the two roles and both grants at each request, a disabled user's or user-less token refused as not valid; docs and ADR 0032
 - [x] 3.6 Docs: `docs/server-commands.md`, `docs/architecture.md`; ADR 0032, proposed; `fcon check --env` removes the `name-taken` finding (names are prefixed by package, R2.6)
 - [ ] 3.7 `openspec validate server-commands --type change --strict`, and every end-of-change check (ruff, pyright strict, vulture, deptry per package, pytest with 100% coverage, the acceptance suite)

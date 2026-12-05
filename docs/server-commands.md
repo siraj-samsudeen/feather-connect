@@ -21,17 +21,26 @@ An administrator makes tokens on the server's machine, as `fcon users` is run th
 database the server's settings name.
 
 ```
-fcon tokens add ci --role developer [--personal-data] [--expires-in-days 90]
+fcon tokens add ci --user build-bot --role developer [--personal-data] [--expires-in-days 90]
 fcon tokens list
 fcon tokens revoke ci
 ```
 
 - A token is `fcon_` and 43 URL-safe characters. `add` prints it once; the server keeps only its
   SHA-256, and `list` never shows it.
-- Its role is viewer, operator or developer, with the rights of a user of that role. No token is
-  an administrator's: administration stays on the server's machine. `--personal-data` grants it
-  personal data unmasked: the grant is stored and carried with the token's caller, but no command
-  uses it yet; `fcon query` (issue 83) will.
+- A token belongs to a user (`--user`), and never acts above them. Give CI and agents users of
+  their own (`fcon users add build-bot --role developer`). An unknown or disabled user is refused;
+  `list` shows each token's user.
+- Its role is viewer, operator or developer. No token is an administrator's: administration stays
+  on the server's machine. At each request the token acts with the lower of its own role and its
+  user's role now: make the user a viewer (`fcon users set-role build-bot viewer`) and their
+  operator's token can no longer retry.
+- While its user is disabled (`fcon users disable build-bot`), a token is refused like an unknown
+  one; enabling the user brings it back, unless it was revoked or has expired. Users are never
+  removed, only disabled.
+- `--personal-data` grants it personal data unmasked, and only when its user has that grant too:
+  the grant is carried with the token's caller, but no command uses it yet; `fcon query` (issue
+  83) will.
 - It lasts 90 days unless told, at most 365. `revoke` stops it at once. Making and revoking are
   in the audit log; the token's actions are recorded as `token:<id>`.
 - A token lives in one server's database, so it works only in that environment. Its name is 1 to
@@ -126,7 +135,7 @@ argument.
 ## The API
 
 The commands call `/api/v1/` with `Authorization: Bearer <token>`; a program can too. Every
-route checks the token: a missing, unknown, revoked or expired one gets the same 401, logged on
+route checks the token: a missing, unknown, revoked or expired one, or one whose user is disabled, gets the same 401, logged on
 the server with the request id, never the token. Requests work in the token's tenant. A body is
 one JSON object of at most 1 MB. A flow's name asked for is at most 300 characters; neither it
 nor a reason holds a control character.

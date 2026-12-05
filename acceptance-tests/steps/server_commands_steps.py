@@ -33,10 +33,21 @@ def _server(context):
 # -- Given -----------------------------------------------------------------
 
 
-@given('an administrator has made the token "{token:Name}" with the {role:Name} role on "{environment:Name}"')
-def step_token_made(context, token, role, environment):
+@given('an administrator has made the token "{token:Name}" for the user "{user:Name}" with the {role:Name} role on '
+       '"{environment:Name}"')  # fmt: skip
+def step_token_made(context, token, user, role, environment):
     _server(context).start(environment)
-    _server(context).own_token(token, role)
+    _server(context).own_token(token, role, user)
+
+
+@given('the administrator has made "{user:Name}" a viewer')
+def step_user_made_viewer(context, user):
+    _server(context).make_viewer(user)
+
+
+@given('the administrator has disabled "{user:Name}"')
+def step_user_disabled(context, user):
+    _server(context).disable(user)
 
 
 @given('the administrator has revoked the token "{token:Name}"')
@@ -44,11 +55,11 @@ def step_token_revoked(context, token):
     _server(context).revoke(token)
 
 
-@given('an administrator made the token "{token:Name}" with the {role:Name} role on "{environment:Name}" to last '
-       "{days:d} day, {ago:d} days ago")  # fmt: skip
-def step_token_made_days_ago(context, token, role, environment, days, ago):
+@given('an administrator made the token "{token:Name}" for the user "{user:Name}" with the {role:Name} role on '
+       '"{environment:Name}" to last {days:d} day, {ago:d} days ago')  # fmt: skip
+def step_token_made_days_ago(context, token, user, role, environment, days, ago):
     _server(context).start(environment)
-    _server(context).add_token(token, role, expires_in_days=days)
+    _server(context).add_token(token, role, user, expires_in_days=days)
     _server(context).made_days_ago(token, ago)
     _server(context).use_token(token)
 
@@ -119,6 +130,11 @@ def step_list_runs(context, flow, environment):
 
 @when("the user retries the failed delivery")
 def step_retry(context):
+    _server(context).retry_failed_delivery()
+
+
+@when("the user retries the failed delivery with that token")
+def step_retry_with_token(context):
     _server(context).retry_failed_delivery()
 
 

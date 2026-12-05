@@ -1,7 +1,7 @@
 """The run's shared database, as test support: what one scenario leaves there
 must not reach the next. The run's server and database serve every scenario,
-so before each one its users, their sessions and the sign-in attempts are
-removed. The audit log stays: nothing may change it, and the scenarios assert
+so before each one its users, their sessions, the sign-in attempts and the
+API tokens, which belong to users, are removed. The audit log stays: nothing may change it, and the scenarios assert
 only on the records of their own requests.
 
 The suite never imports the product; it touches the database directly only
@@ -13,8 +13,8 @@ import psycopg
 
 from support import stack
 
-# In the order they can be emptied: a session and an attempt point at a user.
-USER_TABLES = ("fcon.session", "fcon.sign_in_attempt", "fcon.user")
+# In the order they can be emptied: a session, an attempt and a token point at a user.
+USER_TABLES = ("fcon.session", "fcon.sign_in_attempt", "fcon.api_token", "fcon.user")
 USER_TABLE = "fcon.user"
 
 
@@ -34,7 +34,7 @@ def _existing(connection, tables):
 
 
 def reset_users(database_url=None):
-    """Removes every user, session and sign-in attempt from the run's
+    """Removes every user, session, sign-in attempt and API token from the run's
     database (or the one given), in one transaction; a table the product does
     not have yet is skipped."""
     with _connect(database_url or stack.run_database_url()) as connection:
