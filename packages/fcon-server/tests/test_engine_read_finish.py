@@ -25,9 +25,7 @@ pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
 @dataclass(frozen=True)
 class Ended:
     state: str
-    records_read: int | None
-    records_unchanged: int | None
-    records_candidate: int | None
+    counts: list[int | None]  # records read, unchanged, candidates
 
 
 def claimed_read(store: Store, tenant: Context, flow_id: UUID, partition_id: UUID) -> ClaimedTask:
@@ -52,8 +50,8 @@ def test_a_finished_read_is_done_with_its_counts(
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(
             Ended,
-            "SELECT state, records_read, records_unchanged, records_candidate FROM fcon.task"
+            "SELECT state, ARRAY[records_read, records_unchanged, records_candidate] AS counts FROM fcon.task"
             " WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
             {"id": claimed.id},
         )
-    assert ended == Ended("done", 3, 1, 2)
+    assert ended == Ended("done", [3, 1, 2])
