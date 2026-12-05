@@ -64,6 +64,23 @@ def step_last_run_failed(context, flow, environment):
     _server(context).last_run_failed(environment, flow)
 
 
+@given('the flow "{flow:Name}" on "{environment:Name}" whose delivery to "{destination:Name}" failed')
+def step_delivery_failed(context, flow, environment, destination):
+    _server(context).delivery_failed(environment, flow)
+
+
+@given("the user has an operator's token for \"{environment:Name}\"")
+def step_operators_token(context, environment):
+    _server(context).start(environment)
+    _server(context).own_token("operator", "operator")
+
+
+@given("the user has a viewer's token for \"{environment:Name}\"")
+def step_viewers_token(context, environment):
+    _server(context).start(environment)
+    _server(context).own_token("viewer", "viewer")
+
+
 # -- When ------------------------------------------------------------------
 
 
@@ -80,6 +97,11 @@ def step_status(context, environment):
 @when('the user lists the runs of "{flow:Name}" on "{environment:Name}"')
 def step_list_runs(context, flow, environment):
     _server(context).runs(environment, flow)
+
+
+@when("the user retries the failed delivery")
+def step_retry(context):
+    _server(context).retry_failed_delivery()
 
 
 @when('a program asks for the status of "{environment:Name}" with that token')
@@ -129,3 +151,13 @@ def step_shows_last_run_failed(context, flow):
 @then("the answer shows the failed run first, with its failed read task")
 def step_failed_run_first(context):
     _ok(_server(context).failed_run_first("read"))
+
+
+@then("the answer says the delivery is queued to run again")
+def step_queued_again(context):
+    _ok(_server(context).queued_again())
+
+
+@then("the command fails, saying retrying needs an operator")
+def step_retry_needs_operator(context):
+    _ok(_server(context).retry_refused_for_role())
