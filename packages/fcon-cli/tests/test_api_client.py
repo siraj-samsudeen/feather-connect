@@ -7,6 +7,8 @@ tests call the real one.
 """
 
 import json
+import socket
+import struct
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,11 +30,13 @@ class FakeServer(ThreadingHTTPServer):
     headers: tuple[tuple[str, str], ...] = (("Content-Type", "application/json"),)
     body = b"{}"
     raw: bytes | None = None  # when set, the whole answer, status line and all, as it is sent
+    then: str = "close"  # after `raw`: "close", "reset" (the connection broken off) or "hold" (silent)
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), Answer)
         self.paths: list[str] = []
         self.authorization: list[str | None] = []
+        self.released = threading.Event()  # ends a "hold"
 
 
 class Answer(BaseHTTPRequestHandler):
@@ -44,6 +48,12 @@ class Answer(BaseHTTPRequestHandler):
         fake.authorization.append(self.headers.get("Authorization"))
         if fake.raw is not None:
             self.wfile.write(fake.raw)
+            self.wfile.flush()
+            if fake.then == "reset":
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                self.connection.close()
+            elif fake.then == "hold":
+                fake.released.wait()
             return
         self.send_response(fake.status)
         for name, value in fake.headers:
@@ -60,6 +70,7 @@ def running() -> Iterator[FakeServer]:
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield server
+    server.released.set()
     server.shutdown()
     server.server_close()
 
@@ -160,6 +171,28 @@ def test_an_answer_broken_off_or_not_http_is_unexpected(fake: FakeServer, raw: b
     fake.raw = raw
 
     assert refused(at(fake.server_port))[0] == "unexpected-answer"
+
+
+CUT_SHORT_REFUSAL = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{}"
+
+
+def test_a_refusal_broken_off_is_unexpected(fake: FakeServer):
+    fake.raw = CUT_SHORT_REFUSAL
+
+    assert refused(at(fake.server_port))[0] == "unexpected-answer"
+
+
+def test_a_refusal_that_falls_silent_is_no_answer(fake: FakeServer):
+    fake.raw, fake.then = CUT_SHORT_REFUSAL, "hold"
+
+    assert refused(at(fake.server_port), timeout_s=0.2)[0] == "no-answer"
+
+
+@pytest.mark.parametrize("status", [b"200 OK", b"403 Forbidden"])
+def test_an_answer_whose_connection_is_reset_is_a_finding(fake: FakeServer, status: bytes):
+    fake.raw, fake.then = b"HTTP/1.1 " + status + b"\r\nContent-Length: 100\r\n\r\n{}", "reset"
+
+    assert refused(at(fake.server_port))[0] in {"cannot-reach", "unexpected-answer"}
 
 
 @pytest.mark.parametrize(

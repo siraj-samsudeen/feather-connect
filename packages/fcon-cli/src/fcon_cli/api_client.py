@@ -50,7 +50,7 @@ def _refused(environment: Environment, code: str, message: str, fix: str) -> Use
     return UsedWronglyError(code, f"environment {environment.name}", message, fix)
 
 
-def _unexpected(environment: Environment, status: int | None = None) -> UsedWronglyError:
+def unexpected_answer(environment: Environment, status: int | None = None) -> UsedWronglyError:
     """The finding for an answer not of the API's form; `status` is None when it was not even HTTP."""
     answered = "answered" if status is None else f"answered {status},"
     return _refused(
@@ -120,16 +120,16 @@ def _object(body: bytes | None) -> dict[str, object] | None:
     return _clean(cast(dict[str, object], data)) if isinstance(data, dict) else None
 
 
-def _refusal(environment: Environment, err: urllib.error.HTTPError) -> UsedWronglyError:
-    """The finding for the server's refusal `err`: a redirect, a token refused, or the server's own words."""
-    if 300 <= err.code < 400:
+def _refusal(environment: Environment, status: int, body: bytes | None) -> UsedWronglyError:
+    """The finding for the server's refusal, answered `status` with `body`: a redirect, a token refused, or its own words."""
+    if 300 <= status < 400:
         return _refused(
             environment,
             "redirect-refused",
             f"{environment.name} answered with a redirect, which is never followed, so the token goes nowhere else",
             f"Give the address the server answers at itself, such as {environment.origin} with https://.",
         )
-    if err.code == 401:
+    if status == 401:
         variable = f"FCON_ENV_{environment.name.upper().replace('-', '_')}_TOKEN"
         return _refused(
             environment,
@@ -138,11 +138,24 @@ def _refusal(environment: Environment, err: urllib.error.HTTPError) -> UsedWrong
             f"Ask an administrator of {environment.name} for a new token (fcon tokens add, on its server), "
             f"then set {variable}.",
         )
-    error = (_object(_body(err)) or {}).get("error")
+    error = (_object(body) or {}).get("error")
     if not isinstance(error, dict):
-        return _unexpected(environment, err.code)
+        return unexpected_answer(environment, status)
     said = cast(dict[str, object], error)
     return _refused(environment, str(said.get("code")), str(said.get("message")), str(said.get("fix")))
+
+
+def _exchange(environment: Environment, request: urllib.request.Request, timeout_s: float) -> tuple[int, bytes | None]:
+    """Sends `request` and reads the answer, a refusal's too: its status and body (`_body`).
+
+    Raises what `urllib` and `http.client` raise, while sending or while reading; `call` turns each into a finding.
+    """
+    try:
+        with _opener(environment).open(request, timeout=timeout_s) as answer:
+            return answer.status, _body(answer)
+    except urllib.error.HTTPError as err:  # an answer of 300 or more: its body is read, then closed
+        with err:
+            return err.code, _body(err)
 
 
 def call(
@@ -168,18 +181,16 @@ def call(
         },
     )
     try:
-        with _opener(environment).open(request, timeout=timeout_s) as answer:
-            status, raw = answer.status, _body(answer)
-    except urllib.error.HTTPError as err:
-        with err:  # its body is read, then closed
-            raise _refusal(environment, err) from None
+        status, raw = _exchange(environment, request, timeout_s)
     except ValueError, http.client.InvalidURL:  # an address or header http.client refuses (a
         # UnicodeError for a bad host name among them); its text may quote the token, so none is said
         raise _cannot_reach(environment) from None
     except http.client.HTTPException:  # not HTTP, or cut short; its text may quote the answer
-        raise _unexpected(environment) from None
-    except (TimeoutError, urllib.error.URLError) as err:
-        if isinstance(err, TimeoutError) or isinstance(err.reason, TimeoutError):
+        raise unexpected_answer(environment) from None
+    except OSError as err:  # a URLError, or the connection broken off (reset, TLS) while the answer is read
+        if isinstance(err, TimeoutError) or (
+            isinstance(err, urllib.error.URLError) and isinstance(err.reason, TimeoutError)
+        ):
             raise _refused(
                 environment,
                 "no-answer",
@@ -187,7 +198,9 @@ def call(
                 "Try again; if it keeps happening, ask whoever runs the server.",
             ) from None
         raise _cannot_reach(environment) from None
+    if status >= 300:
+        raise _refusal(environment, status, raw)
     found = _object(raw)
     if found is None:
-        raise _unexpected(environment, status)
+        raise unexpected_answer(environment, status)
     return found
