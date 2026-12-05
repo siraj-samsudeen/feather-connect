@@ -89,3 +89,14 @@ def test_a_host_that_writes_a_line_that_is_no_message_is_never_given_another_tas
     host.close()
 
     assert host.is_spent
+
+
+def test_a_host_whose_package_fails_to_load_ends_as_not_started(tmp_path: Path):
+    host = start_host(hosted_code(tmp_path, "import a_library_not_installed\n" + DATASETS))
+
+    host.send(Read(dataset="orders", slice_values={}, position=None, block_size=5_000))
+    with pytest.raises(EOFError):
+        host.receive()
+    host.close()
+
+    assert host.has_not_started()

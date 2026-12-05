@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from fcon_server.worker.host import serve
+from fcon_server.worker.host import NOT_STARTED, main, serve
 from fcon_server.worker.protocol import Block, Done, Error, Log, Message, Read, Stop, decode_message, encode_message
 
 DATASETS = """
@@ -145,3 +145,22 @@ def test_a_host_whose_input_ends_leaves_as_if_asked_to_stop(package: str):
     read = Read(dataset="orders", slice_values={}, position=None, block_size=2)
 
     assert answers(package, read)[-1] == Done(records=3)
+
+
+def test_a_host_whose_package_loads_serves_until_its_input_ends(package: str):
+    stdout = io.BytesIO()
+
+    code = main(package, io.BytesIO(encode_message(Stop())), stdout)
+
+    assert (code, stdout.getvalue()) == (0, b"")
+
+
+def test_a_host_whose_package_fails_to_load_ends_as_not_started_saying_why(
+    package: str, capsys: pytest.CaptureFixture[str]
+):
+    module = f"{package}_missing"
+
+    code = main(module, io.BytesIO(), io.BytesIO())
+
+    assert code == NOT_STARTED
+    assert f"No module named '{module}'" in capsys.readouterr().err
