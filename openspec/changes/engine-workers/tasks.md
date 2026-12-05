@@ -13,13 +13,13 @@
 
 ### Claiming what a worker hosts
 
-- [ ] 2.4 running-work: Given a read of the dataset "orders" is waiting to run on "orders" version "1.0"; the only worker running hosts "orders" version "2.0"; When the operator looks at the list of workers; Then it says no worker hosts "orders" version "1.0"; the read is still waiting — red → green → commit
+- [x] 2.4 running-work: Given a read of the dataset "orders" is waiting to run on "orders" version "1.0"; the only worker running hosts "orders" version "2.0"; When the operator looks at the list of workers; Then it says no worker hosts "orders" version "1.0"; the read is still waiting — red → green → commit
 
 ### Running a read
 
-- [ ] 2.5 running-work: Given the source of the dataset "orders" holds 3 orders; Then the read ends done, having read 3 records; the 3 records are stored, ready to be sealed — red → green → commit
-- [ ] 2.6 running-work: Given a worker hosts "orders" version "1.0" and "orders" version "2.0"; a read is waiting on each version; Then each read ends done, read by the code of its own version — red → green → commit
-- [ ] 2.7 running-work: Given the read looks for the product's database address and secret key; Then the read ends done, recording that it found neither — red → green → commit
+- [x] 2.5 running-work: Given the source of the dataset "orders" holds 3 orders; Then the read ends done, having read 3 records; the 3 records are stored, ready to be sealed — red → green → commit
+- [x] 2.6 running-work: Given a worker hosts "orders" version "1.0" and "orders" version "2.0"; a read is waiting on each version; Then each read ends done, read by the code of its own version — red → green → commit
+- [x] 2.7 running-work: Given the read looks for the product's database address and secret key; Then the read ends done, recording that it found neither — red → green → commit
 
 ### Failing packages
 

@@ -52,7 +52,8 @@ _OPEN_BLOCKS = """
     SELECT block.data FROM fcon.record_block AS block
     JOIN fcon.version AS version ON version.tenant_id = block.tenant_id AND version.id = block.version_id
     JOIN fcon.catalog_entry AS dataset ON dataset.tenant_id = version.tenant_id AND dataset.id = version.dataset_id
-    WHERE block.tenant_id = %(tenant_id)s AND dataset.name = %(name)s AND dataset.kind = 'dataset'
+    WHERE block.tenant_id = %(tenant_id)s AND version.tenant_id = %(tenant_id)s
+        AND dataset.tenant_id = %(tenant_id)s AND dataset.name = %(name)s AND dataset.kind = 'dataset'
         AND version.state = 'open' AND block.kind = 'records'
     ORDER BY version.id, block.number
 """
