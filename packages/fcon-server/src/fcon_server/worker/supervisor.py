@@ -15,7 +15,9 @@ from dataclasses import dataclass, field, replace
 from importlib.metadata import version
 from uuid import UUID
 
+from fcon_server.engine.attempts import PassingError, retry
 from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.settings import Settings, default_settings
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
@@ -23,7 +25,7 @@ from fcon_server.store.transaction import Store
 from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
 from fcon_server.worker.hosts import Host, HostedCode
 from fcon_server.worker.pool import HostPool
-from fcon_server.worker.reads import RunningTask, package_of, run_read
+from fcon_server.worker.reads import COULD_NOT_RUN, RunningTask, package_of, run_read
 from fcon_server.worker.renewal import Renewal
 
 log = logging.getLogger("fcon.worker")
@@ -66,11 +68,11 @@ class _Worker:
         return f"tenant={self.context.tenant_id} worker={self.id}"
 
 
-def _task_names(worker: _Worker, claimed: ClaimedTask, hosted: Hosted) -> str:
+def _task_names(worker: _Worker, claimed: ClaimedTask, package: str) -> str:
     """What a task's log lines name it by: its tenant, worker, task, run and package version; never its claim token."""
     return (
         f"tenant={claimed.tenant_id} worker={worker.id} task={claimed.id} run={claimed.run_id}"
-        f" package={hosted.package} version={hosted.version}"
+        f" package={package} version={claimed.package_version}"
     )
 
 
@@ -102,31 +104,53 @@ def _killer(host: Host, names: str, why: str, then: Callable[[], None]) -> Calla
 
 
 def _run_task(worker: _Worker, claimed: ClaimedTask) -> None:
-    """A task thread's work: runs the claimed read with a host of its version from the pool, its lease renewed.
+    """A task thread's work: runs the claimed read with a host of its version, and never lets the thread die silently.
 
-    A lost lease (a renewal or a block finding the claim someone else's) gives the task up: its
-    host is killed and nothing more is written; the sweeper returns it. Past the read's time
-    limit its host is killed, and the read tried again.
+    A lost lease gives the task up: nothing more is written, and the sweeper returns it. Any other
+    error, before the read starts (its host can't be started, say) or outside it, is logged with
+    the task's names and ends the attempt as a passing error, to be tried again; if even that
+    fails (the database out of reach), the sweeper returns the task.
     """
     task_context = replace(worker.context, tenant_id=claimed.tenant_id)
-    hosted = Hosted(package_of(worker.store, task_context, claimed), claimed.package_version)
-    names = _task_names(worker, claimed, hosted)
+    names = _task_names(worker, claimed, "?")
+    try:
+        hosted = Hosted(package_of(worker.store, task_context, claimed), claimed.package_version)
+        names = _task_names(worker, claimed, hosted.package)
+        _run_hosted(worker, task_context, claimed, hosted, names)
+    except LeaseLostError as err:
+        log.warning("task given up: %s: %s", names, err)
+    except Exception as err:  # logged, and the attempt ended: a task thread never dies silently
+        log.warning("task ended: %s: %s: %s", names, COULD_NOT_RUN, err, exc_info=True)
+        try:
+            with worker.store.transaction(task_context) as tx:
+                retry(tx, claimed, worker.settings.engine, PassingError(f"{COULD_NOT_RUN}: {err}"))
+        except StoreError as again:
+            log.warning("task's attempt not ended: %s: %s; the sweeper returns it", names, again)
+
+
+def _run_hosted(worker: _Worker, context: Context, claimed: ClaimedTask, hosted: Hosted, names: str) -> None:
+    """Runs the claimed read with a host of its version from the pool, its lease renewed, in the task's `context`.
+
+    A lost lease (a renewal or a block finding the claim someone else's) kills its host. Past the
+    read's time limit its host is killed, and the read tried again. The host goes back to the pool
+    however the task ended; the pool kills one left mid-read.
+    """
     log.info("task claimed: %s, attempt %d", names, claimed.claim_count)
     host = worker.hosts.take(hosted, names)
-    task = RunningTask(claimed, worker.settings.engine, names=names)
-    lease_lost = _killer(host, names, "its lease is lost; the sweeper returns the task", lambda: None)
-    renewal = Renewal(worker.store, task_context, task, lease_lost)
-    timed_out = _killer(host, names, "the task timed out, over its time limit", task.over_time.set)
-    time_limit = threading.Timer(worker.settings.read_time_limit_s, timed_out)
-    renewal.start()
-    time_limit.start()
     try:
-        run_read(worker.store, task_context, task, host)
-    except StoreError as err:
-        log.warning("task given up: %s: %s", names, err)
+        task = RunningTask(claimed, worker.settings.engine, names=names)
+        lease_lost = _killer(host, names, "its lease is lost; the sweeper returns the task", lambda: None)
+        renewal = Renewal(worker.store, context, task, lease_lost)
+        timed_out = _killer(host, names, "the task timed out, over its time limit", task.over_time.set)
+        time_limit = threading.Timer(worker.settings.read_time_limit_s, timed_out)
+        renewal.start()
+        time_limit.start()
+        try:
+            run_read(worker.store, context, task, host)
+        finally:
+            time_limit.cancel()
+            renewal.finish()
     finally:
-        time_limit.cancel()
-        renewal.finish()
         worker.hosts.give_back(hosted, host)
 
 

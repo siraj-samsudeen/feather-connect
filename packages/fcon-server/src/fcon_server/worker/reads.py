@@ -29,6 +29,7 @@ from fcon_server.engine.attempts import (
     retry,
 )
 from fcon_server.engine.claims import ClaimedTask
+from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.leases import renew
 from fcon_server.engine.settings import Settings
 from fcon_server.store.context import Context
@@ -65,6 +66,7 @@ type _Ending = protocol.Done | protocol.Error | _Crashed | _OverTime | _Cancelle
 
 OVER_TIME = "over its time limit"
 NOT_STARTED = "its package failed to start"
+COULD_NOT_RUN = "the worker could not run it"  # an unexpected error of the worker's own, tried again
 
 
 @dataclass(frozen=True)
@@ -245,8 +247,10 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> N
     limit (`over_time`) is tried again; a read that was still reading spends no try. A host that
     failed to start (its package not loaded) is tried again, spending no try. A host killed
     because the task was `given_up` (its lease lost, `renewal.py`) writes nothing more. A cancel
-    asked for ends the task cancelled after the current block, its read cleaned up. Raises
-    `LeaseLostError` when a block finds the task's claim lost: that block is not written.
+    asked for ends the task cancelled after the current block, its read cleaned up. A record the
+    read can't store (without its key, say) fails the task, a lasting error of the package's data;
+    any other error once the read started is a passing one; either way the read is cleaned up.
+    Raises `LeaseLostError` when a block finds the task's claim lost: that block is not written.
     """
     partition = _partition_of(store, context, task.claimed)
     complete = _is_complete(partition)
@@ -256,7 +260,14 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> N
         _end(store, context, task, None, protocol.Error("passing", str(err)))
         return
     local_name = partition.dataset_name.removeprefix(f"{partition.package}.")
-    host.send(protocol.Read(local_name, partition.values, None if complete else partition.position, BLOCK_SIZE))
-    answer = _answer(read, host, task)
+    try:
+        host.send(protocol.Read(local_name, partition.values, None if complete else partition.position, BLOCK_SIZE))
+        answer = _answer(read, host, task)
+    except LeaseLostError:
+        raise
+    except ValueError as err:  # the package's records: one without its key or a slice's field, a reserved name
+        answer = protocol.Error("lasting", str(err))
+    except Exception as err:  # noqa: BLE001 - whatever else goes wrong, the read is cleaned up and the attempt ended
+        answer = protocol.Error("passing", f"{COULD_NOT_RUN}: {err}")
     if answer is not None:
         _end(store, context, task, read, answer)
