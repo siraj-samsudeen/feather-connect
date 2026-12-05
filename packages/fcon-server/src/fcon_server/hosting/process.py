@@ -124,7 +124,7 @@ class HostProcess:
 
     def _kill(self) -> None:
         """Kills the host and, where there are process groups, every process it started; waits for the host."""
-        if sys.platform != "win32":
+        if sys.platform != "win32":  # pragma: no branch  # one side runs on each platform
             with contextlib.suppress(ProcessLookupError):  # a host that has ended has no group left
                 os.killpg(self._process.pid, signal.SIGKILL)  # its own session (`start_host`)
         self._process.kill()

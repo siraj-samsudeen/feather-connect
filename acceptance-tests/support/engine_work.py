@@ -12,6 +12,7 @@ default tenant, as the scheduler will. `stored` gives the records in the
 dataset's open versions: read, not yet sealed.
 """
 
+import faulthandler
 import json
 import sys
 from dataclasses import dataclass
@@ -110,6 +111,7 @@ WORK = {"queue-read": queue_read, "stored": stored}
 
 def main():
     """Does what argv[1] names with the JSON on standard input; prints the answer as JSON."""
+    faulthandler.dump_traceback_later(60, exit=True)  # a hang is reported with where it was, not waited on
     asked = json.loads(sys.stdin.read())
     store = Store(OneConnectionEach(asked["database_url"], "fcon-acceptance"), SystemClock(), new_id)
     context = Context(tenant_id=DEFAULT_TENANT, actor="system:acceptance", request_id=str(uuid4()))
