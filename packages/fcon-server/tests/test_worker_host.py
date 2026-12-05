@@ -56,6 +56,14 @@ class Chatty(MemorySource):
         yield from super().read(ctx, pos, partition)
 
 
+class Endless(MemorySource):
+    # A source whose read ends without a last block: an incomplete read.
+
+    def read(self, ctx, pos, partition=None):
+        yield fc.Block([{"id": 1}], cursor={"offset": 1})
+
+
+unfinished = fc.Dataset("unfinished", source=Endless([], key="id"), key="id", change=fc.Full())
 chatty = fc.Dataset("chatty", source=Chatty([{"id": 1}], key="id"), key="id", change=fc.Full())
 """
 
@@ -122,3 +130,18 @@ def test_what_a_connector_logs_is_answered_as_a_log_line(package: str):
         Block(records=[{"id": 1}], cursor={"offset": 1}, position={"offset": 1}),
         Done(records=1),
     ]
+
+
+def test_a_read_that_ends_without_its_last_block_is_done_with_what_it_read(package: str):
+    read = Read(dataset="unfinished", slice_values={}, position=None, block_size=2)
+
+    assert answers(package, read, Stop()) == [
+        Block(records=[{"id": 1}], cursor={"offset": 1}, position={"offset": 1}),
+        Done(records=1),
+    ]
+
+
+def test_a_host_whose_input_ends_leaves_as_if_asked_to_stop(package: str):
+    read = Read(dataset="orders", slice_values={}, position=None, block_size=2)
+
+    assert answers(package, read)[-1] == Done(records=3)
