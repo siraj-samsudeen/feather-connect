@@ -1,6 +1,6 @@
 ## 1. First-time setup — `acceptance-tests/` exists; only what this change adds
 
-- [ ] 1.1 A page object for workers: makes a package folder of the scenario's own from a small test package (a dataset whose source holds a given number of records, and switches to hang, crash, run slowly or report what environment it sees), records it in the catalog, starts `fcon worker --package <dir>` as a background process with a short time limit for the scenario, stops it (a stop signal) or kills it, runs `fcon workers --json`, creates a run with a read task of the dataset on a given version (through a test helper on the store, as the scheduler doesn't exist yet), and reads a task's state, counts and last error; the texts the steps rely on live in it
+- [x] 1.1 A page object for workers: makes a package folder of the scenario's own from a small test package (a dataset whose source holds a given number of records, and switches to hang, crash, run slowly or report what environment it sees), records it in the catalog, starts `fcon worker --package <dir>` as a background process with a short time limit for the scenario, stops it (a stop signal) or kills it, runs `fcon workers --json`, creates a run with a read task of the dataset on a given version (through a test helper on the store, as the scheduler doesn't exist yet), and reads a task's state, counts and last error; the texts the steps rely on live in it
 - [x] 1.2 The migration that only adds `fcon.worker` and the task's `host_crash_count` and read-count columns (design decisions 4, 6 and 7), arriving with the first test that needs it
 
 ## 2. Step definitions — one task per pending step group; each = fails for the right reason → implement → passes → commit
@@ -38,8 +38,8 @@
 - [x] 3.3 The supervisor (decision 3): tasks at once (`FCON_WORKER_TASKS`), renewal every 10 s, a failed renewal retried, the kill at 20 s after the last good renewal giving the task up without a write, the time limit per kind (a read still moving its cursor spends no try), the cancel flag ending the task cancelled after the current block, attempts written through the engine
 - [x] 3.4 Crashes (decision 4): counted on the task, retry under three, fail at three, cleared by an operator's retry; other tasks of the same host end as retries without a crash
 - [x] 3.5 The claim filtered by hosted (package, version) pairs and by kind (decision 5); a host started on demand, kept while an unfinished task names it, restarted after a growing pause when it fails to start, shown as failing (R2.18)
-- [ ] 3.6 Heartbeats (decision 6): every 10 s by the database's clock, the hosts' states, `stopped_at` on a clean stop, old rows removed at a worker's start; the listing's "gone" and "no worker hosts" in the service the workers page will call
+- [x] 3.6 Heartbeats (decision 6): every 10 s by the database's clock, the hosts' states, `stopped_at` on a clean stop, old rows removed at a worker's start; the listing's "gone" and "no worker hosts" in the service the workers page will call
 - [x] 3.7 Fenced read blocks (decision 7): `Read.add_block`'s fence, a zombie's block rolled back (two connections), the read's counts on the task in `finish`'s transaction
-- [ ] 3.8 Logs under `fcon.worker` naming tenant, worker, task, run and package version, never a token (tested)
-- [ ] 3.9 Docs: `docs/architecture.md` (workers and hosts), `docs/deploy.md` (the worker service; no secret key in a readable file), `docs/runbook.md` (a worker gone, a version no worker hosts, a host failing), ADR 0031
+- [x] 3.8 Logs under `fcon.worker` naming tenant, worker, task, run and package version, never a token (tested)
+- [x] 3.9 Docs: `docs/architecture.md` (workers and hosts), `docs/deploy.md` (the worker service; no secret key in a readable file), `docs/runbook.md` (a worker gone, a version no worker hosts, a host failing), ADR 0031
 - [ ] 3.10 `openspec validate engine-workers --type change --strict` before archive
