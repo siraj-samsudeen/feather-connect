@@ -97,9 +97,15 @@ class Host:
         self.close()
 
     def kill(self) -> None:
-        """Ends the host at once, whatever it is doing."""
+        """Ends the host at once, whatever it is doing, with every process its package started.
+
+        A child process package code started may hold the host's answers open; killing the host's
+        whole process group (its tree, on Windows) lets the task's thread see their end.
+        """
         self.is_spent = True
-        self._process.kill()
+        command = kill_group_command(self._process.pid, is_windows=sys.platform == "win32")
+        subprocess.run(command, capture_output=True, check=False)  # noqa: S603 - the system's own command, a number
+        self._process.kill()  # in case the group's kill came too late or failed
         self._process.wait()
 
     def close(self) -> None:
@@ -118,6 +124,17 @@ class Host:
     def exit_code(self) -> int | None:
         """The host's exit code once it has ended, else None."""
         return self._process.poll()
+
+
+def kill_group_command(pid: int, *, is_windows: bool) -> list[str]:
+    """The command that kills at once the host `pid` and every process under it.
+
+    A host leads a process group of its own (a session, elsewhere than Windows), so its pid is its
+    group's id; on Windows its process tree is killed.
+    """
+    if is_windows:
+        return ["taskkill", "/F", "/T", "/PID", str(pid)]
+    return ["kill", "-KILL", f"-{pid}"]
 
 
 def _log_lines(stream: IO[bytes], code: HostedCode) -> None:
