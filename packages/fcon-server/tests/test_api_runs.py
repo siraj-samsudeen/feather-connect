@@ -174,6 +174,15 @@ def test_the_runs_asked_for_are_1_to_100(api: TestClient, make_token: MakeToken,
     assert (answer.status_code, answer.json()["error"]["code"]) == (422, "bad-request")
 
 
+@pytest.mark.parametrize(
+    "flow", ["shop.orders\x00-sync", "shop.orders\x1b-sync", "x" * 301], ids=["nul", "control", "long"]
+)
+def test_the_flow_asked_for_is_a_short_plain_text(api: TestClient, make_token: MakeToken, flow: str):
+    answer = api.get("/api/v1/runs", params={"flow": flow}, headers=as_(make_token(Role.VIEWER)))
+
+    assert (answer.status_code, answer.json()["error"]["code"]) == (422, "bad-request")
+
+
 # -- a task and its retry ------------------------------------------------------------
 
 
@@ -267,8 +276,10 @@ def test_retrying_a_task_no_one_made_is_not_found(api: TestClient, make_token: M
         {"row_version": True},
         {"row_version": 1, "reason": 5},
         {"row_version": 1, "reason": "x" * 501},
+        {"row_version": 1, "reason": "the shop's server\x00 is back"},
+        {"row_version": 1, "reason": "the shop's server\n is back"},
     ],
-    ids=["no-version", "text-version", "true-version", "number-reason", "long-reason"],
+    ids=["no-version", "text-version", "true-version", "number-reason", "long-reason", "nul-reason", "control-reason"],
 )
 def test_a_retry_takes_a_row_version_and_a_short_reason(
     api: TestClient, make_token: MakeToken, failed_delivery: UUID, body: dict[str, object]

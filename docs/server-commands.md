@@ -78,8 +78,8 @@ token = "fcon_..."
 
 A server started with `FCON_PROTECTED=on` needs a reason for every change made through the API:
 `fcon retry` without `--reason` is refused, saying the environment needs a reason, and the
-refusal is in the audit log. The reason, at most 500 characters, goes on the change's audit
-record.
+refusal is in the audit log. The reason, at most 500 characters on one line (no control
+character), goes on the change's audit record.
 
 ## `fcon check --env`
 
@@ -128,7 +128,8 @@ argument.
 The commands call `/api/v1/` with `Authorization: Bearer <token>`; a program can too. Every
 route checks the token: a missing, unknown, revoked or expired one gets the same 401, logged on
 the server with the request id, never the token. Requests work in the token's tenant. A body is
-one JSON object of at most 1 MB.
+one JSON object of at most 1 MB. A flow's name asked for is at most 300 characters; neither it
+nor a reason holds a control character.
 
 | Route | Body | Answer |
 |---|---|---|

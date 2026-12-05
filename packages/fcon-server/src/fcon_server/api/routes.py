@@ -7,6 +7,7 @@ it. `ApiRoute` answers every refusal in the API's form. The gate opens
 `PREFIX` to this check; no session or cookie is read here.
 """
 
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Annotated, cast
@@ -26,6 +27,8 @@ from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Action, Caller, require
 
 PREFIX = "/api/"  # what the gate opens to the API's own check (design decision 2)
+CONTROL = re.compile("[\x00-\x1f]")  # C0 controls: Postgres refuses NUL in a text, and none belongs in a name or reason
+LONGEST_FLOW_NAME = 300  # characters: a flow's full name asked for is never longer
 
 type Calling = Annotated[Caller, Depends(api_caller)]
 type Body = Annotated[dict[str, object], Depends(json_body)]
@@ -58,14 +61,23 @@ def _row_version(body: dict[str, object]) -> int:
     return row_version
 
 
+def _is_plain_text(value: object, longest: int) -> bool:
+    """Whether `value` is a text of at most `longest` characters, with no control character in it."""
+    return isinstance(value, str) and len(value) <= longest and not CONTROL.search(value)
+
+
 def _with_reason(caller: Caller, body: dict[str, object]) -> Caller:
     """The caller with the body's `reason` in its context, for the change's audit record.
 
-    Raises `ApiError` (422) for a reason that is not text, or is longer than `LONGEST_REASON`.
+    Raises `ApiError` (422) for a reason that is not text, holds a control character, or is longer
+    than `LONGEST_REASON`.
     """
     reason = body.get("reason")
-    if reason is not None and (not isinstance(reason, str) or len(reason) > LONGEST_REASON):
-        raise bad_request(f"reason is not a text of at most {LONGEST_REASON} characters", "Say why in a sentence.")
+    if reason is not None and not _is_plain_text(reason, LONGEST_REASON):
+        raise bad_request(
+            f"reason is not a text of at most {LONGEST_REASON} characters, with no control character",
+            "Say why in a sentence, on one line.",
+        )
     return replace(caller, context=replace(caller.context, reason=reason))
 
 
@@ -105,7 +117,12 @@ def router(environment: Environment) -> APIRouter:
         flow: str | None = None,
         limit: Annotated[int, Query(ge=1, le=runs.MOST)] = runs.LIMIT,
     ) -> dict[str, list[runs.ListedRun]]:
-        """The latest runs, newest first, of every flow or of `flow`."""
+        """The latest runs, newest first, of every flow or of `flow`; 422 for a `flow` no flow could be named."""
+        if flow is not None and not _is_plain_text(flow, LONGEST_FLOW_NAME):
+            raise bad_request(
+                f"flow is not a flow's full name: at most {LONGEST_FLOW_NAME} characters, no control character",
+                "Give the flow's full name, as fcon status shows it.",
+            )
         return {"runs": runs.latest_runs(_store(request), caller, flow=flow, limit=limit)}
 
     @routes.get("/tasks/{task_id}")
