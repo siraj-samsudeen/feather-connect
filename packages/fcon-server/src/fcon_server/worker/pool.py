@@ -3,9 +3,10 @@
 A task takes a host of its version: an idle one, warm, when there is one, else a new one. A
 host serves one task at a time, so a crash is always one task's. When the task ends, the host
 goes back to its version's idle hosts, unless it is spent (it crashed, was killed or broke the
-protocol): a spent host is never reused. The pool has at most `size` hosts, the worker's tasks
-at once: to start one when it is full, it stops an idle host of another version. Idle hosts stop
-with the worker.
+protocol): a spent host is never reused. A host never serves two tenants (#53's rule): hosts are
+kept by tenant and version, so a secret one tenant's task handed a host never reaches another's.
+The pool has at most `size` hosts, the worker's tasks at once: to start one when it is full, it
+stops an idle host of another tenant or version. Idle hosts stop with the worker.
 """
 
 import threading
@@ -21,19 +22,23 @@ class HostPool:
     def __init__(self, code_of: Mapping[Hosted, HostedCode], size: int) -> None:
         self._code_of = code_of
         self._size = size
-        self._idle: dict[Hosted, list[Host]] = {}
+        self._idle: dict[tuple[str, Hosted], list[Host]] = {}
         self._busy = 0
         self._lock = threading.Lock()
 
-    def take(self, hosted: Hosted) -> Host:
-        """A host of the version for one task: an idle one when there is one, else a new one."""
+    def code(self, hosted: Hosted) -> HostedCode:
+        """Where the hosted version's code is."""
+        return self._code_of[hosted]
+
+    def take(self, tenant_id: str, hosted: Hosted) -> Host:
+        """A host of the version for one task of the tenant: an idle one of theirs when there is one, else a new one."""
         with self._lock:
             self._busy += 1
-            if self._idle.get(hosted):
-                return self._idle[hosted].pop()
+            if self._idle.get((tenant_id, hosted)):
+                return self._idle[tenant_id, hosted].pop()
             to_stop = self._room_for_one()
         if to_stop is not None:
-            to_stop.stop()
+            to_stop.close()
         return start_host(self._code_of[hosted])
 
     def _room_for_one(self) -> Host | None:
@@ -46,14 +51,13 @@ class HostPool:
             return None
         return next(idle.pop() for idle in self._idle.values() if idle)
 
-    def give_back(self, hosted: Hosted, host: Host) -> None:
-        """Takes the host back once its task has ended: idle for the next task of its version, or ended if spent."""
+    def give_back(self, tenant_id: str, hosted: Hosted, host: Host) -> None:
+        """Takes the host back once its task has ended: idle for the tenant's next task of its version, or ended if spent."""
         with self._lock:
             self._busy -= 1
             if not host.is_spent:
-                self._idle.setdefault(hosted, []).append(host)
+                self._idle.setdefault((tenant_id, hosted), []).append(host)
                 return
-        host.kill()
         host.close()
 
     def stop_all(self) -> None:
@@ -62,4 +66,4 @@ class HostPool:
             hosts = [host for idle in self._idle.values() for host in idle]
             self._idle.clear()
         for host in hosts:
-            host.stop()
+            host.close()

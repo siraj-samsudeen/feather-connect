@@ -1,91 +1,48 @@
-"""A package host as the worker runs it: a child process of its own, talked to in lines (ADR 0031).
+"""A package host as the worker runs it: #53's host process, and whether it may be given another task.
 
-The host is started with a host's environment and the package's `src` folder on its path, in a
-process group of its own so a stop signal sent to the worker's group lets the current read finish.
+The protocol itself is tested in `test_hosting.py`; here, only what the pool relies on: a host
+stopped or ended is spent, and one between tasks closes cleanly.
 """
 
-import logging
 import secrets
-import time
 from pathlib import Path
-
-import pytest
 
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import HostedCode, start_host
-from fcon_server.worker.protocol import Block, Done, ProtocolError, Read
 
 DATASETS = """
 import fcon_sdk as fc
-from fcon_sdk.testing import MemoryDestination, MemorySource
+from fcon_sdk.testing import MemorySource
 
 orders = fc.Dataset("orders", source=MemorySource([{"id": 1}], key="id"), key="id", change=fc.Full())
-flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
 """
 
 
-def hosted_code(folder: Path, code: str = DATASETS) -> HostedCode:
-    """The package orders 1.0 written under `folder` from `code`, in a module of a name of its own, as the worker hosts it."""
+def hosted_code(folder: Path) -> HostedCode:
+    """The package orders 1.0 written under `folder`, in a module of a name of its own, as the worker hosts it."""
     module = f"orders_{secrets.token_hex(3)}"
-    source = folder / "src"
-    (source / module).mkdir(parents=True)
-    (source / module / "__init__.py").write_text('"""A test package."""\n', encoding="utf-8")
-    (source / module / "datasets.py").write_text(code, encoding="utf-8")
-    return HostedCode(Hosted("orders", "1.0"), source, module)
+    (folder / module).mkdir()
+    (folder / module / "__init__.py").write_text('"""A test package."""\n', encoding="utf-8")
+    (folder / module / "datasets.py").write_text(DATASETS, encoding="utf-8")
+    return HostedCode(Hosted("orders", "1.0"), folder, module)
 
 
-def test_a_started_host_answers_a_read_and_leaves_when_asked(tmp_path: Path):
+def test_a_new_host_is_not_spent_and_closes_between_tasks(tmp_path: Path):
     host = start_host(hosted_code(tmp_path))
 
-    host.send(Read(dataset="orders", slice_values={}, position=None, block_size=5_000))
-    answers = [host.receive(), host.receive()]
-    host.stop()
-
-    assert answers == [Block(records=[{"id": 1}], cursor={"offset": 1}, position={"offset": 1}), Done(records=1)]
-    assert host.exit_code() == 0
-
-
-def test_a_killed_host_has_no_more_answers(tmp_path: Path):
-    host = start_host(hosted_code(tmp_path))
-
-    host.kill()
-
-    with pytest.raises(EOFError):
-        host.receive()
-    host.close()
-
-
-def test_what_a_host_writes_to_its_standard_error_goes_to_the_workers_log(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-):
-    host = start_host(hosted_code(tmp_path, "import sys\nprint('the shop says hello', file=sys.stderr)\n" + DATASETS))
-    caplog.set_level(logging.INFO, logger="fcon.worker")
-
-    host.stop()
-    for _ in range(50):  # the log's thread reads what the host wrote until it ends
-        if "the shop says hello" in caplog.text:
-            break
-        time.sleep(0.1)
-
-    assert "host orders 1.0: the shop says hello" in caplog.text
-
-
-def test_what_package_code_prints_does_not_break_the_hosts_answers(tmp_path: Path):
-    host = start_host(hosted_code(tmp_path, "print('the shop says hello', flush=True)\n" + DATASETS))
-
-    host.send(Read(dataset="orders", slice_values={}, position=None, block_size=5_000))
-    answers = [host.receive(), host.receive()]
-    host.stop()
-
-    assert answers == [Block(records=[{"id": 1}], cursor={"offset": 1}, position={"offset": 1}), Done(records=1)]
-
-
-def test_a_host_that_writes_a_line_that_is_no_message_is_never_given_another_task(tmp_path: Path):
-    host = start_host(hosted_code(tmp_path, "import os\nos.write(1, b'not a message' + bytes([10]))\n" + DATASETS))
-
-    with pytest.raises(ProtocolError):
-        host.receive()
-    host.kill()
+    assert not host.is_spent
     host.close()
 
     assert host.is_spent
+
+
+def test_a_stopped_host_is_spent_and_its_end_is_not_its_tasks_doing(tmp_path: Path):
+    host = start_host(hosted_code(tmp_path))
+
+    host.stop("lease_lost")
+    crash = host.ended()
+    host.close()
+
+    assert host.is_spent
+    assert host.process.stopped_for == "lease_lost"
+    assert not crash.caused_by_task

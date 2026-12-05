@@ -19,7 +19,7 @@ flowchart LR
         supervisor["Supervisor<br/>claims, renews, kills, ends attempts"]
         beat["Heartbeat<br/>every 10 s"]
     end
-    subgraph hosts["Host processes, one per package version"]
+    subgraph hosts["Host processes, per tenant and package version"]
         h1["orders 1.0"]
         h2["orders 2.0"]
     end
@@ -43,31 +43,29 @@ sandboxing (D-06); the scheduler (#44), budgets (#46), fault tests (#47); the wo
 
 ## Decisions
 
-### 1. Host and supervisor talk in JSON lines over the host's standard input and output
+### 1. The host and its protocol are #53's
 
-The supervisor starts each host as `python -m fcon_server.worker.host` with the package's source
-folder (`src/` in a project's layout) first on its import path. Each message is one JSON object per line: the supervisor sends
-`read` (the task's dataset, slice values, position, block size) and `stop`; the host answers
-`block` (records, cursor, position), `done` (the read's counts), `error` (passing or lasting,
-with the connector's message) and `log`. Values that JSON lacks (dates, times, decimals) carry a
-type tag, decoded by one function on each side. A line over a size limit, or one that isn't a
-known message, ends the host as crashed. The host's standard error becomes log lines naming the
-host.
+The host boundary was built by #53 (OpenSpec change `host-boundary`, merged in PR #77; ADR 0031,
+pyarrow in the flow library): `fcon_server.hosting.process.start_host` starts
+`python -m fcon_sdk.boundary` with the package's source folder (`src/` in a project's layout) on
+its import path, in an empty folder of its own; `fcon_server.hosting.session.run_read` hands it a
+read task, checks each block again, writes it through `Read.add_block` fenced by the task's
+token, and returns a `ReadEnding`. This build turns that ending into the engine's moves
+(`worker/reads.py`) and keeps no protocol of its own. A first version of this PR had its own
+JSON-lines protocol (a proposed ADR 0031 of the same number); it was replaced by #53's when
+`main` was merged in, and that ADR dropped.
 
-Rejected: `multiprocessing` or pickle over the pipe (the supervisor, which holds the database
-address, would unpickle what package code sent: code execution in the supervisor); a socket or
-gRPC (a port per host, a new dependency, nothing gained on one machine).
+Not handled here, from #53's notes: lookups (`ctx.lookup`) are refused with a lasting error until
+build 6 pins them; settings values and secrets are an environment's (area 2), so a task is handed
+none; the shape is checked by the host, not again by the supervisor, until the catalog's
+definition gives the shape in the form `DatasetChecks` takes.
 
 ### 2. A host starts with an environment built from nothing
 
-The host's environment is an allow-list: the path and the few variables the operating system
-needs to start Python (`PATH`, `SYSTEMROOT` and `TEMP` on Windows, `HOME` and `LANG` elsewhere),
-plus `PYTHONPATH` set to the package folder. No `FCON_*` setting, no database address, no secret
-key. Its working folder is the package folder, never the product's.
-
-Rejected: the worker's environment minus a deny-list of known secrets (a setting added later
-leaks by default). Not done: running the host as another operating-system user or in a container
-(D-06; Threats).
+#53's `host_environment`: an allow-list of what the operating system needs to start Python, and
+`PYTHONPATH` naming the package's folder. No `FCON_*` setting, no database address, no secret
+key. Checking a package's code against the catalog (`worker/code.py`) imports it in a process
+started the same way.
 
 ### 3. One thread per running task; the kill margin on a steady clock
 
@@ -82,11 +80,13 @@ and ends the attempt as a retry, with a passing error "over its time limit"; a r
 its cursor doesn't spend a try (#42 round 1 level 2). A renewal that returns the cancel flag
 ends the task as cancelled after the current block. psycopg stays synchronous (convention 7).
 
-A package version's hosts are a pool of single-task hosts. A host serves one task at a time (the
-protocol carries no task id, so a crash is always one task's); when the task ends, its host goes
-back to the idle hosts of its version, and the next task of that version takes a warm host
+A package version's hosts are a pool of single-task hosts. A host serves one task at a time (so
+a crash is always one task's) and **never serves two tenants** (#53's rule: a host keeps every
+secret it was handed to mask its output, and a tenant's secret must not reach another's task):
+the pool keeps hosts by tenant and version. When the task ends, its host goes back to the idle
+hosts of its tenant and version, and the next task of that version takes a warm host
 rather than paying seconds to start one (#42 point 6). A worker has at most its "tasks at once"
-hosts; an idle host of another version is stopped to make room. A host that crashed, was killed
+hosts; an idle host of another tenant or version is stopped to make room. A host that crashed, was killed
 or broke the protocol is never reused. Idle hosts stop with the worker.
 
 Rejected: asyncio (the store and engine are synchronous; two styles in one process); a process
@@ -122,7 +122,7 @@ every other worker's tasks, each a claim and a release).
 
 A new table `fcon.worker`, keyed by tenant and id like every table (convention 14), in the
 tenant the worker starts in (`request_tenant()`, `default` until M2): its code version, its
-hosts (package, version and state: starting, running, failing) as JSON, when it started, when
+hosts (package and version) as JSON, when it started, when
 it was last heard from (the database's clock, ADR 0029), and when it stopped. Written every 10 s
 by its own thread; a clean stop sets `stopped_at`, and the listing leaves stopped workers out.
 Silent for three beats (30 s) is shown as gone. Rows of workers stopped or gone for a week are
@@ -144,6 +144,16 @@ one partition), from which the supervisor finds the dataset and its slice values
 Rejected: the task's token checked only at `finish` (a zombie's blocks would land in an open
 version another worker is writing).
 
+### 8. A worker may host no package (the owner, 5-Dec-2026, on #45)
+
+`fcon worker` with no `--package` starts a worker that sends heartbeats and claims nothing.
+Production then shows a live worker, and `fcon workers` lists every version that waiting work
+needs and no worker hosts. Once D-06 installs packages, the same worker starts hosting them. So
+`deploy/compose.yaml` runs a `worker` service beside the server, from the same image, with no
+package.
+
+Rejected: dropping the deployment requirement until D-06 (the owner chose the live worker).
+
 ## Threats
 
 Package code is outside input to the supervisor (`security-baseline`):
@@ -152,8 +162,9 @@ Package code is outside input to the supervisor (`security-baseline`):
   environment. Residual: the host runs as the same operating-system user, so it can read files
   that user can, such as a `.env` file; installed packages in their own environments (D-06)
   close this, and `docs/deploy.md` says not to leave the secret key in a readable file.
-- **A package attacking the supervisor through the pipe:** JSON only, a size limit per line,
-  unknown messages end the host (decision 1). Tested.
+- **A package attacking the supervisor through the pipe:** #53's frames and checks (decision 1).
+- **One tenant's secret reaching another's task:** a host never serves two tenants (decision 3).
+  Tested.
 - **A hung or flooding package:** killed at the kill margin or time limit; standard error is read
   line by line with a length cap. Tested with real host processes.
 - **A zombie worker writing:** decision 7, plus engine-core's fenced `finish`. Tested with two

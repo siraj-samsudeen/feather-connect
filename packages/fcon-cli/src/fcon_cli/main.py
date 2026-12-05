@@ -103,7 +103,11 @@ def _parser() -> argparse.ArgumentParser:
     _add_data_commands(commands)
     worker = commands.add_parser("worker", help="run a worker: it runs the work of the package versions it hosts")
     worker.add_argument(
-        "--package", action="append", type=Path, required=True, help="a package's folder to host (repeatable)"
+        "--package",
+        action="append",
+        type=Path,
+        default=[],
+        help="a package's folder to host (repeatable); with none, the worker beats and claims nothing",
     )
     workers = commands.add_parser("workers", help="list the workers, and the package versions no worker hosts")
     workers.add_argument("--json", action="store_true", help="answer in JSON")

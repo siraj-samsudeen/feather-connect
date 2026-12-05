@@ -3,21 +3,24 @@
 The task names its partition: a slice of a dataset, the whole dataset being its one partition.
 From it come the dataset's definition at the task's package version and the slice's values. A
 `Full()` read is a complete read of the slice; any other a changes-only read from the slice's
-position. The host reads the source; each block it answers is written by `Read.add_block` in a
-transaction fenced by the task's token, so a worker that lost its claim writes nothing. At `done`
-the read's counts go on the task in the transaction that finishes it; at `error` the read is
-cleaned up, then the task tried again or failed, as the connector classed the error.
+position. #53's session (`fcon_server.hosting.session.run_read`) hands the read to the host,
+checks each block again and writes it fenced by the task's token, so a worker that lost its
+claim writes nothing. Here its ending becomes the engine's: done with the read's counts on the
+task; else the read cleaned up, then the task tried again, failed, cancelled, its crash counted,
+or, when its lease was lost or the worker stopped it, left for the sweeper.
 """
 
 import logging
 import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 from uuid import UUID
 
+from fcon_sdk.boundary.frames import ProtocolError
 from fcon_sdk.core.partitions import Field, Scheme, Values
-from fcon_sdk.values import JsonValue
-from fcon_server.data.reading import BLOCK_SIZE, Read, start_read
+from fcon_sdk.values import JsonValue, Partition
+from fcon_server.data.reading import Read, start_read
 from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.attempts import (
     LastingError,
@@ -29,36 +32,25 @@ from fcon_server.engine.attempts import (
     retry,
 )
 from fcon_server.engine.claims import ClaimedTask
-from fcon_server.engine.leases import renew
 from fcon_server.engine.settings import Settings
+from fcon_server.hosting import session
+from fcon_server.hosting.session import DatasetChecks, ReadEnding, ReadRequest
 from fcon_server.store.context import Context
-from fcon_server.store.transaction import Store, Transaction
-from fcon_server.worker import protocol
-from fcon_server.worker.hosts import Host
+from fcon_server.store.transaction import Store
+from fcon_server.worker.hosts import Host, HostedCode
 
 log = logging.getLogger("fcon.worker")
 
-
-@dataclass(frozen=True)
-class _Crashed:
-    """How a read ends whose host ended, or broke the protocol, before its answer."""
-
-
-@dataclass(frozen=True)
-class _OverTime:
-    """How a read ends whose host was killed over the read's time limit; `moved`, whether it had read anything."""
-
-    moved: bool
-
-
-@dataclass(frozen=True)
-class _Cancelled:
-    """How a read ends whose cancel was asked for: after its current block, its host killed."""
-
-
-type _Ending = protocol.Done | protocol.Error | _Crashed | _OverTime | _Cancelled
-
 OVER_TIME = "over its time limit"
+CRASHED = "its package crashed"
+
+
+class NoLookups:
+    """Lookups as this build answers them: not at all. Pinned, snapshot-backed lookups are build 6's."""
+
+    def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
+        """Refuses the lookup, which ends the read with a lasting error (the host broke no rule, but nothing can answer)."""
+        raise ProtocolError(f"looking up {dataset} is not built yet")
 
 
 @dataclass(frozen=True)
@@ -133,43 +125,11 @@ def _is_complete(partition: _Partition) -> bool:
 
 @dataclass(frozen=True)
 class RunningTask:
-    """A claimed task as its thread runs it: its claim, the engine's settings, and why its host was killed, if it was.
-
-    `given_up` is set when its renewal gave it up (its lease lost), `over_time` when it ran past
-    its kind's time limit; either is set before the host is killed. `cancel_asked` is set when a
-    renewal gives back the task's cancel flag.
-    """
+    """A claimed task as its thread runs it: its claim, the engine's settings, and whether its renewal gave it up."""
 
     claimed: ClaimedTask
     settings: Settings
     given_up: threading.Event = field(default_factory=threading.Event)
-    over_time: threading.Event = field(default_factory=threading.Event)
-    cancel_asked: threading.Event = field(default_factory=threading.Event)
-
-    def fence(self, tx: Transaction) -> None:
-        """Renews the task's lease with its token inside a block's transaction: a lost claim rolls the block back."""
-        if renew(tx, self.claimed, self.settings):
-            self.cancel_asked.set()
-
-
-def _answers_into(read: Read, host: Host, task: RunningTask) -> protocol.Done | protocol.Error | _Cancelled:
-    """Writes each block the host answers into the read, and logs its log lines, until its `done` or `error`.
-
-    After a block, a cancel asked for ends the read: its host is killed, being part way through.
-    """
-    while True:
-        answer = host.receive()
-        if isinstance(answer, protocol.Block):
-            read.add_block(answer.records, answer.cursor, answer.position, fence=task.fence)
-            if task.cancel_asked.is_set():
-                host.kill()
-                return _Cancelled()
-        elif isinstance(answer, protocol.Log):
-            log.info("task %s: %s", task.claimed.id, answer.message)
-        elif isinstance(answer, protocol.Done | protocol.Error):
-            return answer
-        else:
-            raise protocol.ProtocolError(f"a host does not answer {protocol.encode_message(answer).decode().strip()}")
 
 
 def _partition_of(store: Store, context: Context, claimed: ClaimedTask) -> _Partition:
@@ -181,60 +141,80 @@ def _partition_of(store: Store, context: Context, claimed: ClaimedTask) -> _Part
     return partition
 
 
-def _answer(read: Read, host: Host, task: RunningTask) -> _Ending | None:
-    """The host's last answer to the read, its blocks written; a crash's passing error; None when the task was given up."""
-    try:
-        return _answers_into(read, host, task)
-    except (EOFError, protocol.ProtocolError) as err:
-        if task.given_up.is_set():
-            return None
-        if task.over_time.is_set():
-            return _OverTime(moved=read.counts().records_read > 0)
-        log.warning("task %s: its package's host crashed: %s", task.claimed.id, err or "it ended")
-        return _Crashed()
+def _request(code: HostedCode, partition: _Partition, complete: bool) -> ReadRequest:
+    """What the host is handed: the package, the dataset by its name in the package, and the slice or the position.
+
+    Settings values and secrets are an environment's (area 2): none are handed yet.
+    """
+    return ReadRequest(
+        package=code.hosted.package,
+        contract=code.contract,
+        modules=(code.module,),
+        dataset=partition.dataset_name.removeprefix(f"{partition.package}."),
+        position=None if complete else partition.position,
+        partition=Partition(partition.values) if partition.values else None,
+    )
 
 
-def _end(store: Store, context: Context, task: RunningTask, read: Read | None, ending: _Ending) -> None:
-    """Ends the task as the read ended: done with its counts; else its read cleaned up, then tried again or failed."""
-    if read is not None and not isinstance(ending, protocol.Done):
-        read.clean_up()
+def _end(store: Store, context: Context, task: RunningTask, read: Read, ending: ReadEnding) -> None:
+    """Ends the task as its read ended: done with its counts; else its read cleaned up, then as the ending says.
+
+    A host the supervisor stopped for a lost lease or a stopping worker ends nothing: the sweeper
+    returns the task.
+    """
+    crash = ending.crash
+    if ending.outcome == "done":
+        with store.transaction(context) as tx:
+            finish_read(tx, task.claimed, read.counts())
+        return
+    read.clean_up()
+    if ending.outcome == "lease_lost" or task.given_up.is_set() or (crash is not None and not crash.caused_by_task):
+        log.warning("task %s: given up, nothing more written; the sweeper returns it", task.claimed.id)
+        return
     with store.transaction(context) as tx:
-        match ending:
-            case protocol.Done():
-                assert read is not None  # noqa: S101 - only a read that was started is done
-                finish_read(tx, task.claimed, read.counts())
-            case _Crashed():
-                end_crashed(tx, task.claimed, task.settings)
-            case _Cancelled():
-                finish_cancelled(tx, task.claimed)
-            case _OverTime(moved=moved):
-                retry(tx, task.claimed, task.settings, PassingError(OVER_TIME, spends_try=not moved))
-            case protocol.Error(error_class="passing"):
-                retry(tx, task.claimed, task.settings, PassingError(ending.message))
-            case _:  # a lasting error
-                fail(tx, task.claimed, LastingError(ending.message))
+        if crash is not None and crash.kind == "time_limit":
+            retry(tx, task.claimed, task.settings, PassingError(OVER_TIME, spends_try=ending.blocks == 0))
+        elif crash is not None:
+            end_crashed(tx, task.claimed, task.settings)
+        elif ending.outcome == "cancelled":
+            finish_cancelled(tx, task.claimed)
+        elif ending.outcome == "passing":
+            retry(tx, task.claimed, task.settings, PassingError(ending.reason or "", ending.retry_after))
+        else:
+            fail(tx, task.claimed, LastingError(ending.reason or ""))
 
 
-def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> None:
-    """Runs the claimed read task with the host, in the task's tenant (`context`), and ends it.
+def run_read(store: Store, context: Context, task: RunningTask, host: Host, code: HostedCode) -> None:
+    """Runs the claimed read task with the host of its package version's `code`, in the task's tenant, and ends it.
 
-    A slice with a read open already is tried again later, as a passing error. A host that ends,
-    or answers a line that is not a message, before its `done` or `error` has crashed: the read is
-    cleaned up and the crash counted on the task (`end_crashed`). A host killed over the time
-    limit (`over_time`) is tried again; a read that was still reading spends no try. A host killed
-    because the task was `given_up` (its lease lost, `renewal.py`) writes nothing more. A cancel
-    asked for ends the task cancelled after the current block, its read cleaned up. Raises
-    `LeaseLostError` when a block finds the task's claim lost: that block is not written.
+    A slice with a read open already is tried again later, as a passing error. A host that ends
+    before saying how the read ended has crashed: the read is cleaned up and the crash counted on
+    the task (`end_crashed`), a third failing it. A host stopped over the time limit is tried
+    again; a read that had written a block spends no try. A cancel asked for ends the read at the
+    next block. What else writing a block raises is raised; the host is then spent.
     """
     partition = _partition_of(store, context, task.claimed)
     complete = _is_complete(partition)
     try:
         read = start_read(store, context, _dataset(partition), [cast(Values, partition.values)] if complete else None)
     except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
-        _end(store, context, task, None, protocol.Error("passing", str(err)))
+        with store.transaction(context) as tx:
+            retry(tx, task.claimed, task.settings, PassingError(str(err)))
         return
-    local_name = partition.dataset_name.removeprefix(f"{partition.package}.")
-    host.send(protocol.Read(local_name, partition.values, None if complete else partition.position, BLOCK_SIZE))
-    answer = _answer(read, host, task)
-    if answer is not None:
-        _end(store, context, task, read, answer)
+    try:
+        ending = session.run_read(
+            host.process,
+            task.claimed,
+            task.settings,
+            read,
+            _request(code, partition, complete),
+            DatasetChecks(),
+            NoLookups(),
+        )
+    except BaseException:
+        host.stop("protocol")  # it waits for an answer to a block that was not written
+        read.clean_up()
+        raise
+    if ending.crash is not None or host.process.stopped_for is not None:
+        host.is_spent = True  # it ended, or the session stopped it
+    _end(store, context, task, read, ending)

@@ -1,6 +1,7 @@
 # The standard setup of Feather Connect on one machine: the database upgrade (migrate, runs
-# once and must finish first), the product (server) and Caddy, which serves the site over
-# https with certificates it gets and renews, and sends plain http on to https.
+# once and must finish first), the product (server), a worker that runs flows' work, and Caddy,
+# which serves the site over https with certificates it gets and renews, and sends plain http on
+# to https.
 #
 # Postgres is not part of this setup: the administrator runs it, makes the database and its
 # two users once (docs/deploy.md), and keeps its backups.
@@ -52,6 +53,32 @@ services:
       # the setup's containers and the machine itself reach it, and Caddy replaces any
       # X-Forwarded-For a visitor sends with the one address it saw (docs/deploy.md).
       FCON_TRUSTED_PROXIES: ${FCON_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  # A worker, from the same image. Until packages are installed for it (D-06) it hosts none: it
+  # sends heartbeats, so `fcon workers` shows it live, and claims nothing. It needs only the
+  # database: no secret key, which package code it runs must never reach.
+  worker:
+    build:
+      context: ..
+    image: fcon:local
+    command: ["worker"]
+    environment:
+      FCON_DATABASE_URL: ${FCON_DATABASE_URL:?set FCON_DATABASE_URL in deploy/.env, the app user's database address (see deploy/.env.example)}
+    healthcheck:
+      disable: true  # the image's check asks the server's page; a worker serves none
     depends_on:
       migrate:
         condition: service_completed_successfully

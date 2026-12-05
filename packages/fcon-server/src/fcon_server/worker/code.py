@@ -1,7 +1,7 @@
 """Whether a package folder's code is the version the catalog recorded (running-work, "Only matching code is hosted").
 
 The worker checks each package it is asked to host before it starts. The code's definitions are
-read by `describe` in a process of its own, with a host's environment (ADR 0031): package code
+read by `describe` in a process of its own, with a host's environment (`fcon_server.hosting.process`): package code
 never runs in the worker's process, which holds the database address. Their checksum is the one
 `fcon catalog record` computes (`fcon_server.catalog.definitions`).
 """
@@ -13,9 +13,9 @@ from pathlib import Path
 
 from fcon_server.catalog.definitions import parse_definitions
 from fcon_server.catalog.recording import recorded_checksum
+from fcon_server.hosting.process import host_environment
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store
-from fcon_server.worker.environment import host_environment
 from fcon_server.worker.heartbeats import Hosted
 
 READ_DEFINITIONS_WITHIN_S = 60  # importing a package's code, as a host starting does
@@ -38,7 +38,7 @@ def code_checksum(source: Path, module: str, *, package: str, version: str) -> s
 
     Raises `CodeNotReadError` when the code cannot be imported or its declarations are wrong.
     """
-    environment = host_environment(os.environ, source, is_windows=sys.platform == "win32")
+    environment = host_environment(os.environ, [str(source)])
     done = subprocess.run(  # noqa: S603 - this Python, our own module, the package's names as arguments
         [sys.executable, "-m", "fcon_server.worker.describe", module, package, version],
         cwd=source,

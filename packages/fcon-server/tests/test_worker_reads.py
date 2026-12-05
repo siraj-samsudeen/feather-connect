@@ -17,7 +17,6 @@ import pytest
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.partitions import ensure_partition, parse_scheme
 from fcon_server.engine.claims import ClaimedTask, claim
-from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
@@ -70,20 +69,6 @@ class Chatty(MemorySource):
 
 chatty = fc.Dataset("chatty", source=Chatty([{"id": 1}], key="id"), key="id", change=fc.Full())
 chatty_flow = fc.Flow("chatty-copy", chatty, to=[MemoryDestination("chatty-copy-destination")])
-
-
-class Rude(MemorySource):
-    # A source that writes a line of the protocol to the host's own output, as if it were the supervisor.
-
-    def read(self, ctx, pos, partition=None):
-        import os
-
-        os.write(1, b'{"type": "stop"}' + bytes([10]))
-        yield from super().read(ctx, pos, partition)
-
-
-rude = fc.Dataset("rude", source=Rude([{"id": 1}], key="id"), key="id", change=fc.Full())
-rude_flow = fc.Flow("rude-copy", rude, to=[MemoryDestination("rude-copy-destination")])
 
 
 class Crashing(MemorySource):
@@ -173,7 +158,7 @@ def host(recorded: HostedCode) -> Iterator[Host]:
     """A host of the recorded package's code, stopped after the test."""
     started = start_host(recorded)
     yield started
-    started.stop()
+    started.close()
 
 
 def stored_ids(store: Store, tenant: Context, package: str, dataset: str = "orders") -> list[object]:
@@ -190,7 +175,7 @@ def test_a_read_writes_the_hosts_blocks_and_ends_done_with_its_count(
 ):
     claimed = claimed_read(store, tenant, recorded.hosted.package)
 
-    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -204,7 +189,7 @@ def test_a_read_whose_source_fails_is_cleaned_up_and_tried_again_or_failed_as_cl
 ):
     claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
 
-    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -218,9 +203,11 @@ def test_a_worker_that_lost_its_claim_writes_no_block(
     claimed = claimed_read(store, tenant, recorded.hosted.package)
     force_task(tenant, claimed.id, claim_token=new_id())  # another worker claimed it since
 
-    with pytest.raises(LeaseLostError):
-        run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
 
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+    assert ended == Ended("claimed", None)  # left for the sweeper
     assert stored_ids(store, tenant, recorded.hosted.package) == []
 
 
@@ -228,9 +215,9 @@ def test_what_the_connector_logs_goes_to_the_workers_log(
     store: Store, tenant: Context, recorded: HostedCode, host: Host, caplog: pytest.LogCaptureFixture
 ):
     claimed = claimed_read(store, tenant, recorded.hosted.package, "chatty")
-    caplog.set_level(logging.INFO, logger="fcon.worker")
+    caplog.set_level(logging.INFO, logger="fcon.hosting")
 
-    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
 
     assert "reading 1 records" in caplog.text
 
@@ -246,13 +233,13 @@ _ATTEMPTS = """
 """
 
 
-@pytest.mark.parametrize("dataset", ["crashing", "rude"])  # ends its process; breaks the protocol
 def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
-    store: Store, tenant: Context, recorded: HostedCode, host: Host, dataset: str
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
 ):
+    dataset = "crashing"  # its source ends its process after one block
     claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
 
-    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -267,9 +254,9 @@ def test_a_read_given_up_writes_nothing_when_its_host_is_killed(
 ):
     claimed = claimed_read(store, tenant, recorded.hosted.package, "crashing")
     given_up = threading.Event()
-    given_up.set()  # the lease's renewals failed for 20 s, and the host was killed
+    given_up.set()  # the lease's renewals failed for 20 s, and the host was stopped
 
-    run_read(store, tenant, RunningTask(claimed, default_settings(), given_up), host)
+    run_read(store, tenant, RunningTask(claimed, default_settings(), given_up), host, recorded)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -281,10 +268,12 @@ def test_a_read_of_a_slice_being_read_already_is_tried_again_later(
     store: Store, tenant: Context, recorded: HostedCode, host: Host
 ):
     first = claimed_read(store, tenant, recorded.hosted.package)
-    run_read(store, tenant, RunningTask(first, default_settings()), host)  # done, its versions open until sealed
+    run_read(
+        store, tenant, RunningTask(first, default_settings()), host, recorded
+    )  # done, its versions open until sealed
     second = claimed_read(store, tenant, recorded.hosted.package)
 
-    run_read(store, tenant, RunningTask(second, default_settings()), host)
+    run_read(store, tenant, RunningTask(second, default_settings()), host, recorded)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": second.id})
@@ -300,7 +289,7 @@ def test_a_read_whose_host_crashes_a_third_time_fails(
     claimed = claimed_read(store, tenant, recorded.hosted.package, "crashing")
     force_task(tenant, claimed.id, host_crash_count=2)
 
-    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -321,10 +310,10 @@ def test_a_read_stopped_over_its_time_limit_is_tried_again_spending_a_try_only_w
 ):
     claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
     task = RunningTask(claimed, default_settings())
-    timer = threading.Timer(1.0, lambda: (task.over_time.set(), host.kill()))  # as the supervisor stops it
+    timer = threading.Timer(1.0, lambda: host.stop("time_limit"))  # as the supervisor stops it
     timer.start()
 
-    run_read(store, tenant, task, host)
+    run_read(store, tenant, task, host, recorded)
 
     with store.transaction(tenant) as tx:
         tries = tx.fetch_one(
@@ -344,7 +333,7 @@ def test_a_read_whose_cancel_is_asked_for_ends_cancelled_after_its_current_block
     claimed = claimed_read(store, tenant, recorded.hosted.package, "moving")  # it hangs after its first block
     force_task(tenant, claimed.id, is_cancel_requested=True)
 
-    run_read(store, tenant, RunningTask(claimed, default_settings()), host)
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
 
     with store.transaction(tenant) as tx:
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
@@ -352,4 +341,3 @@ def test_a_read_whose_cancel_is_asked_for_ends_cancelled_after_its_current_block
     assert ended == Ended("cancelled", None)
     assert attempts == [Attempt("cancelled", None)]
     assert stored_ids(store, tenant, recorded.hosted.package, "moving") == []
-    assert host.is_spent

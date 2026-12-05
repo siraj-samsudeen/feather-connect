@@ -1,4 +1,4 @@
-"""`fcon worker --package <dir> ...`: a worker hosting those package folders (running-work; ADR 0031).
+"""`fcon worker [--package <dir> ...]`: a worker hosting those package folders, or none yet (running-work).
 
 Each folder is laid out as `fcon new` lays out a project; its package's name and version are its
 `pyproject.toml`'s. Before it starts, the worker checks each folder's code is the version the
@@ -17,6 +17,7 @@ from fcon_cli.project.findings import Report
 from fcon_cli.project.layout import load
 from fcon_cli.services import open_store
 from fcon_cli.settings import DatabaseSettings
+from fcon_sdk import CONTRACT
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
@@ -48,7 +49,8 @@ def _checked(store: Store, context: Context, folder: Path) -> HostedCode:
         raise ProblemError(problems.code_differs(hosted.package, hosted.version)) from None
     except CodeNotReadError as err:
         raise ProblemError(problems.code_not_read(hosted.package, hosted.version, err.reason)) from None
-    return HostedCode(hosted, folder / "src", project.module)
+    contract = project.project_file.get("contract")  # the host refuses one its flow library does not support
+    return HostedCode(hosted, folder / "src", project.module, contract if isinstance(contract, int) else CONTRACT)
 
 
 def run(settings: DatabaseSettings, folders: list[Path], stop: threading.Event, worker: WorkerSettings) -> None:

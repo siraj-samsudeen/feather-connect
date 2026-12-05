@@ -177,6 +177,30 @@ def test_a_worker_asked_to_stop_is_no_longer_listed(store: Store, tenant: Contex
     assert listed(store, tenant) == ()
 
 
+def test_a_starting_worker_removes_workers_silent_for_a_week(
+    store: Store, tenant: Context, running: Running, force_worker: Callable[..., None]
+):
+    assert wait_for(lambda: len(listed(store, tenant)) == 1)
+    [old] = listed(store, tenant)
+    running.stopped()
+    force_worker(tenant, old.id, last_heard_at=datetime.now(UTC) - timedelta(days=8))
+
+    with worker_running(store, tenant, ORDERS_1):
+        assert wait_for(lambda: len(listed(store, tenant)) == 1)
+        assert listed(store, tenant)[0].id != old.id
+        assert old.id not in worker_ids(store, tenant)
+
+
+def worker_ids(store: Store, tenant: Context) -> list[UUID]:
+    with store.transaction(tenant) as tx:
+        return [row.id for row in tx.fetch_all(WorkerId, "SELECT id FROM fcon.worker WHERE tenant_id = %(tenant_id)s")]
+
+
+@dataclass(frozen=True)
+class WorkerId:
+    id: UUID
+
+
 class Flaky:
     """The session's connections, but the next `failures` attempts to connect fail, as with the database down."""
 
@@ -224,6 +248,18 @@ def test_a_worker_runs_a_read_of_a_version_it_hosts_to_its_end(
 
     with worker_running(store, tenant, code):
         assert wait_for(lambda: task_state(store, tenant, read) == "done")
+
+
+def test_a_worker_hosting_no_package_beats_and_claims_nothing(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    read = queue_read(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant):
+        assert wait_for(lambda: [each.hosts for each in listed(store, tenant)] == [()])
+        time.sleep(0.3)  # a few claim rounds
+        assert task_state(store, tenant, read) == "queued"
 
 
 def test_a_worker_running_its_tasks_at_once_claims_no_more(

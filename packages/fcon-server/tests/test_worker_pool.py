@@ -2,7 +2,7 @@
 
 A task takes a host of its version, warm when one is idle; when the task ends the host goes back
 to the pool, unless it crashed or was killed. A worker has at most its tasks at once hosts; idle
-hosts stop with the worker. These tests start real hosts of one small package.
+hosts stop with the worker, and a host never serves two tenants. These tests start real hosts of one small package.
 """
 
 import secrets
@@ -22,6 +22,7 @@ orders = fc.Dataset("orders", source=MemorySource([{"id": 1}], key="id"), key="i
 """
 
 ORDERS_1, ORDERS_2 = Hosted("orders", "1.0"), Hosted("orders", "2.0")
+TENANT_A, TENANT_B = "tenant-a", "tenant-b"
 
 
 @pytest.fixture
@@ -36,37 +37,49 @@ def code_of(tmp_path: Path) -> dict[Hosted, HostedCode]:
 
 def test_a_host_given_back_is_taken_by_the_next_task_of_its_version(code_of: dict[Hosted, HostedCode]):
     pool = HostPool(code_of, size=2)
-    first = pool.take(ORDERS_1)
+    first = pool.take(TENANT_A, ORDERS_1)
 
-    pool.give_back(ORDERS_1, first)
-    second = pool.take(ORDERS_1)
-    pool.give_back(ORDERS_1, second)
+    pool.give_back(TENANT_A, ORDERS_1, first)
+    second = pool.take(TENANT_A, ORDERS_1)
+    pool.give_back(TENANT_A, ORDERS_1, second)
     pool.stop_all()
 
     assert second is first
 
 
-def test_a_killed_host_is_never_taken_again(code_of: dict[Hosted, HostedCode]):
+def test_a_host_never_serves_a_second_tenant(code_of: dict[Hosted, HostedCode]):
     pool = HostPool(code_of, size=2)
-    killed = pool.take(ORDERS_1)
-    killed.kill()
+    theirs = pool.take(TENANT_A, ORDERS_1)
+    pool.give_back(TENANT_A, ORDERS_1, theirs)
 
-    pool.give_back(ORDERS_1, killed)
-    taken = pool.take(ORDERS_1)
-    pool.give_back(ORDERS_1, taken)
+    other = pool.take(TENANT_B, ORDERS_1)
+    pool.give_back(TENANT_B, ORDERS_1, other)
     pool.stop_all()
 
-    assert taken is not killed
+    assert other is not theirs
+
+
+def test_a_stopped_host_is_never_taken_again(code_of: dict[Hosted, HostedCode]):
+    pool = HostPool(code_of, size=2)
+    stopped = pool.take(TENANT_A, ORDERS_1)
+    stopped.stop("time_limit")
+
+    pool.give_back(TENANT_A, ORDERS_1, stopped)
+    taken = pool.take(TENANT_A, ORDERS_1)
+    pool.give_back(TENANT_A, ORDERS_1, taken)
+    pool.stop_all()
+
+    assert taken is not stopped
 
 
 def test_a_full_pool_stops_an_idle_host_of_another_version_to_start_one(code_of: dict[Hosted, HostedCode]):
     pool = HostPool(code_of, size=1)
-    first = pool.take(ORDERS_1)
-    pool.give_back(ORDERS_1, first)
+    first = pool.take(TENANT_A, ORDERS_1)
+    pool.give_back(TENANT_A, ORDERS_1, first)
 
-    other = pool.take(ORDERS_2)
-    stopped = first.exit_code() is not None
-    pool.give_back(ORDERS_2, other)
+    other = pool.take(TENANT_A, ORDERS_2)
+    stopped = first.is_spent
+    pool.give_back(TENANT_A, ORDERS_2, other)
     pool.stop_all()
 
     assert stopped
@@ -74,9 +87,9 @@ def test_a_full_pool_stops_an_idle_host_of_another_version_to_start_one(code_of:
 
 def test_idle_hosts_stop_with_the_worker(code_of: dict[Hosted, HostedCode]):
     pool = HostPool(code_of, size=2)
-    host = pool.take(ORDERS_1)
-    pool.give_back(ORDERS_1, host)
+    host = pool.take(TENANT_A, ORDERS_1)
+    pool.give_back(TENANT_A, ORDERS_1, host)
 
     pool.stop_all()
 
-    assert host.exit_code() == 0
+    assert host.is_spent

@@ -61,34 +61,40 @@ def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading
 
 
 def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: WorkerSettings) -> None:
-    """A task thread's work: runs the claimed read with a host of its version from the pool, its lease renewed.
+    """A task thread's work: runs the claimed read with a host of its tenant and version from the pool, its lease renewed.
 
     A lost lease (a renewal or a block finding the claim someone else's) gives the task up: its
-    host is killed and nothing more is written; the sweeper returns it. Past the read's time
-    limit its host is killed, and the read tried again.
+    host is stopped and nothing more is written; the sweeper returns it. Past the read's time
+    limit its host is stopped, and the read tried again.
     """
     task_context = replace(context, tenant_id=claimed.tenant_id)
     hosted = Hosted(package_of(store, task_context, claimed), claimed.package_version)
-    host = hosts.take(hosted)
-    renewal = Renewal(store, task_context, claimed, settings.engine, host.kill)
-    task = RunningTask(claimed, settings.engine, renewal.given_up, cancel_asked=renewal.cancel_asked)
-    time_limit = threading.Timer(settings.read_time_limit_s, lambda: (task.over_time.set(), host.kill()))
+    host = hosts.take(claimed.tenant_id, hosted)
+    renewal = Renewal(store, task_context, claimed, settings.engine, lambda: host.stop("lease_lost"))
+    task = RunningTask(claimed, settings.engine, renewal.given_up)
+    time_limit = threading.Timer(settings.read_time_limit_s, lambda: host.stop("time_limit"))
     renewal.start()
     time_limit.start()
     try:
-        run_read(store, task_context, task, host)
+        run_read(store, task_context, task, host, hosts.code(hosted))
     except StoreError as err:
         log.warning("task %s: given up: %s", claimed.id, err)
     finally:
         time_limit.cancel()
         renewal.finish()
-        hosts.give_back(hosted, host)
+        hosts.give_back(claimed.tenant_id, hosted, host)
 
 
 def _claimed(
     store: Store, context: Context, code_of: Mapping[Hosted, HostedCode], settings: Settings
 ) -> ClaimedTask | None:
-    """The next read task of a hosted version, claimed; None when there is none, or the database is out of reach."""
+    """The next read task of a hosted version, claimed; None when there is none, or the database is out of reach.
+
+    A worker hosting no package claims nothing (the owner, 5-Dec-2026): it beats, so it is shown
+    live, until packages are installed for it to host (D-06).
+    """
+    if not code_of:
+        return None
     hosted = [(each.package, each.version) for each in code_of]
     try:
         with store.transaction(context) as tx:

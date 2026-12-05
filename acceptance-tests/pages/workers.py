@@ -496,6 +496,14 @@ class Workers:
         self.worker_id = self._live(self.listing)[0][WORKER_ID]
         return self.heard_from_within(seconds)
 
+    def hosts_no_package(self):
+        """Why the watched worker hosts a package, if it does: until packages are installed (D-06), it hosts none."""
+        listing, result = self.list_workers()
+        if listing is None:
+            return "the workers could not be listed: %r" % result
+        hosts = [each[HOSTS] for each in listing[WORKERS_KEY] if each[WORKER_ID] == self.worker_id]
+        return None if hosts == [[]] else "the worker hosts %r" % hosts
+
     def no_longer_listed(self):
         """Why the watched worker is still listed, gone or not, if it is."""
         listing, result = self.list_workers()

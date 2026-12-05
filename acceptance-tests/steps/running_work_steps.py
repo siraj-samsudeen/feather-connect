@@ -207,9 +207,10 @@ def step_shown_gone(context):
     _ok(_workers(context).shown_gone())
 
 
-@then("the list of workers shows one worker, last heard from moments ago")
+@then("the list of workers shows one worker, last heard from moments ago, hosting no package")
 def step_one_worker_moments_ago(context):
     _ok(_workers(context).shows_one_heard_from_within(MOMENTS_S))
+    _ok(_workers(context).hosts_no_package())
 
 
 @then('it says no worker hosts "{package:Quoted}" version "{version:Quoted}"')

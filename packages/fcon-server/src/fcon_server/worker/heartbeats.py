@@ -28,9 +28,20 @@ def hosts_json(hosted: tuple[Hosted, ...]) -> Jsonb:
     return Jsonb([{"package": each.package, "version": each.version} for each in hosted])
 
 
+# Workers stopped or silent for a week are history no list shows: removed so the table stays small.
+_REMOVE_OLD = """
+    DELETE FROM fcon.worker
+    WHERE tenant_id = %(tenant_id)s AND last_heard_at < statement_timestamp() - interval '7 days'
+"""
+
+
 def start_worker(store: Store, context: Context, code_version: str, hosted: tuple[Hosted, ...]) -> UUID:
-    """Adds the row of a worker starting now, running the product's `code_version`; gives its id."""
+    """Adds the row of a worker starting now, running the product's `code_version`, and gives its id.
+
+    The tenant's workers last heard from over a week ago, stopped or gone, are removed first.
+    """
     with store.transaction(context) as tx:
+        tx.execute(_REMOVE_OLD)
         values = {"code_version": code_version, "hosts": hosts_json(hosted), "started_at": tx.now()}
         key = tx.insert(WORKER, values)
     return UUID(str(key["id"]))

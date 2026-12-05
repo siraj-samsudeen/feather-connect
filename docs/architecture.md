@@ -124,8 +124,20 @@ again, checks each record again, sets aside what fails with its reason, and writ
 fenced by the task's lease, so a lost lease writes nothing and a cancel stops at the next block.
 A host that breaks the protocol ends its task with a lasting error and is stopped. How a host
 ended without saying is classed as the task's doing (out of memory, a signal, the time limit) or
-not (stopped for a lost lease or a stopping worker). The workers (#45) start and stop hosts and
-turn each ending into the engine's finish, retry, fail or cancel.
+not (stopped for a lost lease or a stopping worker).
+
+## Workers
+
+`fcon worker [--package <dir> ...]` runs a worker: it checks each package folder's code is the
+version the catalog recorded, then claims the read tasks of the versions it hosts (across
+tenants), at most `FCON_WORKER_TASKS` at once, each on a thread of its own with its lease renewed
+every 10 s. Each task runs on a host of its tenant and package version: a host serves one task at
+a time and never two tenants, and goes back to an idle pool when its task ends, unless it
+crashed or was stopped. The worker turns each ending into the engine's finish, retry, fail or
+cancel; a crash is counted on the task, and a third fails it. A worker writes a heartbeat row
+(`fcon.worker`) every 10 s; `fcon workers` lists the live workers, those silent for 30 s as
+gone, and the versions waiting work needs that no live worker hosts. A worker with no package
+beats and claims nothing.
 
 ## Code: the three packages
 

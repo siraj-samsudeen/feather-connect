@@ -1,13 +1,13 @@
 # ADR Review Manifest
 
 - Status: completed
-- Review date: 2026-12-04
+- Review date: 2026-12-05
 
 ## Review Summary
 
-One new repository-level ADR, proposed for the owner to decide on the PR:
-[0031 Package code runs in a host process per package version, spoken to over pipes](../../../adr/0031-package-hosts-over-pipes.md)
-(design decisions 1 and 2). None superseded.
+No new repository-level ADR. A first version proposed one for its own host protocol; once #53's
+host boundary was merged (ADR 0031, pyarrow in the flow library), the workers build on that
+boundary and the proposal was dropped (design decision 1). None superseded.
 
 ## In-Force ADRs Reviewed
 
