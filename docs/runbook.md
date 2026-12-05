@@ -62,6 +62,15 @@ not build the feature. A change that adds an alert adds its entry here (`change-
 - **What to do:** if the name was renamed, set the value again on the new name; then, or if the
   name is gone for good, `fcon settings clear <name> <setting> --reason "..."`.
 
+### Work waits, and no worker runs it
+
+Run `fcon workers` (with `docker compose -f deploy/compose.yaml exec worker` before it on one
+machine). A worker shown as gone has been silent for 30 s: look at its logs, and restart it. A
+version listed as one no worker hosts needs a worker started with that package's folder; until
+packages are installed by the product, the setup's worker hosts none. A read that ends with "its
+package crashed" counts against its task; at the third it fails: read the worker's log lines
+naming the task (`package host … said:`) for the package's own output.
+
 ## Alerts
 
 None yet. Each alert a change adds gets an entry here: what it means, who is affected, first

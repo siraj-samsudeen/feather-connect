@@ -9,7 +9,14 @@ from pathlib import Path
 import pytest
 
 from fcon_cli import problems
-from fcon_cli.settings import DatabaseSettings, Settings, SettingsError, load_database_settings, load_settings
+from fcon_cli.settings import (
+    DatabaseSettings,
+    Settings,
+    SettingsError,
+    load_database_settings,
+    load_settings,
+    load_worker_settings,
+)
 
 URL = "postgresql://feather:feather@127.0.0.1:5442/feather"
 KEY = "k" * 32
@@ -296,3 +303,37 @@ def test_a_protected_setting_other_than_on_or_off_is_a_settings_mistake(tmp_path
         load_database_settings({"FCON_DATABASE_URL": URL, "FCON_PROTECTED": "yes"}, tmp_path)
 
     assert raised.value.problem == problems.protected_unknown("yes")
+
+
+def test_a_worker_runs_4_tasks_at_once_when_unset(tmp_path: Path):
+    assert load_worker_settings({}, tmp_path).tasks_at_once == 4
+
+
+def test_a_workers_tasks_at_once_are_read_from_fcon_worker_tasks(tmp_path: Path):
+    assert load_worker_settings({"FCON_WORKER_TASKS": "2"}, tmp_path).tasks_at_once == 2
+
+
+@pytest.mark.parametrize("text", ["0", "four"], ids=["zero", "a-word"])
+def test_tasks_at_once_that_are_not_a_whole_number_from_1_are_a_settings_mistake(tmp_path: Path, text: str):
+    with pytest.raises(SettingsError) as raised:
+        load_worker_settings({"FCON_WORKER_TASKS": text}, tmp_path)
+
+    assert raised.value.problem == problems.worker_tasks_not_a_number(text)
+
+
+def test_a_workers_read_time_limit_is_an_hour_when_unset(tmp_path: Path):
+    assert load_worker_settings({}, tmp_path).read_time_limit_s == 3600
+
+
+def test_a_workers_read_time_limit_is_read_from_fcon_worker_read_time_limit_in_seconds(tmp_path: Path):
+    assert load_worker_settings({"FCON_WORKER_READ_TIME_LIMIT": "5"}, tmp_path).read_time_limit_s == 5
+
+
+@pytest.mark.parametrize("text", ["0", "an hour"], ids=["zero", "words"])
+def test_a_read_time_limit_that_is_not_a_whole_number_of_seconds_from_1_is_a_settings_mistake(
+    tmp_path: Path, text: str
+):
+    with pytest.raises(SettingsError) as raised:
+        load_worker_settings({"FCON_WORKER_READ_TIME_LIMIT": text}, tmp_path)
+
+    assert raised.value.problem == problems.read_time_limit_not_a_number(text)

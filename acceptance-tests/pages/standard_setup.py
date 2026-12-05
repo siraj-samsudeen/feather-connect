@@ -22,6 +22,7 @@ other: an encrypted answer is one verified against it, for the site's name.
 import http.client
 import ipaddress
 import json
+import re
 import socket
 import ssl
 import time
@@ -38,6 +39,7 @@ UPGRADE_SERVICE = "migrate"
 FCON_COMMAND = "fcon"  # on the image's PATH: its entrypoint
 PRODUCT_SERVICE = "server"
 PROXY_SERVICE = "caddy"
+WORKER_SERVICE = "worker"  # joins the scenario's network when deploy/compose.yaml has it
 
 SITE_NAME = "localhost"
 SITE_SETTING = "FCON_DOMAIN"
@@ -134,8 +136,10 @@ class StandardSetup:
     def prepare(self):
         """The setup on one machine: the database server outside it, with a
         new, empty database, and the site's name, `localhost`; no certificate
-        yet (its volumes are new)."""
-        self.host.new_postgres_database()
+        yet (its volumes are new). A database the scenario made already is
+        the one used."""
+        if self.host.postgres is None:
+            self.host.new_postgres_database()
         self.project = self.host.network()  # the scenario's own name, lowercase: a valid project name
         self.plain_port, self.encrypted_port = _free_port(), _free_port()
         REPORTS.mkdir(parents=True, exist_ok=True)
@@ -156,6 +160,12 @@ class StandardSetup:
     def _override(self):
         label = '      %s: "%s"\n' % (docker.LABEL, docker.RUN_NAME)
         joined = "    networks:\n      - default\n      - outside\n"
+        # Only a service the setup has: an override naming another would make one of its own.
+        worker = (
+            "  %s:\n    image: %s\n%s    labels:\n%s" % (WORKER_SERVICE, docker.IMAGE, joined, label)
+            if re.search(r"^  %s:" % WORKER_SERVICE, COMPOSE_FILE.read_text(encoding="utf-8"), re.MULTILINE)
+            else ""
+        )
         return (
             "# Written by the acceptance suite (pages/standard_setup.py) for one scenario.\n"
             "networks:\n"
@@ -186,7 +196,7 @@ class StandardSetup:
             "plain_target": PROXY_PLAIN_PORT,
             "encrypted": self.encrypted_port,
             "encrypted_target": PROXY_ENCRYPTED_PORT,
-        }
+        } + worker
 
     def start(self):
         """`docker compose up -d --build`, as the operator starts it; then

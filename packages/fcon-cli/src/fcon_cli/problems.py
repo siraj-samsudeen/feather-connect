@@ -95,6 +95,24 @@ def log_format_unknown(text: str) -> Problem:
     )
 
 
+def worker_tasks_not_a_number(text: str) -> Problem:
+    """The problem when FCON_WORKER_TASKS is not a whole number from 1 up."""
+    return Problem(
+        Level.ERROR,
+        f"FCON_WORKER_TASKS is not a number of tasks: {text}.",
+        ("Use a whole number from 1 up, or leave it unset for 4.",),
+    )
+
+
+def read_time_limit_not_a_number(text: str) -> Problem:
+    """The problem when FCON_WORKER_READ_TIME_LIMIT is not a whole number of seconds from 1 up."""
+    return Problem(
+        Level.ERROR,
+        f"FCON_WORKER_READ_TIME_LIMIT is not a number of seconds: {text}.",
+        ("Use a whole number from 1 up, or leave it unset for 3600 (an hour).",),
+    )
+
+
 def pool_size_not_a_number(text: str) -> Problem:
     """The problem when FCON_DATABASE_POOL_SIZE is not a whole number from 1 up."""
     return Problem(
@@ -634,3 +652,27 @@ def not_in_code(reason: str) -> Problem:
 def needs_a_reason(reason: str) -> Problem:
     """The problem when a protected environment refuses a change without a reason; `reason` says which."""
     return Problem(Level.ERROR, f"{reason}.", ("Say why with --reason.",))
+
+
+# -- workers (fcon worker) ---------------------------------------------------
+
+
+def code_differs(package: str, version: str) -> Problem:
+    """The problem when a package folder's code is not what the catalog recorded as that version."""
+    return Problem(
+        Level.ERROR,
+        f"the code of {package} differs from version {version} in the catalog.",
+        (
+            f"Record it first: fcon build, then fcon catalog record dist/{package}-{version}.catalog.json",
+            "A recorded version never changes: changed code needs a new version.",
+        ),
+    )
+
+
+def code_not_read(package: str, version: str, reason: str) -> Problem:
+    """The problem when a package folder's code cannot be imported, or declares something wrong; `reason` says what."""
+    return Problem(
+        Level.ERROR,
+        f"the code of {package} {version} cannot be read: {reason}",
+        ("Run fcon check in the package's folder, correct what it finds, then start the worker again.",),
+    )

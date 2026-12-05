@@ -13,7 +13,7 @@ import pytest
 from fcon_sdk.core.fingerprints import record_fingerprint
 from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data.blocks import BlockRecord, decode_records
-from fcon_server.data.reading import ReadSettings, resume_read, start_read
+from fcon_server.data.reading import ReadCounts, ReadSettings, resume_read, start_read
 from fcon_server.data.versions import Counts, Dataset, ReadInProgressError
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
@@ -356,3 +356,34 @@ def test_a_block_refused_leaves_no_candidates_behind(store: Store, tenant: Conte
     read.add([an_order(1001)])
 
     assert blocks_of_read(store, tenant, read.read_id) == 0
+
+
+class FenceFailed(Exception):
+    pass
+
+
+def test_a_block_whose_fence_refuses_is_not_stored(store: Store, tenant: Context):
+    read = start_read(store, tenant, orders(), [SHOP_12_ON_18_OCT], SETTINGS)
+
+    def refuse(_tx: object) -> None:
+        raise FenceFailed
+
+    with pytest.raises(FenceFailed):
+        read.add_block([an_order(1)], fence=refuse)
+
+    assert (
+        blocks_of_read(store, tenant, read.read_id),
+        versions_of_read(store, tenant, read.read_id)[0].records_read,
+    ) == (0, 0)
+
+
+def test_a_read_counts_its_records_read_unchanged_and_candidates(store: Store, tenant: Context):
+    dataset = orders()
+    first = start_read(store, tenant, dataset, [SHOP_12_ON_18_OCT], SETTINGS)
+    first.add([an_order(1)])
+    first.seal()
+    read = start_read(store, tenant, dataset, [SHOP_12_ON_18_OCT], SETTINGS)
+
+    read.add([an_order(1), an_order(2), an_order(2, amount="11.00")])
+
+    assert read.counts() == ReadCounts(records_read=3, unchanged=1, candidates=1)

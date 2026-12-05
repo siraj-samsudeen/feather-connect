@@ -41,6 +41,8 @@ _log = logging.getLogger("fcon.hosting")
 DECODED_PER_BODY = 4  # a block may hold this many times its body's cap once read (room for typed columns)
 _OUTCOMES = frozenset({"done", "cancelled", "passing", "lasting"})
 _LONGEST_WAIT_S = 366 * 24 * 3600  # a wait a host may ask for: a year; the engine caps it far lower anyway
+KEPT_SET_ASIDE = 1_000  # set-aside records a read's ending keeps; the rest are counted (#76)
+LOGGED_LINES = 10_000  # lines a task's package may log; the rest are dropped, saying so once (#76)
 
 
 def _count(value: JsonValue) -> int:
@@ -100,7 +102,8 @@ class ReadEnding:
     """How a read task ended, with what it did: its blocks and records written, its set-aside records, its counted calls.
 
     `retry_after` is the wait a passing end asked for; `crash` says how a host that ended
-    without saying so ended; `complete` whether the read reached its last block.
+    without saying so ended; `complete` whether the read reached its last block. `set_aside`
+    keeps the first `KEPT_SET_ASIDE` set-aside records; `set_aside_count` counts them all.
     """
 
     outcome: Outcome
@@ -112,6 +115,15 @@ class ReadEnding:
     records: int = 0
     calls: int = 0
     set_aside: tuple[SetAside, ...] = ()
+    set_aside_count: int = 0
+
+
+LONGEST_REASON = 2_000  # characters of a host's reason that are kept
+
+
+def _storable(text: str) -> str:
+    """A text the host sent, as Postgres can store it: no NUL character, and cut at `LONGEST_REASON`."""
+    return text.replace("\0", "")[:LONGEST_REASON]
 
 
 class _Lasting(Exception):
@@ -145,7 +157,7 @@ def _checked(
                     raise _Lasting(f"the shape check failed the read: record {key}: {'; '.join(reasons)}")
                 raise ValueError("; ".join(reasons))
         except ValueError as err:
-            set_aside.append(SetAside(key, str(err)))
+            set_aside.append(SetAside(_storable(key), _storable(str(err))))
             continue
         passing.append(dict(each.record))
     return passing, set_aside
@@ -162,6 +174,7 @@ class _Session:
         self.engine = engine
         self.done = ReadEnding("done")
         self.redactor = Redactor(request.secrets.values())
+        self.logged = 0
 
     def send(self, kind: str, body: bytes = b"", /, **fields: object) -> None:
         """Sends the host one frame."""
@@ -202,7 +215,8 @@ class _Session:
             blocks=self.done.blocks + 1,
             records=self.done.records + len(passing),
             calls=self.done.calls + _count(frame.header.get("calls")),
-            set_aside=self.done.set_aside + tuple(set_aside),
+            set_aside=(self.done.set_aside + tuple(set_aside))[:KEPT_SET_ASIDE],
+            set_aside_count=self.done.set_aside_count + len(set_aside),
         )
         self.send("ack", cancel=cancel[0])
 
@@ -218,7 +232,16 @@ class _Session:
         self.send("lookup_result", answer)
 
     def log(self, frame: Frame) -> None:
-        """Logs a line the package logged, masked again: package code can bypass the host's own masking."""
+        """Logs a line the package logged, masked again: package code can bypass the host's own masking.
+
+        Past `LOGGED_LINES` in one task, lines are dropped, with one line saying so, so a package
+        that logs without end can't fill the worker's log.
+        """
+        self.logged += 1
+        if self.logged > LOGGED_LINES:
+            if self.logged == LOGGED_LINES + 1:
+                _log.warning("task %s logged more than %d lines; the rest are dropped", self.claimed.id, LOGGED_LINES)
+            return
         level = logging.getLevelNamesMapping().get(str(frame.header.get("level")), logging.WARNING)
         _log.log(
             level,
@@ -239,7 +262,7 @@ class _Session:
         return replace(
             self.done,
             outcome=cast(Outcome, outcome),
-            reason=None if reason is None else self.redactor.text(str(reason)),
+            reason=None if reason is None else _storable(self.redactor.text(str(reason))),
             retry_after=None if wait is None else timedelta(seconds=wait),
             complete=frame.header.get("complete") is True,
             calls=self.done.calls + _count(frame.header.get("calls")),
@@ -361,6 +384,6 @@ def _log_ending(claimed: ClaimedTask, request: ReadRequest, ending: ReadEnding) 
         "" if ending.crash is None else f" ({ending.crash.kind})",
         ending.blocks,
         ending.records,
-        len(ending.set_aside),
+        ending.set_aside_count,
         ending.calls,
     )

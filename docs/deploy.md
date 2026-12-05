@@ -55,10 +55,13 @@ postgresql://fcon_app:<app-password>@pg.example.internal:5432/fcon
 
 ## One machine
 
-`deploy/compose.yaml` runs three containers:
+`deploy/compose.yaml` runs four containers:
 
 - `migrate` runs `fcon db upgrade` once, as the owner user, and stops.
 - `server` runs `fcon server`, as the app user. It starts only when `migrate` succeeded.
+- `worker` runs `fcon worker`, as the app user, from the same image. It needs only the database
+  address, never the secret key. Until packages are installed for it, it hosts none: `fcon
+  workers` shows it live, and lists the versions waiting work needs that no worker hosts.
 - `caddy` serves the site over https, with a certificate it gets and renews, and sends plain http
   on to https. It starts when `server` is healthy. Only Caddy opens ports on the machine.
 

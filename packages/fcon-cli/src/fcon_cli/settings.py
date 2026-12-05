@@ -17,6 +17,7 @@ from fcon_cli import problems
 from fcon_cli.problems import ProblemError
 from fcon_server.proxies import NotAProxyError, TrustedProxies, trusted_proxies
 from fcon_server.users.rules import normal_name, user_name_problem
+from fcon_server.worker.supervisor import READ_TIME_LIMIT_S, TASKS_AT_ONCE, WorkerSettings
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8080
@@ -226,3 +227,33 @@ def load_database_settings(environ: Mapping[str, str], directory: Path) -> Datab
         else database_url,
         protected=_protected(variables),
     )
+
+
+def _worker_tasks(variables: Mapping[str, str]) -> int:
+    """FCON_WORKER_TASKS, a whole number from 1 up, or TASKS_AT_ONCE when unset."""
+    text = variables.get("FCON_WORKER_TASKS", "")
+    if not text:
+        return TASKS_AT_ONCE
+    if not text.isdigit() or int(text) < 1:
+        raise SettingsError(problems.worker_tasks_not_a_number(text))
+    return int(text)
+
+
+def _read_time_limit(variables: Mapping[str, str]) -> float:
+    """FCON_WORKER_READ_TIME_LIMIT, whole seconds from 1 up, or READ_TIME_LIMIT_S when unset."""
+    text = variables.get("FCON_WORKER_READ_TIME_LIMIT", "")
+    if not text:
+        return READ_TIME_LIMIT_S
+    if not text.isdigit() or int(text) < 1:
+        raise SettingsError(problems.read_time_limit_not_a_number(text))
+    return float(text)
+
+
+def load_worker_settings(environ: Mapping[str, str], directory: Path) -> WorkerSettings:
+    """How `fcon worker` runs: `environ` over the .env file in `directory`.
+
+    Raises SettingsError for FCON_WORKER_TASKS or FCON_WORKER_READ_TIME_LIMIT that is not a whole
+    number from 1 up.
+    """
+    variables = {**read_env_file(directory / ENV_FILE), **environ}
+    return WorkerSettings(tasks_at_once=_worker_tasks(variables), read_time_limit_s=_read_time_limit(variables))

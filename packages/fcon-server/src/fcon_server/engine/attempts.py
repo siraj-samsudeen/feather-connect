@@ -13,6 +13,7 @@ from datetime import timedelta
 from typing import Literal
 from uuid import UUID
 
+from fcon_server.data.reading import ReadCounts
 from fcon_server.engine import ENGINE
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.errors import LeaseLostError
@@ -27,10 +28,13 @@ class PassingError:
     """An error the other system may not give again (a timeout, too many requests, a 5xx), as the connector classed it.
 
     `retry_after` is how long the other system asked to be left alone, when it said (#42 point 4).
+    `spends_try` is false for a read stopped over its time limit while still moving its cursor
+    (engine-workers, design decision 3): it waits as a retry does, but its try is not spent.
     """
 
     message: str
     retry_after: timedelta | None = None
+    spends_try: bool = True
 
 
 @dataclass(frozen=True)
@@ -116,6 +120,25 @@ def finish(tx: Transaction, claimed: ClaimedTask) -> None:
     _end(tx, claimed, "done")
 
 
+# A read's counts (engine-workers, design decision 7), fenced by the claim's token; `_end` then
+# moves the task and its row version, in the same transaction.
+_READ_COUNTS = """
+    UPDATE fcon.task
+    SET records_read = %(records_read)s, records_unchanged = %(unchanged)s, records_candidate = %(candidates)s
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
+"""
+
+
+def finish_read(tx: Transaction, claimed: ClaimedTask, counts: ReadCounts) -> None:
+    """Marks the claimed read task done, with its attempt and the read's counts.
+
+    Raises `LeaseLostError` when the claim's token is no longer the task's: then nothing is written.
+    """
+    params = {"id": claimed.id, "claim_token": claimed.claim_token, **vars(counts)}
+    tx.execute(_READ_COUNTS, params)
+    _end(tx, claimed, "done")
+
+
 def retry_wait(settings: Settings, try_number: int, jitter: float, retry_after: timedelta | None = None) -> timedelta:
     """How long the task waits before its next try, after its `try_number`th try failed with a passing error.
 
@@ -139,16 +162,18 @@ def retry(
 ) -> Literal["queued", "failed"]:
     """Ends the claimed task's attempt on a passing error: back in the queue after its wait, or failed at its last try.
 
-    The try is spent either way; the wait grows with the tries spent (`retry_wait`), shortened by
-    `jitter()`, and counts from the database's clock. Gives the task's new state. Raises
-    `LeaseLostError` when the claim's token is no longer the task's.
+    The try is spent either way, unless the error says it spends none; the wait grows with the
+    tries spent (`retry_wait`), shortened by `jitter()`, and counts from the database's clock.
+    Gives the task's new state. Raises `LeaseLostError` when the claim's token is no longer the task's.
     """
-    try_number = claimed.tries_spent + 1
-    recorded = {"tries": 1, "error_class": "passing", "error_message": error.message}
-    if try_number >= settings.tries:
+    tries = 1 if error.spends_try else 0
+    try_number = claimed.tries_spent + tries
+    recorded = {"tries": tries, "error_class": "passing", "error_message": error.message}
+    if tries and try_number >= settings.tries:
         _end(tx, claimed, "failed", **recorded)
         return "failed"
-    _end(tx, claimed, "queued", wait=retry_wait(settings, try_number, jitter(), error.retry_after), **recorded)
+    wait = retry_wait(settings, max(try_number, 1), jitter(), error.retry_after)
+    _end(tx, claimed, "queued", wait=wait, **recorded)
     return "queued"
 
 
@@ -158,6 +183,42 @@ def fail(tx: Transaction, claimed: ClaimedTask, error: LastingError) -> None:
     Raises `LeaseLostError` when the claim's token is no longer the task's.
     """
     _end(tx, claimed, "failed", error_class="lasting", error_message=error.message)
+
+
+CRASHES_TO_FAIL = 3  # host crashes on one task before it fails (#42 point 8)
+CRASHED = "its package crashed"
+CRASHED_TOO_OFTEN = "its package crashed three times"
+
+
+@dataclass(frozen=True)
+class _Crashes:
+    """A task's host crashes, counted."""
+
+    host_crash_count: int
+
+
+# The crash counted, fenced by the claim's token like the ending that follows it.
+_COUNT_CRASH = """
+    UPDATE fcon.task SET host_crash_count = host_crash_count + 1
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
+    RETURNING host_crash_count
+"""
+
+
+def end_crashed(tx: Transaction, claimed: ClaimedTask, settings: Settings) -> Literal["queued", "failed"]:
+    """Ends the claimed task's attempt after its package's host crashed, counting the crash on the task.
+
+    Under `CRASHES_TO_FAIL` crashes it is a retry with a passing error, at that many the task
+    fails with a lasting one (engine-workers, design decision 4). Gives the task's new state.
+    Raises `LeaseLostError` when the claim's token is no longer the task's.
+    """
+    crashes = tx.fetch_one(_Crashes, _COUNT_CRASH, {"id": claimed.id, "claim_token": claimed.claim_token})
+    if crashes is None:
+        raise LeaseLostError
+    if crashes.host_crash_count >= CRASHES_TO_FAIL:
+        fail(tx, claimed, LastingError(CRASHED_TOO_OFTEN))
+        return "failed"
+    return retry(tx, claimed, settings, PassingError(CRASHED))
 
 
 def finish_cancelled(tx: Transaction, claimed: ClaimedTask) -> None:

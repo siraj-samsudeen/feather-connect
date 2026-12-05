@@ -26,6 +26,7 @@ from pages.sign_in_page import SignInPage
 from pages.standard_setup import StandardSetup
 from pages.terminal import Terminal
 from pages.user_commands import UserCommands
+from pages.workers import Workers
 from support import auth, captions, docker, run_database, stack, world
 
 
@@ -39,6 +40,7 @@ SCREEN_FEATURES = (
     "Flow Testing",
     "Logs and health",
     "Stored data",
+    "Running Work",
 )
 
 
@@ -92,6 +94,7 @@ def before_scenario(context, scenario):
     context.flow_tests = FlowTests(context.world)
     context.project_commands = ProjectCommands(context.world)
     context.server_log = ServerLog(context.world)
+    context.workers = Workers(context.world, context.catalog)
     context.container_host = ContainerHost(context.world)
     context.standard_setup = StandardSetup(context.world, context.container_host)
     if scenario.feature.name in SCREEN_FEATURES:
@@ -111,6 +114,9 @@ def after_scenario(context, scenario):
     flow_tests = getattr(context, "flow_tests", None)
     if flow_tests is not None:
         flow_tests.close()  # the scenario's project
+    workers = getattr(context, "workers", None)
+    if workers is not None:
+        workers.close()  # the scenario's workers, stopped, and its package folders
     project_commands = getattr(context, "project_commands", None)
     if project_commands is not None:
         project_commands.close()  # the scenario's project folder

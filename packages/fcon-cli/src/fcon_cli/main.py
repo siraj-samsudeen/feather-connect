@@ -1,6 +1,6 @@
 """The `fcon` command.
 
-The operator commands (`server`, `db`, `users`, `catalog`, `settings`, `data`) say every problem they stop for
+The operator commands (`server`, `db`, `users`, `catalog`, `settings`, `data`, `worker`, `workers`) say every problem they stop for
 through the error helper (fcon_cli.problems) on stderr, with exit code 2. The project commands (`new`, `check`, `run`,
 `test`, `build`, fcon_cli.project) print a report of findings, as text or `--json`, and end with 0, 1 or 2.
 """
@@ -8,6 +8,7 @@ through the error helper (fcon_cli.problems) on stderr, with exit code 2. The pr
 import argparse
 import os
 import sys
+import threading
 import traceback
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -18,12 +19,14 @@ from fcon_cli import data as data_commands
 from fcon_cli import operator_settings as settings_commands
 from fcon_cli import problems
 from fcon_cli import users as user_commands
+from fcon_cli import worker as worker_command
+from fcon_cli import workers as worker_commands
 from fcon_cli.db import show_status, upgrade_database
 from fcon_cli.logs import configure_logging
 from fcon_cli.problems import ProblemError
 from fcon_cli.project import commands as project_commands
 from fcon_cli.server import run_server
-from fcon_cli.settings import Settings, load_database_settings, load_settings
+from fcon_cli.settings import Settings, load_database_settings, load_settings, load_worker_settings
 from fcon_server.store.clock import Clock, SystemClock
 from fcon_server.users.rights import Role
 
@@ -98,6 +101,16 @@ def _parser() -> argparse.ArgumentParser:
     catalog_commands_parser.add_parser("list", help="list every flow, dataset and route the code declares now")
     _add_settings_parser(commands)
     _add_data_commands(commands)
+    worker = commands.add_parser("worker", help="run a worker: it runs the work of the package versions it hosts")
+    worker.add_argument(
+        "--package",
+        action="append",
+        type=Path,
+        default=[],
+        help="a package's folder to host (repeatable); with none, the worker beats and claims nothing",
+    )
+    workers = commands.add_parser("workers", help="list the workers, and the package versions no worker hosts")
+    workers.add_argument("--json", action="store_true", help="answer in JSON")
     project_commands.add_parsers(commands)
     return parser
 
@@ -221,7 +234,7 @@ def _database_command(command: str, clock: Clock) -> None:
 
 
 def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
-    """Runs `fcon db`, `users`, `data`, `catalog` or `settings`; False for `fcon server`, which `main` starts."""
+    """Runs `fcon db`, `users`, `data`, `catalog`, `settings`, `worker` or `workers`; False for `fcon server`, which `main` starts."""
     match args.command:
         case "db":
             _database_command(args.db_command, clock or SystemClock())
@@ -233,6 +246,14 @@ def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
             _catalog_command(args)
         case "settings":
             _settings_command(args)
+        case "worker":
+            stop = threading.Event()
+            worker_command.stop_on_signals(stop)
+            worker_settings = load_worker_settings(os.environ, Path.cwd())
+            worker_command.run(load_database_settings(os.environ, Path.cwd()), args.package, stop, worker_settings)
+        case "workers":
+            settings = load_database_settings(os.environ, Path.cwd())
+            worker_commands.show_list(settings, sys.stdout, as_json=args.json)
         case _:
             return False
     return True

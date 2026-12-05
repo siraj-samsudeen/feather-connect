@@ -1,0 +1,422 @@
+"""A read task run by a worker (running-work, "Running a read"; design decision 7).
+
+The task's partition gives the dataset and its slice; the read is started on it, the host's
+blocks are written each in a transaction fenced by the task's token, and the task ends done with
+the read's counts, or as its error says. The package's code runs in a real host; every test
+starts with no other tenant's task queued (`empty_queue`).
+"""
+
+import logging
+import threading
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from uuid import UUID
+
+import pytest
+
+from fcon_sdk.boundary.frames import ProtocolError
+from fcon_server.data.blocks import decode_records
+from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.runs import NewRun, add_run, start_run
+from fcon_server.engine.settings import default_settings
+from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.hosting.session import ReadEnding
+from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import Store
+from fcon_server.worker.hosts import Host, HostedCode, start_host
+from fcon_server.worker.reads import INCOMPLETE, NoLookups, RunningTask, run_read
+
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
+
+DATASETS = """
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+orders = fc.Dataset(
+    "orders",
+    source=MemorySource([{"id": 1}, {"id": 2}, {"id": 3}], key="id", block_size=1),
+    key="id",
+    change=fc.Full(),
+)
+flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+
+
+class Raising(MemorySource):
+    # A source whose read raises the error it was given, after one block.
+
+    def __init__(self, error):
+        super().__init__([{"id": 1}], key="id")
+        self.error = error
+
+    def read(self, ctx, pos, partition=None):
+        yield fc.Block([{"id": 1}], cursor={"offset": 1})
+        raise self.error
+
+
+busy = fc.Dataset("busy", source=Raising(fc.Retry(reason="the shop is busy")), key="id", change=fc.Full())
+busy_flow = fc.Flow("busy-copy", busy, to=[MemoryDestination("busy-copy-destination")])
+refused = fc.Dataset("refused", source=Raising(fc.Fail("the sign-in was refused")), key="id", change=fc.Full())
+refused_flow = fc.Flow("refused-copy", refused, to=[MemoryDestination("refused-copy-destination")])
+
+
+class Chatty(MemorySource):
+    # A source that logs a line as it reads.
+
+    def read(self, ctx, pos, partition=None):
+        ctx.log.info("reading %d records", len(self.records))
+        yield from super().read(ctx, pos, partition)
+
+
+chatty = fc.Dataset("chatty", source=Chatty([{"id": 1}], key="id"), key="id", change=fc.Full())
+chatty_flow = fc.Flow("chatty-copy", chatty, to=[MemoryDestination("chatty-copy-destination")])
+
+
+class Crashing(MemorySource):
+    # A source that ends its whole process after one block.
+
+    def read(self, ctx, pos, partition=None):
+        import os
+
+        yield fc.Block([{"id": 1}], cursor={"offset": 1})
+        os._exit(70)
+
+
+crashing = fc.Dataset("crashing", source=Crashing([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
+crashing_flow = fc.Flow("crashing-copy", crashing, to=[MemoryDestination("crashing-copy-destination")])
+
+
+class Hanging(MemorySource):
+    # A source that gives its blocks, then hangs before its last.
+
+    def read(self, ctx, pos, partition=None):
+        import time
+
+        for block in super().read(ctx, pos, partition):
+            if block.last:
+                while True:
+                    time.sleep(1)
+            yield block
+
+
+hanging = fc.Dataset("hanging", source=Hanging([], key="id"), key="id", change=fc.Full())
+hanging_flow = fc.Flow("hanging-copy", hanging, to=[MemoryDestination("hanging-copy-destination")])
+moving = fc.Dataset("moving", source=Hanging([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
+moving_flow = fc.Flow("moving-copy", moving, to=[MemoryDestination("moving-copy-destination")])
+"""
+
+
+@dataclass(frozen=True)
+class Ended:
+    state: str
+    records_read: int | None
+
+
+@dataclass(frozen=True)
+class Data:
+    data: bytes
+
+
+@pytest.fixture
+def recorded(record_package: Callable[[str], HostedCode]) -> HostedCode:
+    """A package of a name of its own, its code written from `DATASETS`, recorded at version 1.0."""
+    return record_package(DATASETS)
+
+
+def claimed_read(store: Store, tenant: Context, package: str, dataset: str = "orders") -> ClaimedTask:
+    """A run of the dataset's flow with a read of the whole dataset on version 1.0, claimed."""
+    with store.transaction(tenant) as tx:
+        flow_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}-copy"})
+        dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}"})
+        assert flow_id is not None and dataset_id is not None
+        partition = ensure_partition(tx, dataset_id.id, parse_scheme(""), {})
+        run_id = add_run(tx, NewRun(flow_id=flow_id.id, started_by="backfill"))
+        assert run_id is not None
+        start_run(tx, run_id)
+        add_task(tx, NewTask("read", flow_id.id, "1.0", run_id=run_id, partition_id=partition.id))
+        claimed = claim(tx, default_settings())
+    assert claimed is not None
+    return claimed
+
+
+@dataclass(frozen=True)
+class Id:
+    id: UUID
+
+
+_ENTRY = "SELECT id FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND name = %(name)s"
+_ENDED = "SELECT state, records_read FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+_OPEN_RECORDS = """
+    SELECT block.data FROM fcon.record_block AS block
+    JOIN fcon.version AS version ON version.tenant_id = block.tenant_id AND version.id = block.version_id
+    WHERE block.tenant_id = %(tenant_id)s AND version.tenant_id = %(tenant_id)s AND version.dataset_id = %(dataset_id)s
+        AND version.state = 'open' AND block.kind = 'records'
+"""
+
+
+@pytest.fixture
+def host(recorded: HostedCode) -> Iterator[Host]:
+    """A host of the recorded package's code, stopped after the test."""
+    started = start_host(recorded)
+    yield started
+    started.close()
+
+
+def stored_ids(store: Store, tenant: Context, package: str, dataset: str = "orders") -> list[object]:
+    """The ids of the records in the open versions of the package's dataset, read and not yet sealed."""
+    with store.transaction(tenant) as tx:
+        dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}"})
+        assert dataset_id is not None
+        blocks = tx.fetch_all(Data, _OPEN_RECORDS, {"dataset_id": dataset_id.id})
+    return sorted(record.fields["id"] for block in blocks for record in decode_records(block.data))
+
+
+def test_a_read_writes_the_hosts_blocks_and_ends_done_with_its_count(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+    assert ended == Ended("done", 3)
+    assert stored_ids(store, tenant, recorded.hosted.package) == [1, 2, 3]
+
+
+@pytest.mark.parametrize(("dataset", "state"), [("busy", "queued"), ("refused", "failed")])
+def test_a_read_whose_source_fails_is_cleaned_up_and_tried_again_or_failed_as_classed(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, dataset: str, state: str
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+    assert ended == Ended(state, None)
+    assert stored_ids(store, tenant, recorded.hosted.package, dataset) == []
+
+
+def test_a_worker_that_lost_its_claim_writes_no_block(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, force_task: Callable[..., None]
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package)
+    force_task(tenant, claimed.id, claim_token=new_id())  # another worker claimed it since
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+    assert ended == Ended("claimed", None)  # left for the sweeper
+    assert stored_ids(store, tenant, recorded.hosted.package) == []
+
+
+def test_what_the_connector_logs_goes_to_the_workers_log(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, caplog: pytest.LogCaptureFixture
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "chatty")
+    caplog.set_level(logging.INFO, logger="fcon.hosting")
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    assert "reading 1 records" in caplog.text
+
+
+@dataclass(frozen=True)
+class Attempt:
+    outcome: str
+    error_message: str | None
+
+
+_ATTEMPTS = """
+    SELECT outcome, error_message FROM fcon.task_attempt WHERE tenant_id = %(tenant_id)s AND task_id = %(id)s
+"""
+
+
+def test_a_read_whose_host_crashes_is_cleaned_up_and_tried_again(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    dataset = "crashing"  # its source ends its process after one block
+    claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert ended == Ended("queued", None)
+    assert attempts == [Attempt("retried", "its package crashed")]
+    assert stored_ids(store, tenant, recorded.hosted.package, dataset) == []
+
+
+def test_a_read_given_up_writes_nothing_when_its_host_is_killed(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "crashing")
+    given_up = threading.Event()
+    given_up.set()  # the lease's renewals failed for 20 s, and the host was stopped
+
+    run_read(store, tenant, RunningTask(claimed, default_settings(), given_up), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert (ended, attempts) == (Ended("claimed", None), [])
+
+
+def test_a_read_of_a_slice_being_read_already_is_tried_again_later(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    first = claimed_read(store, tenant, recorded.hosted.package)
+    run_read(
+        store, tenant, RunningTask(first, default_settings()), host, recorded
+    )  # done, its versions open until sealed
+    second = claimed_read(store, tenant, recorded.hosted.package)
+
+    run_read(store, tenant, RunningTask(second, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": second.id})
+        [attempt] = tx.fetch_all(Attempt, _ATTEMPTS, {"id": second.id})
+    assert ended == Ended("queued", None)
+    assert attempt.outcome == "retried"
+    assert attempt.error_message is not None and "is being read already" in attempt.error_message
+    with store.transaction(tenant) as tx:
+        tries = tx.fetch_one(
+            Tries,
+            "SELECT state, tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": second.id},
+        )
+    assert tries == Tries("queued", 0)  # waiting for the other read spends no try
+
+
+def test_a_read_whose_host_crashes_a_third_time_fails(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, force_task: Callable[..., None]
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "crashing")
+    force_task(tenant, claimed.id, host_crash_count=2)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert ended == Ended("failed", None)
+    assert attempts == [Attempt("failed", "its package crashed three times")]
+
+
+@dataclass(frozen=True)
+class Tries:
+    state: str
+    tries_spent: int
+
+
+def read_moved(store: Store, tenant: Context, claimed: ClaimedTask) -> bool:
+    """Whether the task's read has written a block: an open version of its dataset has a read cursor."""
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(
+            Moved,
+            "SELECT count(*) > 0 AS moved FROM fcon.version AS version JOIN fcon.partition AS partition"
+            " ON partition.tenant_id = version.tenant_id AND partition.dataset_id = version.dataset_id"
+            " WHERE version.tenant_id = %(tenant_id)s AND partition.tenant_id = %(tenant_id)s"
+            " AND partition.id = %(partition_id)s AND version.state = 'open' AND version.read_cursor IS NOT NULL",
+            {"partition_id": claimed.partition_id},
+        )
+    return found is not None and found.moved
+
+
+@dataclass(frozen=True)
+class Moved:
+    moved: bool
+
+
+@pytest.mark.parametrize(("dataset", "tries_spent"), [("hanging", 1), ("moving", 0)])
+def test_a_read_stopped_over_its_time_limit_is_tried_again_spending_a_try_only_when_stuck(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, dataset: str, tries_spent: int
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
+    task = RunningTask(claimed, default_settings())
+
+    def stop_over_time() -> None:
+        """As the supervisor stops it: 1 s after the read wrote its first block when it moves, else after 1 s."""
+        deadline = time.monotonic() + 30
+        while dataset == "moving" and not read_moved(store, tenant, claimed) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(1.0)
+        host.stop("time_limit")
+
+    timer = threading.Thread(target=stop_over_time)
+    timer.start()
+
+    run_read(store, tenant, task, host, recorded)
+
+    with store.transaction(tenant) as tx:
+        tries = tx.fetch_one(
+            Tries,
+            "SELECT state, tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": claimed.id},
+        )
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert tries == Tries("queued", tries_spent)
+    assert attempts == [Attempt("retried", "over its time limit")]
+    assert stored_ids(store, tenant, recorded.hosted.package, dataset) == []
+
+
+def test_a_read_whose_cancel_is_asked_for_ends_cancelled_after_its_current_block(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, force_task: Callable[..., None]
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package, "moving")  # it hangs after its first block
+    force_task(tenant, claimed.id, is_cancel_requested=True)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert ended == Ended("cancelled", None)
+    assert attempts == [Attempt("cancelled", None)]
+    assert stored_ids(store, tenant, recorded.hosted.package, "moving") == []
+
+
+def test_a_lookup_is_refused_until_lookups_are_built():
+    with pytest.raises(ProtocolError, match="looking up customers is not built yet"):
+        NoLookups().records("customers", ["c1"])
+
+
+def test_a_read_whose_write_raises_stops_its_host_and_cleans_up(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package)
+
+    def raising(*_args: object) -> None:
+        raise StoreError("the database went away")
+
+    monkeypatch.setattr("fcon_server.hosting.session.run_read", raising)
+    with pytest.raises(StoreError):
+        run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    assert host.is_spent
+    assert stored_ids(store, tenant, recorded.hosted.package) == []
+
+
+def test_a_complete_read_said_done_before_its_last_block_fails_and_writes_nothing(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package)  # orders is read `Full()`
+
+    def done_early(*_args: object) -> ReadEnding:
+        return ReadEnding("done", complete=False)
+
+    monkeypatch.setattr("fcon_server.hosting.session.run_read", done_early)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+    assert ended == Ended("failed", None)
+    assert attempts == [Attempt("failed", INCOMPLETE)]

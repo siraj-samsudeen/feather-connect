@@ -119,7 +119,9 @@ def test_the_watch_names_a_refused_port_as_refused(free_port: int, caplog: pytes
     """
     DatabaseWatch(f"postgresql://feather:feather@127.0.0.1:{free_port}/feather").look()
 
-    assert "(connection refused)" in caplog.records[0].getMessage()
+    # The watch's own line: a pool another test left open may log too (psycopg.pool).
+    watched = [each.getMessage() for each in caplog.records if each.name == "fcon.database"]
+    assert "(connection refused)" in watched[0]
 
 
 def test_a_bug_in_the_check_is_logged_as_one_with_its_traceback(caplog: pytest.LogCaptureFixture):

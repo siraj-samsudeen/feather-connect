@@ -7,8 +7,10 @@ own and logged line by line, each line masked of every secret the host has been 
 `crash_of` classes a host that ended without saying why (host-boundary decision 7).
 """
 
+import contextlib
 import logging
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,7 @@ _log = logging.getLogger("fcon.hosting")
 _KEPT = frozenset({"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "HOME"})
 _LONGEST_LINE = 4_096  # characters of one line of the host's output that are logged
 _NEWLINE = b"\n"
+LOGGED_LINES = 10_000  # lines of a host's output that are logged; the rest are dropped, saying so once (#76)
 OUTPUT_WAIT_S = 5.0  # how long closing a host waits for its output to end; a child of the package may hold it open
 
 
@@ -75,6 +78,7 @@ class HostProcess:
         # Every secret the host was ever handed: its output is read on a thread of its own, so a line
         # printed during one task may be logged after it ended (found by the masking test).
         self.redactor = Redactor()
+        self.lines_logged = 0  # of its output, since its current task began: its caller resets it per task
         assert process.stdin is not None and process.stdout is not None and process.stderr is not None  # noqa: S101  # started with pipes
         self.outgoing: IO[bytes] = process.stdin
         self.incoming: IO[bytes] = process.stdout
@@ -92,19 +96,43 @@ class HostProcess:
             self._log_lines(stream)
 
     def _log_lines(self, stream: IO[bytes]) -> None:
-        """Logs the lines of the host's standard error until it ends (`_log_output`)."""
+        """Logs the lines of the host's standard error until it ends (`_log_output`); past `LOGGED_LINES` in a task, reads and drops them."""
         while line := stream.readline(2 * _LONGEST_LINE):
             if not line.endswith(_NEWLINE):
                 while (rest := stream.readline(_LONGEST_LINE)) and not rest.endswith(_NEWLINE):
                     pass
+            self.lines_logged += 1
+            if self.lines_logged > LOGGED_LINES:
+                if self.lines_logged == LOGGED_LINES + 1:
+                    _log.warning(
+                        "package host %d wrote more than %d lines; the rest are dropped",
+                        self._process.pid,
+                        LOGGED_LINES,
+                    )
+                continue
             text = self.redactor.text(line.decode(errors="replace")).rstrip()[:_LONGEST_LINE]
             _log.warning("package host %d said: %s", self._process.pid, text)
 
     def stop(self, why: StopReason) -> None:
-        """Kills the host and remembers why, so its end is classed as the supervisor's doing or the task's."""
-        self.stopped_for = why
+        """Kills the host and remembers why, so its end is classed as the supervisor's doing or the task's.
+
+        The first reason stands: a second stop (a lost lease racing the time limit) changes nothing.
+        """
+        if self.stopped_for is None:
+            self.stopped_for = why
+        self._kill()
+
+    def _kill(self) -> None:
+        """Kills the host and, where there are process groups, every process it started; waits for the host."""
+        if sys.platform != "win32":  # pragma: no branch  # one side runs on each platform
+            with contextlib.suppress(ProcessLookupError):  # a host that has ended has no group left
+                os.killpg(self._process.pid, signal.SIGKILL)  # its own session (`start_host`)
         self._process.kill()
         self._process.wait()
+
+    def is_running(self) -> bool:
+        """Whether the host's process is still running."""
+        return self._process.poll() is None
 
     def ended(self, timeout_s: float = 10.0) -> Crash:
         """Waits for the host to end, then classes its end.
@@ -115,7 +143,7 @@ class HostProcess:
         try:
             exit_status = self._process.wait(timeout_s)
         except subprocess.TimeoutExpired:  # it said it crashed, or closed its output, yet runs on
-            self._process.kill()
+            self._kill()
             exit_status = self._process.wait()
         self._output.join(timeout_s)
         return crash_of(exit_status, self.stopped_for)
@@ -126,7 +154,10 @@ class HostProcess:
             self.outgoing.close()
         except OSError:  # a frame the host never read is left over: it has gone
             pass
-        self._process.wait()
+        try:
+            self._process.wait(OUTPUT_WAIT_S)
+        except subprocess.TimeoutExpired:  # a package that ignores its input ending would hold the pool
+            self._kill()
         self._output.join(OUTPUT_WAIT_S)
         self.incoming.close()
         self._folder.cleanup()
@@ -149,5 +180,9 @@ def start_host(package_paths: Sequence[str], parent: Mapping[str, str] | None = 
         stderr=subprocess.PIPE,
         env=host_environment(os.environ if parent is None else parent, [os.path.abspath(p) for p in package_paths]),
         cwd=folder.name,  # an empty folder, not the worker's, whose .env holds the server's secrets in development
+        # A process group (Windows) or session (elsewhere) of its own: a stop signal sent to the
+        # worker's group reaches the worker alone, which lets the current read end (engine-workers).
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
+        start_new_session=sys.platform != "win32",
     )
     return HostProcess(process, folder)

@@ -283,6 +283,29 @@ def test_a_retry_by_hand_clears_the_claim_count_and_the_cancel_flag(
     assert row == Fresh(0, False)
 
 
+@dataclass(frozen=True)
+class Crashes:
+    host_crash_count: int
+
+
+def test_a_retry_by_hand_clears_the_host_crash_count(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
+):
+    """Engine-workers decision 4: the crashes are counted afresh, as the tries are."""
+    task_id = failed_deliver_task(store, tenant, flow_id, force_task)
+    force_task(tenant, task_id, host_crash_count=3)
+
+    retry_by_hand(store, tenant, task_id)
+
+    with store.transaction(tenant) as tx:
+        row = tx.fetch_one(
+            Crashes,
+            "SELECT host_crash_count FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": task_id},
+        )
+    assert row == Crashes(0)
+
+
 def test_a_retry_is_audited(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
     task_id = failed_deliver_task(store, tenant, flow_id, force_task)
 

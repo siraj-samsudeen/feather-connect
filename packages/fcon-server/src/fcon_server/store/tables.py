@@ -56,6 +56,9 @@ TASK = Table("fcon.task", key=("tenant_id", "id"), changes=True, secret=frozense
 TASK_ATTEMPT = Table("fcon.task_attempt", key=("tenant_id", "id"), changes=False, secret=frozenset({"claim_token"}))
 ENGINE = (RUN, TASK, TASK_ATTEMPT)
 
+# A worker's heartbeat (engine-workers, design decision 6): only fcon_server.worker writes it.
+WORKER = Table("fcon.worker", key=("tenant_id", "id"), changes=True)
+
 TABLES = (
     TENANT,
     USER,
@@ -67,4 +70,5 @@ TABLES = (
     OPERATOR_SETTING,
     *STORED_DATA,
     *ENGINE,
+    WORKER,
 )

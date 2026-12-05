@@ -35,6 +35,7 @@ from fcon_server.data.versions import Dataset
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.hosting import process, session
 from fcon_server.hosting.process import Crash, HostProcess, StopReason, crash_of, host_environment, start_host
 from fcon_server.hosting.session import DatasetChecks, ReadRequest, run_read
 from fcon_server.store.context import Context
@@ -174,6 +175,20 @@ def read_cursor(store: Store, tenant: Context, read: Read) -> object:
     return None if row is None else row.read_cursor
 
 
+def test_closing_a_host_that_ignores_its_input_ending_kills_it(tmp_path: Path) -> None:
+    stubborn = subprocess.Popen(  # a package that ignores its input ending
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    host = HostProcess(stubborn, tempfile.TemporaryDirectory(dir=tmp_path))
+
+    host.close()
+
+    assert stubborn.poll() is not None
+
+
 class TestARealHost:
     def test_a_read_crosses_block_by_block_into_open_versions(
         self, store: Store, tenant: Context, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read
@@ -253,6 +268,25 @@ class TestARealHost:
         ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
 
         assert ending.reason not in (os.getcwd(), str(package.folder))
+
+    def test_a_host_writing_without_end_has_its_lines_dropped_past_the_cap(
+        self,
+        package: Package,
+        claimed: ClaimedTask,
+        read: Read,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(process, "LOGGED_LINES", 3)
+        package.write(source('[print("noise", n, file=__import__("sys").stderr, flush=True) for n in range(10)]'))
+        host = start_host([str(package.folder)])
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
+            host.close()
+
+        assert len([each for each in caplog.records if "said: noise" in each.getMessage()]) == 3
+        assert caplog.text.count("the rest are dropped") == 1
 
     def test_a_long_line_of_output_is_masked_before_it_is_cut(
         self, host: HostProcess, package: Package, claimed: ClaimedTask, read: Read, caplog: pytest.LogCaptureFixture
@@ -603,7 +637,7 @@ class TestAHostThatBreaksTheRules:
         ending = run_read(host, claimed, ENGINE, read, package.request(), DatasetChecks(), Customers())
 
         assert [(each.key, each.reason) for each in ending.set_aside] == [
-            ("a\x00b", "the key holds a NUL character, which the store cannot keep")
+            ("ab", "the key holds a NUL character, which the store cannot keep")  # kept without it
         ]
         assert (ending.outcome, ending.reason) == (
             "lasting",
@@ -645,6 +679,49 @@ class TestAHostThatBreaksTheRules:
 
         assert "x****: raw ****" in caplog.text
         assert TOKEN not in caplog.text
+
+    def test_a_reason_is_stored_without_nul_characters(
+        self, claimed: ClaimedTask, read: Read, package: Package
+    ) -> None:
+        host = ScriptedHost(({"type": "end", "outcome": "lasting", "reason": "bad\0input"}, b""))
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert ending.reason == "badinput"
+
+    def test_a_task_logging_without_end_has_its_lines_dropped_past_the_cap(
+        self,
+        claimed: ClaimedTask,
+        read: Read,
+        package: Package,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(session, "LOGGED_LINES", 2)
+        line: tuple[dict[str, object], bytes] = (
+            {"type": "log", "level": "WARNING", "logger": "shop", "message": "again"},
+            b"",
+        )
+        host = ScriptedHost(line, line, line, line, END)
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert caplog.text.count("again") == 2
+        assert caplog.text.count("the rest are dropped") == 1
+
+    def test_a_read_keeps_its_first_set_aside_records_and_counts_them_all(
+        self, claimed: ClaimedTask, read: Read, package: Package, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(session, "KEPT_SET_ASIDE", 1)
+        host = ScriptedHost(
+            block(*(CrossingRecord(str(n), {"order_id": n, "amount": "none"}) for n in range(3))),
+            END,
+        )
+
+        ending = run_read(host, claimed, ENGINE, read, package.request(), CHECKS, Customers())
+
+        assert (len(ending.set_aside), ending.set_aside_count) == (1, 3)
 
     def test_a_lookups_answer_over_the_block_cap_ends_the_task_lasting(
         self, claimed: ClaimedTask, read: Read, package: Package

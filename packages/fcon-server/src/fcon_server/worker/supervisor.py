@@ -1,0 +1,150 @@
+"""The worker's supervisor (engine-workers, design decision 3; ADR 0031): `fcon worker` runs it until told to stop.
+
+It adds the worker's row and starts the heartbeat on a thread of its own. Until the stop event a
+stop signal sets, its main thread claims the read tasks of the package versions it hosts (design
+decision 5), across tenants, while it runs fewer than its tasks at once, and runs each on a
+thread of its own: a host of the task's version taken from the worker's pool (`pool.py`), its
+lease renewed (`renewal.py`), its read written (`reads.py`). Once stopped, it lets the tasks it
+is running end, stops its hosts, and marks its row stopped.
+"""
+
+import logging
+import threading
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from importlib.metadata import version
+from uuid import UUID
+
+from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.settings import Settings, default_settings
+from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
+from fcon_server.store.transaction import Store
+from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
+from fcon_server.worker.hosts import HostedCode
+from fcon_server.worker.pool import HostPool
+from fcon_server.worker.reads import RunningTask, package_of, run_read
+from fcon_server.worker.renewal import Renewal
+
+log = logging.getLogger("fcon.worker")
+
+CODE_VERSION = version("fcon-server")  # the product's code a worker runs, shown in the list of workers
+READ_TIME_LIMIT_S = 3600.0  # an operator's setting, FCON_WORKER_READ_TIME_LIMIT (design decision 3)
+TASKS_AT_ONCE = 4  # an operator's setting, FCON_WORKER_TASKS (design decision 3)
+BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
+# On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
+# stop signal's handler, which sets `stop`, would never run: the main thread waits in slices.
+STOP_CHECK_S = 0.5
+
+
+@dataclass(frozen=True)
+class WorkerSettings:
+    """How a worker runs: tasks at once, a read's time limit, its heartbeat's period, the engine's numbers (leases, tries)."""
+
+    tasks_at_once: int = TASKS_AT_ONCE
+    read_time_limit_s: float = READ_TIME_LIMIT_S
+    beat_every_s: float = BEAT_EVERY_S
+    engine: Settings = field(default_factory=default_settings)
+
+
+def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading.Event, beat_every_s: float) -> None:
+    """Marks the worker as heard from every `beat_every_s` until `stop` is set: the heartbeat thread's work.
+
+    A beat that fails (the database out of reach) is logged and tried again at the next one, so a
+    worker that is running is not shown as gone once the database is back.
+    """
+    while not stop.wait(beat_every_s):
+        try:
+            beat(store, context, worker_id)
+        except StoreError as err:
+            log.warning("worker %s: a heartbeat failed, tried again in %.0f s: %s", worker_id, beat_every_s, err)
+
+
+def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: WorkerSettings) -> None:
+    """A task thread's work: runs the claimed read with a host of its tenant and version from the pool, its lease renewed.
+
+    A lost lease (a renewal or a block finding the claim someone else's) gives the task up: its
+    host is stopped and nothing more is written; the sweeper returns it. Past the read's time
+    limit its host is stopped, and the read tried again.
+    """
+    task_context = replace(context, tenant_id=claimed.tenant_id)
+    hosted = Hosted(package_of(store, task_context, claimed), claimed.package_version)
+    host = hosts.take(claimed.tenant_id, hosted)  # gives its slot back itself when a host fails to start
+    try:
+        renewal = Renewal(store, task_context, claimed, settings.engine, lambda: host.stop("lease_lost"))
+        task = RunningTask(claimed, settings.engine, renewal.given_up)
+        time_limit = threading.Timer(settings.read_time_limit_s, lambda: host.stop("time_limit"))
+        renewal.start()
+        time_limit.start()
+        try:
+            run_read(store, task_context, task, host, hosts.code(hosted))
+        except StoreError as err:
+            log.warning("task %s: given up: %s", claimed.id, err)
+        finally:
+            time_limit.cancel()
+            time_limit.join()  # a stop already under way ends before the host goes back
+            renewal.finish()
+    finally:
+        hosts.give_back(claimed.tenant_id, hosted, host)
+
+
+def _claimed(
+    store: Store, context: Context, code_of: Mapping[Hosted, HostedCode], settings: Settings
+) -> ClaimedTask | None:
+    """The next read task of a hosted version, claimed; None when there is none, or the database is out of reach.
+
+    A worker hosting no package claims nothing (the owner, 5-Dec-2026): it beats, so it is shown
+    live, until packages are installed for it to host (D-06).
+    """
+    if not code_of:
+        return None
+    hosted = [(each.package, each.version) for each in code_of]
+    try:
+        with store.transaction(context) as tx:
+            return claim(tx, settings, hosted=hosted, kinds=["read"])
+    except StoreError as err:
+        log.warning("a claim failed, tried again in %.1f s: %s", STOP_CHECK_S, err)
+        return None
+
+
+def run_worker(
+    store: Store,
+    context: Context,
+    code: tuple[HostedCode, ...],
+    stop: threading.Event,
+    settings: WorkerSettings = WorkerSettings(),  # frozen, so one shared default is safe
+) -> None:
+    """Runs a worker hosting the package versions whose `code` it is given until `stop` is set.
+
+    Once stopped, its row says so, and the list of workers leaves it out.
+    """
+    worker_id = start_worker(store, context, CODE_VERSION, tuple(each.hosted for each in code))
+    beating = threading.Event()  # set once the running tasks have ended: a stopping worker beats until then
+    heartbeat = threading.Thread(
+        target=_beat_until,
+        args=(store, context, worker_id, beating, settings.beat_every_s),
+        name="fcon-heartbeat",
+        daemon=True,
+    )
+    heartbeat.start()
+    code_of = {each.hosted: each for each in code}
+    hosts = HostPool(code_of, settings.tasks_at_once)
+    running: list[threading.Thread] = []
+    while not stop.is_set():
+        running = [each for each in running if each.is_alive()]
+        is_full = len(running) >= settings.tasks_at_once
+        claimed = None if is_full else _claimed(store, context, code_of, settings.engine)
+        if claimed is None:
+            stop.wait(STOP_CHECK_S)
+            continue
+        task = threading.Thread(
+            target=_run_task, args=(store, context, claimed, hosts, settings), name=f"fcon-task-{claimed.id}"
+        )
+        task.start()
+        running.append(task)
+    for each in running:
+        each.join()
+    beating.set()
+    hosts.stop_all()
+    heartbeat.join()
+    stop_worker(store, context, worker_id)
