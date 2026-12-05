@@ -141,6 +141,27 @@ def test_a_file_that_is_not_utf8_is_refused():
     assert refused.value.what == "it is not UTF-8"
 
 
+def test_a_file_nested_too_deep_to_read_is_refused():
+    with pytest.raises(NotDefinitionsError) as refused:
+        parse_definitions(b"[" * 200_000 + b"]" * 200_000)
+
+    assert refused.value.what == "it is nested too deep to read"
+
+
+def nested(depth: int) -> dict[str, object]:
+    """An object holding an object, `depth` deep: built in a loop, as JSON reading would not."""
+    value: dict[str, object] = {}
+    for _ in range(depth):
+        value = {"a": value}
+    return value
+
+
+def test_definitions_nested_too_deep_to_read_are_refused():
+    route = {"name": "shop-flows.orders-to-crm", "dataset": "shop-flows.orders", "described": nested(200_000)}
+
+    assert refusal(shop(routes=[route])).what == "it is nested too deep to read"
+
+
 def test_json_that_is_not_an_object_is_refused():
     assert refusal(["shop-flows"]).what == "it is not a JSON object"
 

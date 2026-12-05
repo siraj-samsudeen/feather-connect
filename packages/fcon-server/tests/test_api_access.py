@@ -196,3 +196,13 @@ def test_a_bug_behind_an_api_route_stays_a_bug():
     answer = client.get("/api/v1/status")
 
     assert (answer.status_code, answer.headers["content-type"].startswith("text/html")) == (500, True)
+
+
+def test_a_body_nested_too_deep_to_read_is_refused(api: TestClient, make_token: MakeToken):
+    answer = api.post(
+        f"/api/v1/tasks/{uuid4()}/retry",
+        content=b"[" * 200_000 + b"]" * 200_000,
+        headers={"Authorization": f"Bearer {make_token(Role.OPERATOR)}", "Content-Type": "application/json"},
+    )
+
+    assert (answer.status_code, answer.json()["error"]["code"]) == (422, "bad-request")

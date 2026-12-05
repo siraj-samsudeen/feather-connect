@@ -58,7 +58,7 @@ async def json_body(request: Request) -> dict[str, object]:
     """The request's body, one JSON object; an empty body is an empty object.
 
     Raises `ApiError`: 413 once the body passes `LARGEST_BODY` bytes, read no further; 422 when it
-    is not a JSON object.
+    is not a JSON object, or is nested too deep to read.
     """
     body = b""
     async for chunk in request.stream():
@@ -67,7 +67,7 @@ async def json_body(request: Request) -> dict[str, object]:
             raise ApiError(413, "body-too-large", "the request's body is over 1 MB", "Send at most 1 MB.")
     try:
         data: object = json.loads(body or b"{}")
-    except ValueError:
+    except ValueError, RecursionError:  # RecursionError: nested deeper than the parser's stack
         raise bad_request("the request's body is not JSON", "Send one JSON object.") from None
     if not isinstance(data, dict):
         raise bad_request("the request's body is not a JSON object", "Send one JSON object.")

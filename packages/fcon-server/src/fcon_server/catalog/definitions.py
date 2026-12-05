@@ -104,6 +104,8 @@ def parse_definitions(raw: bytes) -> PackageDefinitions:
     except json.JSONDecodeError as err:
         what = f"it is not JSON ({err.msg} at line {err.lineno}, column {err.colno})"
         raise NotDefinitionsError(what, _THE_SHAPE) from None
+    except RecursionError:  # nested deeper than the parser's stack
+        raise _too_deep() from None
     return read_definitions(data)
 
 
@@ -217,12 +219,23 @@ def _check_names(definitions: list[Definition]) -> None:
             )
 
 
+def _too_deep() -> NotDefinitionsError:
+    """The refusal of definitions nested deeper than JSON is read or written on the stack."""
+    return NotDefinitionsError("it is nested too deep to read", _THE_SHAPE)
+
+
 def _checksum(package: str, version: str, definitions: list[Definition]) -> str:
-    """The SHA-256 of the definitions in one canonical JSON spelling: keys sorted, no spaces."""
+    """The SHA-256 of the definitions in one canonical JSON spelling: keys sorted, no spaces.
+
+    Raises `NotDefinitionsError` for definitions nested too deep to spell.
+    """
     canonical: JsonObject = {"package": package, "version": version}
     for group, kind in GROUPS.items():
         canonical[group] = [each.body for each in definitions if each.kind is kind]
-    spelled = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    try:
+        spelled = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except RecursionError:  # what the code decides is kept whole, however deep
+        raise _too_deep() from None
     return hashlib.sha256(spelled.encode()).hexdigest()
 
 
