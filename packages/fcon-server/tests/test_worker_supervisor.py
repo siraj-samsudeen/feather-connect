@@ -359,3 +359,16 @@ def test_a_worker_asked_to_stop_mid_read_lets_the_read_end_and_claims_no_more(
     assert not worker.is_alive()
     assert (task_state(store, tenant, first), task_state(store, tenant, second)) == ("done", "queued")
     assert listed(store, tenant) == ()
+
+
+def test_a_version_whose_host_fails_to_start_is_shown_failing_its_read_tried_again(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    not_loading = replace(code, module=f"{code.module}_missing")
+    read = queue_read(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant, not_loading):
+        assert wait_for(lambda: [each.states for each in listed(store, tenant)] == [{code.hosted: "failing"}])
+
+    assert attempts_of(store, tenant, read) == ["retried: its package failed to start"]
