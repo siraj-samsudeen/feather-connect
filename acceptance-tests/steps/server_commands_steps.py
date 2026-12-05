@@ -51,11 +51,21 @@ def step_token_made_days_ago(context, token, role, environment, days, ago):
     _server(context).use_token(token)
 
 
+@given('the environment "{environment:Name}" is set to a plain http address on another machine')
+def step_plain_http(context, environment):
+    _server(context).on_another_machine(environment)
+
+
 # -- When ------------------------------------------------------------------
 
 
 @when('the user asks for the status of "{environment:Name}" with that token')
 def step_status_with_token(context, environment):
+    _server(context).status(environment)
+
+
+@when('the user asks for the status of "{environment:Name}"')
+def step_status(context, environment):
     _server(context).status(environment)
 
 
@@ -86,3 +96,13 @@ def step_ask_for_new_token(context):
 @then('the audit log records the revocation of "{token:Name}"')
 def step_audit_revocation(context, token):
     _ok(context.audit_log.token_revocation_problems(token))
+
+
+@then("the command fails, saying the address must start with https")
+def step_address_refused(context):
+    _ok(_server(context).address_refused())
+
+
+@then("the server receives nothing")
+def step_server_receives_nothing(context):
+    _ok(_server(context).nothing_sent())
