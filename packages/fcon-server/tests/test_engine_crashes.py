@@ -8,6 +8,7 @@ task queued (`empty_queue`).
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
@@ -54,7 +55,7 @@ def queued_read(store: Store, tenant: Context, flow_id: UUID, partition_id: UUID
 
 def claimed_now(store: Store, tenant: Context, force_task: Callable[..., None], task_id: UUID) -> ClaimedTask:
     """The task claimed again, its wait before the next try skipped."""
-    force_task(tenant, task_id, not_before=None)
+    force_task(tenant, task_id, not_before=datetime.now(UTC) - timedelta(minutes=1))
     with store.transaction(tenant) as tx:
         claimed = claim(tx, default_settings())
     assert claimed is not None and claimed.id == task_id

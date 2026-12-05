@@ -180,6 +180,42 @@ def fail(tx: Transaction, claimed: ClaimedTask, error: LastingError) -> None:
     _end(tx, claimed, "failed", error_class="lasting", error_message=error.message)
 
 
+CRASHES_TO_FAIL = 3  # host crashes on one task before it fails (#42 point 8)
+CRASHED = "its package crashed"
+CRASHED_TOO_OFTEN = "its package crashed three times"
+
+
+@dataclass(frozen=True)
+class _Crashes:
+    """A task's host crashes, counted."""
+
+    host_crash_count: int
+
+
+# The crash counted, fenced by the claim's token like the ending that follows it.
+_COUNT_CRASH = """
+    UPDATE fcon.task SET host_crash_count = host_crash_count + 1
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s AND state = 'claimed' AND claim_token = %(claim_token)s
+    RETURNING host_crash_count
+"""
+
+
+def end_crashed(tx: Transaction, claimed: ClaimedTask, settings: Settings) -> Literal["queued", "failed"]:
+    """Ends the claimed task's attempt after its package's host crashed, counting the crash on the task.
+
+    Under `CRASHES_TO_FAIL` crashes it is a retry with a passing error, at that many the task
+    fails with a lasting one (engine-workers, design decision 4). Gives the task's new state.
+    Raises `LeaseLostError` when the claim's token is no longer the task's.
+    """
+    crashes = tx.fetch_one(_Crashes, _COUNT_CRASH, {"id": claimed.id, "claim_token": claimed.claim_token})
+    if crashes is None:
+        raise LeaseLostError
+    if crashes.host_crash_count >= CRASHES_TO_FAIL:
+        fail(tx, claimed, LastingError(CRASHED_TOO_OFTEN))
+        return "failed"
+    return retry(tx, claimed, settings, PassingError(CRASHED))
+
+
 def finish_cancelled(tx: Transaction, claimed: ClaimedTask) -> None:
     """Ends the claimed task's attempt as cancelled, at a block boundary after its renewal reported a cancel asked for.
 
