@@ -28,6 +28,7 @@ _log = logging.getLogger("fcon.hosting")
 _KEPT = frozenset({"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "HOME"})
 _LONGEST_LINE = 4_096  # characters of one line of the host's output that are logged
 _NEWLINE = b"\n"
+LOGGED_LINES = 10_000  # lines of a host's output that are logged; the rest are dropped, saying so once (#76)
 OUTPUT_WAIT_S = 5.0  # how long closing a host waits for its output to end; a child of the package may hold it open
 
 
@@ -92,11 +93,21 @@ class HostProcess:
             self._log_lines(stream)
 
     def _log_lines(self, stream: IO[bytes]) -> None:
-        """Logs the lines of the host's standard error until it ends (`_log_output`)."""
+        """Logs the lines of the host's standard error until it ends (`_log_output`); past `LOGGED_LINES`, reads and drops them."""
+        logged = 0
         while line := stream.readline(2 * _LONGEST_LINE):
             if not line.endswith(_NEWLINE):
                 while (rest := stream.readline(_LONGEST_LINE)) and not rest.endswith(_NEWLINE):
                     pass
+            logged += 1
+            if logged > LOGGED_LINES:
+                if logged == LOGGED_LINES + 1:
+                    _log.warning(
+                        "package host %d wrote more than %d lines; the rest are dropped",
+                        self._process.pid,
+                        LOGGED_LINES,
+                    )
+                continue
             text = self.redactor.text(line.decode(errors="replace")).rstrip()[:_LONGEST_LINE]
             _log.warning("package host %d said: %s", self._process.pid, text)
 
