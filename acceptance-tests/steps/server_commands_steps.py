@@ -8,6 +8,8 @@ matches a longer step that starts the same way."""
 import parse
 from behave import given, register_type, then, when
 
+from pages import server_commands as sc
+
 
 @parse.with_pattern(r'[^"]+')
 def _name(text):
@@ -56,6 +58,12 @@ def step_plain_http(context, environment):
     _server(context).on_another_machine(environment)
 
 
+@given('the flow "{flow:Name}" on "{environment:Name}" whose last run failed')
+@given('the flow "{flow:Name}" on "{environment:Name}" whose last run failed in its read task')
+def step_last_run_failed(context, flow, environment):
+    _server(context).last_run_failed(environment, flow)
+
+
 # -- When ------------------------------------------------------------------
 
 
@@ -67,6 +75,11 @@ def step_status_with_token(context, environment):
 @when('the user asks for the status of "{environment:Name}"')
 def step_status(context, environment):
     _server(context).status(environment)
+
+
+@when('the user lists the runs of "{flow:Name}" on "{environment:Name}"')
+def step_list_runs(context, flow, environment):
+    _server(context).runs(environment, flow)
 
 
 @when('a program asks for the status of "{environment:Name}" with that token')
@@ -106,3 +119,13 @@ def step_address_refused(context):
 @then("the server receives nothing")
 def step_server_receives_nothing(context):
     _ok(_server(context).nothing_sent())
+
+
+@then('the answer shows "{flow:Name}" with its last run failed')
+def step_shows_last_run_failed(context, flow):
+    _ok(_server(context).shows_last_run(flow, sc.FAILED))
+
+
+@then("the answer shows the failed run first, with its failed read task")
+def step_failed_run_first(context):
+    _ok(_server(context).failed_run_first("read"))
