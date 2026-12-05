@@ -7,6 +7,12 @@ protocol): a spent host is never reused. The pool has at most `size` hosts, the 
 at once: to start one when it is full, it stops an idle host of another version. Idle hosts stop
 with the worker.
 
+A task's thread owns the host it took until it gives it back, whatever way its task ended: it
+always gives it back, and the pool decides. A host is reused only when its last read ended on its
+`done` or `error` answer; one given back mid-read (the task ended by an error of the worker's
+own, such as a block that could not be written) would answer the old read's blocks to the next
+task, so the pool kills it.
+
 A version whose host fails to start (R2.18) is shown as failing and is not ready for work for a
 pause that doubles at each failure in a row, from `FIRST_PAUSE_S` up to `LONGEST_PAUSE_S`; then
 the next task of it starts a host again. A host of it that answers ends the failures.
@@ -88,7 +94,9 @@ class HostPool:
         return next(idle.pop() for idle in self._idle.values() if idle)
 
     def give_back(self, hosted: Hosted, host: Host) -> None:
-        """Takes the host back once its task has ended: idle for the next task of its version, or ended if spent.
+        """Takes the host back once its task has ended: idle for the next task of its version, else killed.
+
+        Killed when it is spent, or still mid-read.
 
         A host that answered ends its version's failures; one that failed to start adds one, and
         its version's pause.
@@ -102,7 +110,7 @@ class HostPool:
                 self._answered.discard(hosted)
                 failures = self._failures[hosted] = self._failures.get(hosted, 0) + 1
                 self._ready_at[hosted] = self._clock() + min(FIRST_PAUSE_S * 2 ** (failures - 1), LONGEST_PAUSE_S)
-            if not host.is_spent:
+            if not (host.is_spent or host.is_mid_read):
                 self._idle.setdefault(hosted, []).append(host)
                 return
         host.kill()

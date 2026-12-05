@@ -21,8 +21,11 @@ from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.protocol import (
     LONGEST_LINE,
     NOT_STARTED,
+    Done,
+    Error,
     Message,
     ProtocolError,
+    Read,
     Stop,
     decode_message,
     encode_message,
@@ -56,9 +59,11 @@ class Host:
         self._stdout = stdout
         self.is_spent = False  # killed, ended, or broke the protocol: never given another task
         self.has_answered = False  # it gave an answer: it started
+        self.is_mid_read = False  # sent a `read` whose last answer (`done` or `error`) has not come yet
 
     def send(self, message: Message) -> None:
         """Writes the message to the host's standard input; to a host that has ended, nothing: its answers end."""
+        self.is_mid_read = isinstance(message, Read)
         try:
             self._stdin.write(encode_message(message))
             self._stdin.flush()
@@ -77,6 +82,8 @@ class Host:
             self.is_spent = True
             raise
         self.has_answered = True
+        if isinstance(answer, Done | Error):
+            self.is_mid_read = False
         return answer
 
     def stop(self) -> None:
