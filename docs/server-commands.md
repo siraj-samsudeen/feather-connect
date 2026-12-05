@@ -29,8 +29,9 @@ fcon tokens revoke ci
 - A token is `fcon_` and 43 URL-safe characters. `add` prints it once; the server keeps only its
   SHA-256, and `list` never shows it.
 - Its role is viewer, operator or developer, with the rights of a user of that role. No token is
-  an administrator's: administration stays on the server's machine. `--personal-data` lets it see
-  personal data unmasked.
+  an administrator's: administration stays on the server's machine. `--personal-data` grants it
+  personal data unmasked: the grant is stored and carried with the token's caller, but no command
+  uses it yet; `fcon query` (issue 83) will.
 - It lasts 90 days unless told, at most 365. `revoke` stops it at once. Making and revoking are
   in the audit log; the token's actions are recorded as `token:<id>`.
 - A token lives in one server's database, so it works only in that environment. Its name is 1 to
