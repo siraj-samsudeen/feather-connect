@@ -6,6 +6,7 @@ process group of its own so a stop signal sent to the worker's group lets the cu
 
 import logging
 import secrets
+import threading
 import time
 from pathlib import Path
 
@@ -100,3 +101,43 @@ def test_a_host_whose_package_fails_to_load_ends_as_not_started(tmp_path: Path):
     host.close()
 
     assert host.has_not_started()
+
+
+SPAWNING = """
+import subprocess
+import sys
+import time
+
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+
+class Spawning(MemorySource):
+    # A source that starts a child process holding the host's answers open, then hangs.
+
+    def read(self, ctx, pos, partition=None):
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdout=1)
+        while True:
+            time.sleep(1)
+        yield from ()
+
+
+orders = fc.Dataset("orders", source=Spawning([], key="id"), key="id", change=fc.Full())
+flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+"""
+
+
+def test_a_killed_host_whose_package_started_a_child_has_no_more_answers(tmp_path: Path):
+    host = start_host(hosted_code(tmp_path, SPAWNING))
+    host.send(Read(dataset="orders", slice_values={}, position=None, block_size=5_000))
+    time.sleep(2)  # the child has started
+    ended: list[BaseException] = []
+
+    host.kill()
+    receiving = threading.Thread(target=lambda: ended.append(pytest.raises(EOFError, host.receive).value))
+    receiving.start()
+    receiving.join(5)
+
+    assert not receiving.is_alive()
+    assert len(ended) == 1
+    host.close()
