@@ -134,9 +134,13 @@ def new_tenant(store: Store) -> Callable[[], Context]:
     """A maker of new tenants, each with a context of its own, for cross-tenant tests."""
 
     def make() -> Context:
-        """Inserts a new `test-<6 hex>` tenant through the store and gives its context."""
+        """Inserts a new `test-<16 hex>` tenant through the store and gives its context.
+
+        Sixteen hex characters, because one test run makes thousands of tenants in the same database: with six,
+        two of them clashed about one run in four.
+        """
         context = Context(
-            tenant_id=f"test-{secrets.token_hex(3)}", actor="system:test", request_id=f"test-{uuid.uuid4().hex[:8]}"
+            tenant_id=f"test-{secrets.token_hex(8)}", actor="system:test", request_id=f"test-{uuid.uuid4().hex[:8]}"
         )
         with store.transaction(context) as tx:
             tx.insert(TENANT, {"kind": "production"})
