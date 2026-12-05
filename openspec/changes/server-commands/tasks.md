@@ -1,26 +1,26 @@
 ## 1. First-time setup — `acceptance-tests/` exists; only what this change adds
 
-- [ ] 1.1 A page object for an environment: starts the server of the scenario's own (its database, `FCON_ENVIRONMENT`, `FCON_PROTECTED`), runs `fcon tokens add|revoke` on it, sets `FCON_ENV_<NAME>_URL` and `_TOKEN` for the user's commands, runs the server commands with `--json` and keeps exit code, output and JSON, reads the audit log; the texts the steps rely on live in it
-- [ ] 1.2 Helpers for the scenarios' data: a flow whose last run failed in its read task, and one whose delivery to "crm" failed (through the engine's functions, as the scheduler doesn't exist yet), an earlier version of a package recorded with an operator's setting value
+- [x] 1.1 A page object for an environment: starts the server of the scenario's own (its database, `FCON_ENVIRONMENT`, `FCON_PROTECTED`), runs `fcon tokens add|revoke` on it, sets `FCON_ENV_<NAME>_URL` and `_TOKEN` for the user's commands, runs the server commands with `--json` and keeps exit code, output and JSON, reads the audit log; the texts the steps rely on live in it
+- [x] 1.2 Helpers for the scenarios' data: a flow whose last run failed in its read task, and one whose delivery to "crm" failed (through the engine's functions, as the scheduler doesn't exist yet), an earlier version of a package recorded with an operator's setting value
 - [x] 1.3 The migration that only adds `fcon.api_token` (design decision 1), arriving with the first test that needs it
 
 ## 2. Step definitions — one task per pending step group; each = fails for the right reason → implement → passes → commit
 
 ### Tokens
 
-- [ ] 2.1 server-commands: an administrator has made the token "ci" with the developer role on "staging"; When the user asks for the status of "staging" with that token; Then the answer names the environment "staging" (and a program reads it, with its exit code) — red → green → commit
-- [ ] 2.2 server-commands: the administrator has revoked the token "ci"; made it to last 1 day, 2 days ago; Then the command fails, saying the token is not valid …; to ask an administrator …; the audit log records the revocation — red → green → commit
-- [ ] 2.3 server-commands: the environment "staging" is set to a plain http address on another machine; Then … the address must start with https; the server receives nothing — red → green → commit
+- [x] 2.1 server-commands: an administrator has made the token "ci" with the developer role on "staging"; When the user asks for the status of "staging" with that token; Then the answer names the environment "staging" (and a program reads it, with its exit code) — red → green → commit
+- [x] 2.2 server-commands: the administrator has revoked the token "ci"; made it to last 1 day, 2 days ago; Then the command fails, saying the token is not valid …; to ask an administrator …; the audit log records the revocation — red → green → commit
+- [x] 2.3 server-commands: the environment "staging" is set to a plain http address on another machine; Then … the address must start with https; the server receives nothing — red → green → commit
 
 ### Status, runs and retry
 
-- [ ] 2.4 server-commands: the flow "shop-flows.orders-sync" on "staging" whose last run failed (in its read task); Then the status shows it failed; the runs list shows the failed run first, with its failed read task — red → green → commit
-- [ ] 2.5 server-commands: whose delivery to "crm" failed; the user has an operator's (viewer's) token; When the user retries the failed delivery; Then the delivery is queued to run again; or fails, saying retrying needs an operator, and the audit log records the refusal — red → green → commit
-- [ ] 2.6 server-commands: the protected environment "production"; retries the failed delivery without a reason, or giving the reason …; Then it fails, saying "production" needs a reason …; or the audit log records the retry with the reason — red → green → commit
+- [x] 2.4 server-commands: the flow "shop-flows.orders-sync" on "staging" whose last run failed (in its read task); Then the status shows it failed; the runs list shows the failed run first, with its failed read task — red → green → commit
+- [x] 2.5 server-commands: whose delivery to "crm" failed; the user has an operator's (viewer's) token; When the user retries the failed delivery; Then the delivery is queued to run again; or fails, saying retrying needs an operator, and the audit log records the refusal — red → green → commit
+- [x] 2.6 server-commands: the protected environment "production"; retries the failed delivery without a reason, or giving the reason …; Then it fails, saying "production" needs a reason …; or the audit log records the retry with the reason — red → green → commit
 
 ### Checking against an environment
 
-- [ ] 2.7 server-commands: its connector needs the setting "region" …; an earlier version of "shop-flows" is on "staging", where an operator has set "region" to "eu"; Then the check passes with no finding; or fails, saying "region" has no value on "staging" — red → green → commit
+- [x] 2.7 server-commands: its connector needs the setting "region" …; an earlier version of "shop-flows" is on "staging", where an operator has set "region" to "eu"; Then the check passes with no finding; or fails, saying "region" has no value on "staging" — red → green → commit
 
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
