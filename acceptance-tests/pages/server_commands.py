@@ -207,10 +207,13 @@ class ServerCommands:
             stack.start_fcon(arguments, {DATABASE_SETTING: self.world.scenario_database})
         )
         result = Result(" ".join(arguments), code, out, err, timed_out)
-        shown = "\n".join(line for line in (out + err).splitlines() if not line.startswith(TOKEN_PREFIX))
+        shown = "\n".join(line for line in (out + err).splitlines() if TOKEN_PREFIX not in line)  # never a token
         self.world.screen.command("fcon " + result.command, shown, code)
         if not result.ended_well():
-            raise AssertionError("an administrator's command failed: %r" % result)
+            raise AssertionError(
+                "an administrator's command failed: fcon %s, exit %s, timed out %s:\n%s"
+                % (result.command, code, timed_out, shown)
+            )
         return out
 
     def add_token(self, name, role, expires_in_days=None):
@@ -436,11 +439,16 @@ class ServerCommands:
         state = self.task_state(self.failed_delivery)
         return None if state == QUEUED else "the deliver task is %s, not %s" % (state, QUEUED)
 
+    def _still_failed(self):
+        """Why the failed delivery is no longer failed, if it is not: a refused retry changes nothing."""
+        state = self.task_state(self.failed_delivery)
+        return None if state == FAILED else "the deliver task is %s after a refused retry, not %s" % (state, FAILED)
+
     def retry_refused_for_role(self):
-        return self._ended(REFUSED, RETRY_NEEDS)
+        return self._ended(REFUSED, RETRY_NEEDS) or self._still_failed()
 
     def refused_for_no_reason(self, environment):
-        return self._ended(REFUSED, NEEDS_A_REASON % environment)
+        return self._ended(REFUSED, NEEDS_A_REASON % environment) or self._still_failed()
 
     def check_fails_without_value(self, setting, environment):
         return self._ended(FAILING, NO_VALUE_ON % (setting, environment))
