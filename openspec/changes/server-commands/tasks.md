@@ -36,4 +36,4 @@
 - [x] 3.5 Status, runs, retry and check services (decisions 5 and 6): rights per action, reasons in protected environments, 409 on a changed task, a task that is not failed
 - [x] 3.8 Tokens belong to users (design decision 1): the migration adding the optional user column (indexed, referencing the user), `--user` on `fcon tokens add` (an unknown or disabled user refused) and the user in `fcon tokens list`, the lower of the two roles and both grants at each request, a disabled user's or user-less token refused as not valid; docs and ADR 0032
 - [x] 3.6 Docs: `docs/server-commands.md`, `docs/architecture.md`; ADR 0032, proposed; `fcon check --env` removes the `name-taken` finding (names are prefixed by package, R2.6)
-- [ ] 3.7 `openspec validate server-commands --type change --strict`, and every end-of-change check (ruff, pyright strict, vulture, deptry per package, pytest with 100% coverage, the acceptance suite)
+- [x] 3.7 `openspec validate server-commands --type change --strict`, and every end-of-change check (ruff, pyright strict, vulture, deptry per package, pytest with 100% coverage, the acceptance suite)
