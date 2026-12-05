@@ -56,9 +56,15 @@ class _Cancelled:
     """How a read ends whose cancel was asked for: after its current block, its host killed."""
 
 
-type _Ending = protocol.Done | protocol.Error | _Crashed | _OverTime | _Cancelled
+@dataclass(frozen=True)
+class _NotStarted:
+    """How a read ends whose host failed to start: its package's code could not be loaded (R2.18)."""
+
+
+type _Ending = protocol.Done | protocol.Error | _Crashed | _OverTime | _Cancelled | _NotStarted
 
 OVER_TIME = "over its time limit"
+NOT_STARTED = "its package failed to start"
 
 
 @dataclass(frozen=True)
@@ -190,6 +196,8 @@ def _answer(read: Read, host: Host, task: RunningTask) -> _Ending | None:
             return None
         if task.over_time.is_set():
             return _OverTime(moved=read.counts().records_read > 0)
+        if host.has_not_started():
+            return _NotStarted()
         log.warning("task %s: its package's host crashed: %s", task.claimed.id, err or "it ended")
         return _Crashed()
 
@@ -207,6 +215,8 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read | None, e
                 end_crashed(tx, task.claimed, task.settings)
             case _Cancelled():
                 finish_cancelled(tx, task.claimed)
+            case _NotStarted():  # never ran: no try spent, no crash counted
+                retry(tx, task.claimed, task.settings, PassingError(NOT_STARTED, spends_try=False))
             case _OverTime(moved=moved):
                 retry(tx, task.claimed, task.settings, PassingError(OVER_TIME, spends_try=not moved))
             case protocol.Error(error_class="passing"):
@@ -221,7 +231,8 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host) -> N
     A slice with a read open already is tried again later, as a passing error. A host that ends,
     or answers a line that is not a message, before its `done` or `error` has crashed: the read is
     cleaned up and the crash counted on the task (`end_crashed`). A host killed over the time
-    limit (`over_time`) is tried again; a read that was still reading spends no try. A host killed
+    limit (`over_time`) is tried again; a read that was still reading spends no try. A host that
+    failed to start (its package not loaded) is tried again, spending no try. A host killed
     because the task was `given_up` (its lease lost, `renewal.py`) writes nothing more. A cancel
     asked for ends the task cancelled after the current block, its read cleaned up. Raises
     `LeaseLostError` when a block finds the task's claim lost: that block is not written.
