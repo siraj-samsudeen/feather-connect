@@ -21,6 +21,7 @@ from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.protocol import (
     LONGEST_LINE,
     Message,
+    ProtocolError,
     Stop,
     decode_message,
     encode_message,
@@ -52,6 +53,7 @@ class Host:
         self._process = process
         self._stdin = stdin
         self._stdout = stdout
+        self.is_spent = False  # killed, ended, or broke the protocol: never given another task
 
     def send(self, message: Message) -> None:
         """Writes the message to the host's standard input."""
@@ -62,8 +64,13 @@ class Host:
         """The host's next answer; `ProtocolError` for a line that is not one, `EOFError` when the host has ended."""
         line = self._stdout.readline(LONGEST_LINE + 1)
         if not line:
+            self.is_spent = True
             raise EOFError
-        return decode_message(line)
+        try:
+            return decode_message(line)
+        except ProtocolError:
+            self.is_spent = True
+            raise
 
     def stop(self) -> None:
         """Asks the host to leave and waits for it; kills it if it does not leave in time."""
@@ -77,6 +84,7 @@ class Host:
 
     def kill(self) -> None:
         """Ends the host at once, whatever it is doing."""
+        self.is_spent = True
         self._process.kill()
         self._process.wait()
 
