@@ -372,3 +372,47 @@ def test_a_version_whose_host_fails_to_start_is_shown_failing_its_read_tried_aga
         assert wait_for(lambda: [each.states for each in listed(store, tenant)] == [{code.hosted: "failing"}])
 
     assert attempts_of(store, tenant, read) == ["retried: its package failed to start"]
+
+
+@dataclass(frozen=True)
+class Ran:
+    worker_id: UUID
+    run_id: UUID
+    claim_token: UUID
+
+
+_RAN = """
+    SELECT worker.id AS worker_id, task.run_id, attempt.claim_token
+    FROM fcon.task AS task
+    JOIN fcon.task_attempt AS attempt ON attempt.tenant_id = task.tenant_id AND attempt.task_id = task.id
+    CROSS JOIN fcon.worker AS worker
+    WHERE task.tenant_id = %(tenant_id)s AND attempt.tenant_id = %(tenant_id)s AND worker.tenant_id = %(tenant_id)s
+        AND task.id = %(id)s
+"""
+
+
+def test_the_workers_log_names_tenant_worker_task_run_and_version_never_the_claim_token(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode], caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.INFO, logger="fcon.worker")
+    code = record_package(DATASETS)
+    read = queue_read(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant, code):
+        assert wait_for(lambda: task_state(store, tenant, read) == "done")
+
+    with store.transaction(tenant) as tx:
+        ran = tx.fetch_one(Ran, _RAN, {"id": read})
+    assert ran is not None
+    lines = [each.getMessage() for each in caplog.records if each.name == "fcon.worker"]
+    worker_names = f"tenant={tenant.tenant_id} worker={ran.worker_id}"
+    task_names = f"{worker_names} task={read} run={ran.run_id} package={code.hosted.package} version=1.0"
+    for event, names in [
+        ("worker started", worker_names),
+        ("task claimed", task_names),
+        ("host started", task_names),
+        ("task ended done", task_names),
+        ("worker stopped", worker_names),
+    ]:
+        assert any(line.startswith(event) and names in line for line in lines), (event, lines)
+    assert str(ran.claim_token) not in caplog.text
