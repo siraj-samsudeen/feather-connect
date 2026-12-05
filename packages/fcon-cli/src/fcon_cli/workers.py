@@ -12,12 +12,25 @@ from fcon_cli.services import cli_caller, open_store
 from fcon_cli.settings import DatabaseSettings
 from fcon_cli.table import print_table
 from fcon_server.worker.heartbeats import Hosted
-from fcon_server.worker.listing import WorkerListing, list_workers
+from fcon_server.worker.listing import ListedWorker, WorkerListing, list_workers
 
 
 def _hosted_json(hosted: tuple[Hosted, ...]) -> list[dict[str, str]]:
     """Package versions as the JSON answer gives them: {"package", "version"} each."""
     return [{"package": each.package, "version": each.version} for each in hosted]
+
+
+def _hosts_json(worker: ListedWorker) -> list[dict[str, str]]:
+    """A worker's hosts as the JSON answer gives them: {"package", "version", "state"} each."""
+    return [{"package": each.package, "version": each.version, "state": worker.states[each]} for each in worker.hosts]
+
+
+def _hosts_text(worker: ListedWorker) -> str:
+    """A worker's hosts for the table: "package version" each, with its state when it is not running."""
+    return ", ".join(
+        f"{each.package} {each.version}" + ("" if worker.states[each] == "running" else f" ({worker.states[each]})")
+        for each in worker.hosts
+    )
 
 
 def listing_json(listing: WorkerListing) -> dict[str, object]:
@@ -26,7 +39,7 @@ def listing_json(listing: WorkerListing) -> dict[str, object]:
         {
             "id": str(worker.id),
             "code_version": worker.code_version,
-            "hosts": _hosted_json(worker.hosts),
+            "hosts": _hosts_json(worker),
             "last_heard_from": worker.last_heard_at.isoformat(),
             "gone": worker.is_gone,
         }
@@ -47,7 +60,7 @@ def _print_workers(listing: WorkerListing, out: TextIO) -> None:
         (
             str(worker.id),
             worker.code_version,
-            ", ".join(f"{each.package} {each.version}" for each in worker.hosts),
+            _hosts_text(worker),
             worker.last_heard_at.isoformat(timespec="seconds"),
             "gone" if worker.is_gone else "running",
         )
