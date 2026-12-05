@@ -209,3 +209,34 @@ def test_an_answer_over_5_mb_is_unexpected(fake: FakeServer, status: int):
     fake.status, fake.body = status, json.dumps({"error": error}).encode()
 
     assert refused(at(fake.server_port))[0] == "unexpected-answer"
+
+
+def test_control_characters_in_the_servers_text_are_dropped(fake: FakeServer):
+    fake.body = json.dumps({"flows": [{"name": "shop\x1b[2J.orders\r\x07\u009b-sync"}]}).encode()
+
+    assert call(at(fake.server_port), "GET", "/api/v1/status") == {"flows": [{"name": "shop[2J.orders-sync"}]}
+
+
+def test_a_newline_in_the_servers_text_is_kept(fake: FakeServer):
+    fake.body = json.dumps({"message": "first line\nsecond line"}).encode()
+
+    assert call(at(fake.server_port), "GET", "/api/v1/status") == {"message": "first line\nsecond line"}
+
+
+def test_control_characters_in_the_servers_refusal_are_dropped(fake: FakeServer):
+    error = {"code": "not-allowed\x1b[0m", "message": "only an operator\x1b]0;title\x07 may", "fix": "Ask.\x9b"}
+    fake.status, fake.body = 403, json.dumps({"error": error}).encode()
+
+    assert refused(at(fake.server_port)) == ("not-allowed[0m", "only an operator]0;title may", "Ask.")
+
+
+def test_an_answer_nested_too_deep_to_read_is_unexpected(fake: FakeServer):
+    fake.body = b"[" * 200_000 + b"]" * 200_000
+
+    assert refused(at(fake.server_port))[0] == "unexpected-answer"
+
+
+def test_the_servers_text_is_cleaned_at_any_depth(fake: FakeServer):
+    fake.body = b'{"a": ' + b"[" * 2_000 + b'"x\\u001b"' + b"]" * 2_000 + b"}"
+
+    assert "\x1b" not in json.dumps(call(at(fake.server_port), "GET", "/"), ensure_ascii=False)

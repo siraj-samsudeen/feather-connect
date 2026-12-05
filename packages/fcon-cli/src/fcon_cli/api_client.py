@@ -4,14 +4,16 @@ The standard library's `urllib`, the environment's token as `Authorization: Bear
 redirect followed: a redirect would carry the token to another address, so it is refused. A call
 to this machine goes through no proxy. The wait is limited per socket operation: connecting, and
 each read of the answer, waits at most `WAIT_S` seconds, so a slow trickle can take longer. An
-answer over `LARGEST_ANSWER` bytes is not the API's. Every way a call fails (a token refused, a
-refusal of the server, an answer not of the API's form, a server out of reach or silent) is a
+answer over `LARGEST_ANSWER` bytes is not the API's. Control characters are dropped from the
+answer's texts, so a server's words cannot steer the terminal they are printed on. Every way a
+call fails (a token refused, a refusal of the server, an answer not of the API's form, a server out of reach or silent) is a
 `UsedWronglyError`: a finding a person can act on, never a traceback. The token is never in a
 finding, nor is an exception's text, which could quote it.
 """
 
 import http.client
 import json
+import re
 import urllib.error
 import urllib.request
 from typing import IO, Any, cast
@@ -21,6 +23,7 @@ from fcon_cli.environments import THIS_MACHINE, Environment
 from fcon_cli.project.findings import UsedWronglyError
 
 WAIT_S = 60.0  # seconds: the longest a command waits on the server, for each read (design decision 4)
+CONTROL = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f]")  # C0, DEL and C1, which a terminal obeys; a newline stays
 LARGEST_ANSWER = 5_000_000  # bytes: an answer longer is not the API's, and is not read on
 
 
@@ -80,15 +83,41 @@ def _body(answer: IO[bytes]) -> bytes | None:
     return body
 
 
+def _printable(text: object) -> object:
+    """`text` without control characters when it is a text; any other value as it is."""
+    return CONTROL.sub("", text) if isinstance(text, str) else text
+
+
+def _clean(data: dict[str, object]) -> dict[str, object]:
+    """`data` with control characters dropped from every text in it, keys too, at any depth.
+
+    A stack, not recursion: an answer nested deeper than Python recurses is still cleaned.
+    """
+    pending: list[object] = [data]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            mapping = cast(dict[object, object], item)
+            cleaned = {_printable(key): _printable(value) for key, value in mapping.items()}
+            mapping.clear()
+            mapping.update(cleaned)
+            pending.extend(mapping.values())
+        elif isinstance(item, list):
+            listed = cast(list[object], item)
+            listed[:] = [_printable(value) for value in listed]
+            pending.extend(listed)
+    return data
+
+
 def _object(body: bytes | None) -> dict[str, object] | None:
-    """The body as a JSON object, or None when it is not one, or there is none."""
+    """The body as a JSON object, its texts cleaned; None when it is not one, or there is none."""
     if body is None:
         return None
     try:
         data: object = json.loads(body)
-    except ValueError:
+    except ValueError, RecursionError:  # RecursionError: nested deeper than the parser's stack
         return None
-    return cast(dict[str, object], data) if isinstance(data, dict) else None
+    return _clean(cast(dict[str, object], data)) if isinstance(data, dict) else None
 
 
 def _refusal(environment: Environment, err: urllib.error.HTTPError) -> UsedWronglyError:
