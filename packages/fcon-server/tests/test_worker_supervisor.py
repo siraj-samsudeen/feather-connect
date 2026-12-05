@@ -4,6 +4,7 @@ Each test runs the supervisor on a thread of its own, with a heartbeat every 50 
 to stop through the event a stop signal sets.
 """
 
+import logging
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -228,3 +229,34 @@ def test_a_worker_running_its_tasks_at_once_claims_no_more(
         time.sleep(0.5)  # the first read is still at its blocks, a second apart
         assert states() == ["claimed", "queued"]
         assert wait_for(lambda: states() == ["done", "done"])
+
+
+def test_a_claim_that_fails_is_tried_again(
+    store_source: ConnectionSource, tenant: Context, caplog: pytest.LogCaptureFixture
+):
+    flaky = Flaky(store_source)
+    caplog.set_level(logging.WARNING, logger="fcon.worker")
+
+    with worker_running(Store(flaky, SystemClock(), new_id), tenant, ORDERS_1):
+        flaky.failures = 3  # the heartbeat, every 50 ms, may take some of them
+        assert wait_for(lambda: "a claim failed, tried again" in caplog.text)
+        assert wait_for(lambda: flaky.failures == 0)  # the database is back before the worker stops
+
+
+def test_a_task_whose_claim_is_lost_mid_read_is_given_up_without_a_write(
+    store: Store,
+    tenant: Context,
+    record_package: Callable[[str], HostedCode],
+    force_task: Callable[..., None],
+    caplog: pytest.LogCaptureFixture,
+):
+    code = record_package(DATASETS)
+    read = queue_read(store, tenant, code.hosted.package, "slow")
+    caplog.set_level(logging.WARNING, logger="fcon.worker")
+
+    with worker_running(store, tenant, code):
+        assert wait_for(lambda: task_state(store, tenant, read) == "claimed")
+        force_task(tenant, read, claim_token=new_id())  # another worker claimed it since
+        assert wait_for(lambda: f"task {read}: given up" in caplog.text)
+
+    assert task_state(store, tenant, read) == "claimed"
