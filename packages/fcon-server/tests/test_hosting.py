@@ -675,7 +675,10 @@ class TestAHostThatBreaksTheRules:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         monkeypatch.setattr(session, "LOGGED_LINES", 2)
-        line = ({"type": "log", "level": "WARNING", "logger": "shop", "message": "again"}, b"")
+        line: tuple[dict[str, object], bytes] = (
+            {"type": "log", "level": "WARNING", "logger": "shop", "message": "again"},
+            b"",
+        )
         host = ScriptedHost(line, line, line, line, END)
 
         with caplog.at_level(logging.INFO, logger="fcon.hosting"):

@@ -112,10 +112,18 @@ class HostProcess:
             _log.warning("package host %d said: %s", self._process.pid, text)
 
     def stop(self, why: StopReason) -> None:
-        """Kills the host and remembers why, so its end is classed as the supervisor's doing or the task's."""
-        self.stopped_for = why
+        """Kills the host and remembers why, so its end is classed as the supervisor's doing or the task's.
+
+        The first reason stands: a second stop (a lost lease racing the time limit) changes nothing.
+        """
+        if self.stopped_for is None:
+            self.stopped_for = why
         self._process.kill()
         self._process.wait()
+
+    def is_running(self) -> bool:
+        """Whether the host's process is still running."""
+        return self._process.poll() is None
 
     def ended(self, timeout_s: float = 10.0) -> Crash:
         """Waits for the host to end, then classes its end.

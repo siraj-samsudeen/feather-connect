@@ -199,7 +199,7 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host, code
         read = start_read(store, context, _dataset(partition), [cast(Values, partition.values)] if complete else None)
     except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
         with store.transaction(context) as tx:
-            retry(tx, task.claimed, task.settings, PassingError(str(err)))
+            retry(tx, task.claimed, task.settings, PassingError(str(err), spends_try=False))  # waiting is no failure
         return
     try:
         ending = session.run_read(

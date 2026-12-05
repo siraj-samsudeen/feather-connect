@@ -281,6 +281,13 @@ def test_a_read_of_a_slice_being_read_already_is_tried_again_later(
     assert ended == Ended("queued", None)
     assert attempt.outcome == "retried"
     assert attempt.error_message is not None and "is being read already" in attempt.error_message
+    with store.transaction(tenant) as tx:
+        tries = tx.fetch_one(
+            Tries,
+            "SELECT state, tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": second.id},
+        )
+    assert tries == Tries("queued", 0)  # waiting for the other read spends no try
 
 
 def test_a_read_whose_host_crashes_a_third_time_fails(
@@ -310,7 +317,9 @@ def test_a_read_stopped_over_its_time_limit_is_tried_again_spending_a_try_only_w
 ):
     claimed = claimed_read(store, tenant, recorded.hosted.package, dataset)
     task = RunningTask(claimed, default_settings())
-    timer = threading.Timer(1.0, lambda: host.stop("time_limit"))  # as the supervisor stops it
+    timer = threading.Timer(
+        3.0, lambda: host.stop("time_limit")
+    )  # time for a cold host to write a block  # as the supervisor stops it
     timer.start()
 
     run_read(store, tenant, task, host, recorded)

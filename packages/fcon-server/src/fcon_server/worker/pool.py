@@ -32,14 +32,24 @@ class HostPool:
 
     def take(self, tenant_id: str, hosted: Hosted) -> Host:
         """A host of the version for one task of the tenant: an idle one of theirs when there is one, else a new one."""
+        ended: list[Host] = []
         with self._lock:
             self._busy += 1
-            if self._idle.get((tenant_id, hosted)):
-                return self._idle[tenant_id, hosted].pop()
+            idle = self._idle.get((tenant_id, hosted), [])
+            while idle:
+                host = idle.pop()
+                if host.process.is_running():
+                    return host
+                ended.append(host)  # it died between tasks: no task's crash
             to_stop = self._room_for_one()
-        if to_stop is not None:
-            to_stop.close()
-        return start_host(self._code_of[hosted])
+        for each in ended if to_stop is None else [*ended, to_stop]:
+            each.close()
+        try:
+            return start_host(self._code_of[hosted])
+        except BaseException:
+            with self._lock:
+                self._busy -= 1
+            raise
 
     def _room_for_one(self) -> Host | None:
         """An idle host taken out to make room for a new one when the pool is full; None when there is room.
@@ -49,7 +59,7 @@ class HostPool:
         idle_count = sum(len(idle) for idle in self._idle.values())
         if self._busy + idle_count <= self._size:
             return None
-        return next(idle.pop() for idle in self._idle.values() if idle)
+        return next((idle.pop() for idle in self._idle.values() if idle), None)
 
     def give_back(self, tenant_id: str, hosted: Hosted, host: Host) -> None:
         """Takes the host back once its task has ended: idle for the tenant's next task of its version, or ended if spent."""

@@ -69,19 +69,22 @@ def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostP
     """
     task_context = replace(context, tenant_id=claimed.tenant_id)
     hosted = Hosted(package_of(store, task_context, claimed), claimed.package_version)
-    host = hosts.take(claimed.tenant_id, hosted)
-    renewal = Renewal(store, task_context, claimed, settings.engine, lambda: host.stop("lease_lost"))
-    task = RunningTask(claimed, settings.engine, renewal.given_up)
-    time_limit = threading.Timer(settings.read_time_limit_s, lambda: host.stop("time_limit"))
-    renewal.start()
-    time_limit.start()
+    host = hosts.take(claimed.tenant_id, hosted)  # gives its slot back itself when a host fails to start
     try:
-        run_read(store, task_context, task, host, hosts.code(hosted))
-    except StoreError as err:
-        log.warning("task %s: given up: %s", claimed.id, err)
+        renewal = Renewal(store, task_context, claimed, settings.engine, lambda: host.stop("lease_lost"))
+        task = RunningTask(claimed, settings.engine, renewal.given_up)
+        time_limit = threading.Timer(settings.read_time_limit_s, lambda: host.stop("time_limit"))
+        renewal.start()
+        time_limit.start()
+        try:
+            run_read(store, task_context, task, host, hosts.code(hosted))
+        except StoreError as err:
+            log.warning("task %s: given up: %s", claimed.id, err)
+        finally:
+            time_limit.cancel()
+            time_limit.join()  # a stop already under way ends before the host goes back
+            renewal.finish()
     finally:
-        time_limit.cancel()
-        renewal.finish()
         hosts.give_back(claimed.tenant_id, hosted, host)
 
 
@@ -116,9 +119,10 @@ def run_worker(
     Once stopped, its row says so, and the list of workers leaves it out.
     """
     worker_id = start_worker(store, context, CODE_VERSION, tuple(each.hosted for each in code))
+    beating = threading.Event()  # set once the running tasks have ended: a stopping worker beats until then
     heartbeat = threading.Thread(
         target=_beat_until,
-        args=(store, context, worker_id, stop, settings.beat_every_s),
+        args=(store, context, worker_id, beating, settings.beat_every_s),
         name="fcon-heartbeat",
         daemon=True,
     )
@@ -140,6 +144,7 @@ def run_worker(
         running.append(task)
     for each in running:
         each.join()
+    beating.set()
     hosts.stop_all()
     heartbeat.join()
     stop_worker(store, context, worker_id)

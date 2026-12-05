@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from fcon_server.worker import pool as pool_module
 from fcon_server.worker.heartbeats import Hosted
 from fcon_server.worker.hosts import HostedCode
 from fcon_server.worker.pool import HostPool
@@ -90,6 +91,38 @@ def test_idle_hosts_stop_with_the_worker(code_of: dict[Hosted, HostedCode]):
     host = pool.take(TENANT_A, ORDERS_1)
     pool.give_back(TENANT_A, ORDERS_1, host)
 
+    pool.stop_all()
+
+    assert host.is_spent
+
+
+def test_an_idle_host_that_died_between_tasks_is_not_taken(code_of: dict[Hosted, HostedCode]):
+    pool = HostPool(code_of, size=2)
+    died = pool.take(TENANT_A, ORDERS_1)
+    pool.give_back(TENANT_A, ORDERS_1, died)
+    died.process.stop("worker_stopping")  # as an out-of-memory kill would, from outside
+
+    taken = pool.take(TENANT_A, ORDERS_1)
+    pool.give_back(TENANT_A, ORDERS_1, taken)
+    pool.stop_all()
+
+    assert taken is not died
+
+
+def test_a_host_that_fails_to_start_gives_its_slot_back(
+    code_of: dict[Hosted, HostedCode], monkeypatch: pytest.MonkeyPatch
+):
+    pool = HostPool(code_of, size=1)
+
+    def refuse(_code: HostedCode) -> None:
+        raise OSError("too many open files")
+
+    monkeypatch.setattr(pool_module, "start_host", refuse)
+    with pytest.raises(OSError):
+        pool.take(TENANT_A, ORDERS_1)
+    monkeypatch.undo()
+    host = pool.take(TENANT_A, ORDERS_2)
+    pool.give_back(TENANT_A, ORDERS_2, host)
     pool.stop_all()
 
     assert host.is_spent
