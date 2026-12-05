@@ -307,9 +307,7 @@ class Workers:
                 command, cwd=str(self._scenario_folder()), env=env, input=stdin_text, capture_output=True,
                 text=True, encoding="utf-8", timeout=stack.COMMAND_TIMEOUT_S)  # fmt: skip
         except subprocess.TimeoutExpired as err:  # say where it hung: the script dumps its stack (faulthandler)
-            raise AssertionError("%s timed out; its output:
-%s
-%s" % (script, err.stdout, err.stderr)) from err
+            raise AssertionError(f"{script} timed out; its output:\n{err.stdout}\n{err.stderr}") from err
 
     def _definitions(self, package, version):
         """The package version's definitions, written by the flow library from its code."""
