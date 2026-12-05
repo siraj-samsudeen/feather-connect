@@ -9,7 +9,7 @@ starts with no other tenant's task queued (`empty_queue`).
 import logging
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from uuid import UUID
 
 import pytest
@@ -353,3 +353,28 @@ def test_a_read_whose_cancel_is_asked_for_ends_cancelled_after_its_current_block
     assert attempts == [Attempt("cancelled", None)]
     assert stored_ids(store, tenant, recorded.hosted.package, "moving") == []
     assert host.is_spent
+
+
+@dataclass(frozen=True)
+class Spent:
+    tries_spent: int
+    host_crash_count: int
+
+
+_SPENT = "SELECT tries_spent, host_crash_count FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+def test_a_read_whose_host_did_not_start_is_tried_again_without_a_try_or_a_crash(
+    store: Store, tenant: Context, recorded: HostedCode
+):
+    claimed = claimed_read(store, tenant, recorded.hosted.package)
+    not_starting = start_host(replace(recorded, module=f"{recorded.module}_missing"))
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), not_starting)
+    not_starting.close()
+
+    with store.transaction(tenant) as tx:
+        attempts = tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+        spent = tx.fetch_one(Spent, _SPENT, {"id": claimed.id})
+    assert attempts == [Attempt("retried", "its package failed to start")]
+    assert spent == Spent(0, 0)
