@@ -71,7 +71,7 @@ def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostP
     hosted = Hosted(package_of(store, task_context, claimed), claimed.package_version)
     host = hosts.take(hosted)
     renewal = Renewal(store, task_context, claimed, settings.engine, host.kill)
-    task = RunningTask(claimed, settings.engine, renewal.given_up)
+    task = RunningTask(claimed, settings.engine, renewal.given_up, cancel_asked=renewal.cancel_asked)
     time_limit = threading.Timer(settings.read_time_limit_s, lambda: (task.over_time.set(), host.kill()))
     renewal.start()
     time_limit.start()

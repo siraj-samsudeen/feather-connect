@@ -5,7 +5,8 @@ keeping the time of the last good renewal by `time.monotonic()`, which no change
 clock moves. A renewal that fails is tried again at the next tick. Once the last good one is older
 than the lease less one renewal (20 s of a 30 s lease), or at once when the claim is someone
 else's, the task is given up: `given_up` is set and `give_up` called (the supervisor kills the
-host), and nothing more is written for it; the sweeper returns the task to the queue.
+host), and nothing more is written for it; the sweeper returns the task to the queue. A renewal
+that gives back the task's cancel flag sets `cancel_asked`: the read ends after its current block.
 """
 
 import logging
@@ -37,6 +38,7 @@ class Renewal:
         self._give_up = give_up
         self._finished = threading.Event()
         self.given_up = threading.Event()
+        self.cancel_asked = threading.Event()
         self._thread = threading.Thread(target=self._renew, name=f"fcon-renew-{claimed.id}", daemon=True)
 
     def start(self) -> None:
@@ -63,7 +65,8 @@ class Renewal:
         while not self._finished.wait(self._settings.renew_every.total_seconds()):
             try:
                 with self._store.transaction(self._context) as tx:
-                    renew(tx, self._claimed, self._settings)
+                    if renew(tx, self._claimed, self._settings):
+                        self.cancel_asked.set()
                 last_good = time.monotonic()
             except LeaseLostError:
                 return False
