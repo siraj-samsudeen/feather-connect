@@ -3,9 +3,9 @@
 It adds the worker's row and starts the heartbeat on a thread of its own. Until the stop event a
 stop signal sets, its main thread claims the read tasks of the package versions it hosts (design
 decision 5), across tenants, while it runs fewer than its tasks at once, and runs each on a
-thread of its own: a host of the task's version started for it, its lease renewed
-(`renewal.py`), its read written (`reads.py`). Once stopped, it lets the tasks it is running
-end, and marks its row stopped.
+thread of its own: a host of the task's version taken from the worker's pool (`pool.py`), its
+lease renewed (`renewal.py`), its read written (`reads.py`). Once stopped, it lets the tasks it
+is running end, stops its hosts, and marks its row stopped.
 """
 
 import logging
@@ -21,7 +21,8 @@ from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
 from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
-from fcon_server.worker.hosts import HostedCode, start_host
+from fcon_server.worker.hosts import HostedCode
+from fcon_server.worker.pool import HostPool
 from fcon_server.worker.reads import RunningTask, package_of, run_read
 from fcon_server.worker.renewal import Renewal
 
@@ -57,16 +58,15 @@ def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading
             log.warning("worker %s: a heartbeat failed, tried again in %.0f s: %s", worker_id, beat_every_s, err)
 
 
-def _run_task(
-    store: Store, context: Context, claimed: ClaimedTask, code_of: Mapping[Hosted, HostedCode], settings: Settings
-) -> None:
-    """A task thread's work: runs the claimed read with a host of its version, its lease renewed, to its end.
+def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: Settings) -> None:
+    """A task thread's work: runs the claimed read with a host of its version from the pool, its lease renewed.
 
     A lost lease (a renewal or a block finding the claim someone else's) gives the task up: its
     host is killed and nothing more is written; the sweeper returns it.
     """
     task_context = replace(context, tenant_id=claimed.tenant_id)
-    host = start_host(code_of[Hosted(package_of(store, task_context, claimed), claimed.package_version)])
+    hosted = Hosted(package_of(store, task_context, claimed), claimed.package_version)
+    host = hosts.take(hosted)
     renewal = Renewal(store, task_context, claimed, settings, host.kill)
     renewal.start()
     try:
@@ -75,7 +75,7 @@ def _run_task(
         log.warning("task %s: given up: %s", claimed.id, err)
     finally:
         renewal.finish()
-        host.stop()
+        hosts.give_back(hosted, host)
 
 
 def _claimed(
@@ -111,6 +111,7 @@ def run_worker(
     )
     heartbeat.start()
     code_of = {each.hosted: each for each in code}
+    hosts = HostPool(code_of, settings.tasks_at_once)
     running: list[threading.Thread] = []
     while not stop.is_set():
         running = [each for each in running if each.is_alive()]
@@ -120,11 +121,12 @@ def run_worker(
             stop.wait(STOP_CHECK_S)
             continue
         task = threading.Thread(
-            target=_run_task, args=(store, context, claimed, code_of, settings.engine), name=f"fcon-task-{claimed.id}"
+            target=_run_task, args=(store, context, claimed, hosts, settings.engine), name=f"fcon-task-{claimed.id}"
         )
         task.start()
         running.append(task)
     for each in running:
         each.join()
+    hosts.stop_all()
     heartbeat.join()
     stop_worker(store, context, worker_id)
