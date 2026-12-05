@@ -208,6 +208,19 @@ def _module(package):
     return package.replace("-", "_")
 
 
+def _workspace_fcon():
+    """The workspace's own `fcon` executable, synced by the run's `uv run` boot.
+
+    A worker is started with it directly, not through `uv run`: on Windows `uv run` ends at
+    a stop signal while the worker under it goes on, and the scenario follows the worker.
+    """
+    scripts = stack.REPO_ROOT / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+    fcon = scripts / ("fcon.exe" if sys.platform == "win32" else "fcon")
+    if not fcon.exists():
+        raise AssertionError("no %s: run `uv sync` in the repository first" % fcon)
+    return fcon
+
+
 def package_of(dataset):
     """The test package that declares the dataset."""
     return next(package for package, datasets in DATASETS_OF.items() if dataset in datasets)
@@ -347,7 +360,7 @@ class Workers:
         arguments = [WORKER]
         for package_version in package_versions:
             arguments += [PACKAGE_FLAG, str(self.folders[package_version])]
-        command = [shutil.which("uv") or "uv", "run", "--project", str(stack.REPO_ROOT), "fcon", *arguments]
+        command = [str(_workspace_fcon()), *arguments]
         own_group = (
             {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
             if sys.platform == "win32"
