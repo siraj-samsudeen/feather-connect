@@ -82,8 +82,16 @@ and ends the attempt as a retry, with a passing error "over its time limit"; a r
 its cursor doesn't spend a try (#42 round 1 level 2). A renewal that returns the cancel flag
 ends the task as cancelled after the current block. psycopg stays synchronous (convention 7).
 
+A package version's hosts are a pool of single-task hosts. A host serves one task at a time (the
+protocol carries no task id, so a crash is always one task's); when the task ends, its host goes
+back to the idle hosts of its version, and the next task of that version takes a warm host
+rather than paying seconds to start one (#42 point 6). A worker has at most its "tasks at once"
+hosts; an idle host of another version is stopped to make room. A host that crashed, was killed
+or broke the protocol is never reused. Idle hosts stop with the worker.
+
 Rejected: asyncio (the store and engine are synchronous; two styles in one process); a process
-per task (#42 point 6 rejects it).
+per task (#42 point 6 rejects it); one host running several tasks at once (the protocol would
+need a task id on every line, and a crash could not be laid on one task).
 
 ### 4. Host crashes are counted on the task row
 
