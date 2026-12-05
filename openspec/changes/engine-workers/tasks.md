@@ -1,6 +1,6 @@
 ## 1. First-time setup — `acceptance-tests/` exists; only what this change adds
 
-- [ ] 1.1 A page object for workers: makes a package folder of the scenario's own from a small test package (a dataset whose source holds a given number of records, and switches to hang, crash, run slowly or report what environment it sees), records it in the catalog, starts `fcon worker --package <dir>` as a background process with a short time limit for the scenario, stops it (a stop signal) or kills it, runs `fcon workers --json`, creates a run with a read task of the dataset on a given version (through a test helper on the store, as the scheduler doesn't exist yet), and reads a task's state, counts and last error; the texts the steps rely on live in it
+- [x] 1.1 A page object for workers: makes a package folder of the scenario's own from a small test package (a dataset whose source holds a given number of records, and switches to hang, crash, run slowly or report what environment it sees), records it in the catalog, starts `fcon worker --package <dir>` as a background process with a short time limit for the scenario, stops it (a stop signal) or kills it, runs `fcon workers --json`, creates a run with a read task of the dataset on a given version (through a test helper on the store, as the scheduler doesn't exist yet), and reads a task's state, counts and last error; the texts the steps rely on live in it
 - [x] 1.2 The migration that only adds `fcon.worker` and the task's `host_crash_count` and read-count columns (design decisions 4, 6 and 7), arriving with the first test that needs it
 
 ## 2. Step definitions — one task per pending step group; each = fails for the right reason → implement → passes → commit
@@ -29,7 +29,7 @@
 ### Stopping
 
 - [x] 2.10 running-work: Given a worker is part way through a slow read; another read is waiting; When the operator asks the worker to stop; Then the read it was doing ends done; the waiting read is still waiting; the worker is no longer listed — red → green → commit
-- [ ] 2.11 deployment: When the operator starts the standard setup on one machine; Then the list of workers shows one worker, last heard from moments ago (a `worker` service in `deploy/compose.yaml`) — red → green → commit
+- [x] 2.11 deployment: When the operator starts the standard setup on one machine; Then the list of workers shows one worker, last heard from moments ago (a `worker` service in `deploy/compose.yaml`) — red → green → commit
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
@@ -42,4 +42,4 @@
 - [x] 3.7 Fenced read blocks (decision 7): `Read.add_block`'s fence, a zombie's block rolled back (two connections), the read's counts on the task in `finish`'s transaction
 - [x] 3.8 Logs under `fcon.worker` naming tenant, worker, task, run and package version, never a token (tested)
 - [x] 3.9 Docs: `docs/architecture.md` (workers and hosts), `docs/deploy.md` (the worker service; no secret key in a readable file), `docs/runbook.md` (a worker gone, a version no worker hosts, a host failing); no ADR of its own (design decision 1)
-- [ ] 3.10 `openspec validate engine-workers --type change --strict` before archive
+- [x] 3.10 `openspec validate engine-workers --type change --strict` before archive: no errors; `--strict` only flags the fenced Gherkin scenarios as missing WHEN/THEN bullets, as it does for all 11 main specs (spec-as-source)
