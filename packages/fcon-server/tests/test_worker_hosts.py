@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from fcon_server.worker.heartbeats import Hosted
-from fcon_server.worker.hosts import HostedCode, start_host
+from fcon_server.worker.hosts import HostedCode, kill_group_command, start_host
 from fcon_server.worker.protocol import Block, Done, ProtocolError, Read
 
 DATASETS = """
@@ -141,3 +141,11 @@ def test_a_killed_host_whose_package_started_a_child_has_no_more_answers(tmp_pat
     assert not receiving.is_alive()
     assert len(ended) == 1
     host.close()
+
+
+@pytest.mark.parametrize(
+    ("is_windows", "command"),
+    [(True, ["taskkill", "/F", "/T", "/PID", "4321"]), (False, ["kill", "-KILL", "-4321"])],
+)
+def test_a_hosts_group_is_killed_by_the_systems_own_command(is_windows: bool, command: list[str]):
+    assert kill_group_command(4321, is_windows=is_windows) == command
