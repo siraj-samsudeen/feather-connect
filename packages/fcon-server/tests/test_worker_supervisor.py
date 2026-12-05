@@ -57,6 +57,17 @@ orders = fc.Dataset("orders", source=MemorySource([{"id": 1}, {"id": 2}], key="i
 orders_flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
 slow = fc.Dataset("slow", source=Slow([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
 slow_flow = fc.Flow("slow-copy", slow, to=[MemoryDestination("slow-copy-destination")])
+class Hung(MemorySource):
+    # A source that never gives a block.
+
+    def read(self, ctx, pos, partition=None):
+        while True:
+            time.sleep(1)
+        yield from ()
+
+
+hung = fc.Dataset("hung", source=Hung([], key="id"), key="id", change=fc.Full())
+hung_flow = fc.Flow("hung-copy", hung, to=[MemoryDestination("hung-copy-destination")])
 slower = fc.Dataset("slower", source=Slow([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
 slower_flow = fc.Flow("slower-copy", slower, to=[MemoryDestination("slower-copy-destination")])
 """
@@ -300,3 +311,32 @@ def test_the_next_task_of_a_version_takes_its_warm_host(
 
     first_pid, second_pid = pids.read_text(encoding="utf-8").split()
     assert second_pid == first_pid
+
+
+def test_a_read_past_its_time_limit_is_stopped_to_be_tried_again(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    read = queue_read(store, tenant, code.hosted.package, "hung")
+
+    with worker_running(store, tenant, code, settings=replace(QUICK, read_time_limit_s=1.0)):
+        assert wait_for(lambda: task_state(store, tenant, read) == "queued" and attempts_of(store, tenant, read))
+
+    assert attempts_of(store, tenant, read) == ["retried: over its time limit"]
+
+
+@dataclass(frozen=True)
+class Attempt:
+    outcome: str
+    error_message: str | None
+
+
+def attempts_of(store: Store, tenant: Context, task_id: UUID) -> list[str]:
+    with store.transaction(tenant) as tx:
+        attempts = tx.fetch_all(
+            Attempt,
+            "SELECT outcome, error_message FROM fcon.task_attempt WHERE tenant_id = %(tenant_id)s"
+            " AND task_id = %(id)s ORDER BY attempt",
+            {"id": task_id},
+        )
+    return [f"{each.outcome}: {each.error_message}" for each in attempts]
