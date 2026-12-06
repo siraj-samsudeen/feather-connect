@@ -475,7 +475,25 @@ applying keeps its frozen content, the same as a fresh start at that commit; tie
 commit occur only among the kinds the open backstop covers, so ids made on two servers in the same
 millisecond cannot invert an order that matters.
 
-## The design as it stands after nine rounds
+## Adversarial review of the design, round 10 (owner asked for it, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. Fixed (level 2): rejecting a held `catch_up` makes no further catch-up, so an
+approver can refuse a slice for good (only a rejected delivery of another kind that has an attempt
+or superseded another gets one, itself held on such a route); a `released` delivery is one release,
+its content fixed when it is made: a later release makes a new delivery and nothing is ever added
+to an existing one. Level 3, decided: switching a route's approval to `always` holds its waiting
+and failed deliveries, each with a hold, and switching it away leaves held ones held; a waiting
+record set aside gets a set-aside record row (the one an operator retries or dismisses), with the
+reason kind `parent_missing` for a child past its limit, `rejected` for records an approver
+refused, and the new kind `skipped` for records whose released delivery was skipped (the
+migration's check widened); retrying a set-aside record with no route (set aside at read) is
+refused until reads set records aside (issues 37 and 82); only a failed delivery is superseded
+(round 1 fix 10's "before its first attempt" is withdrawn). Deliberately not handled: a starting or
+catch-up delivery sends the slice's current state, records an approver once rejected included, if
+the route's approval was since switched off; a release older than this change that made deliver
+tasks naming deliveries does not exist, so the task's delivery reference cannot break a rollback.
+
+## The design as it stands after ten rounds
 
 The sections above are kept as the review's record. This summary is what the build follows.
 
@@ -511,7 +529,9 @@ approved, rejected or *withdrawn* (decided by `system:fcon-ledger`).
   slice was reversed since it was applied. A reverse restores the previous value of
   only the references still its own, or removes those it made; a previous value from a delivery
   since reversed is removed instead; a restore clears the previous value it used. A destination's `reverse` must be safe to repeat.
-- Holds: under `approval: always` every delivery is held, except one released by a decided hold.
+- Holds: under `approval: always` every delivery is held, except one released by a decided hold;
+  switching approval to `always` holds the route's waiting and failed deliveries, and switching it
+  away leaves held ones held. Rejecting a held `catch_up` makes no further catch-up.
   A held delivery leaving held other than by a decision withdraws its hold. Approving a records
   hold sends only its records still waiting.
 - A restart takes the locks above, withdraws the route's holds, skips its waiting, held and failed
@@ -534,11 +554,12 @@ when shown). The unique backstop on route, slice, commit and kind for `starting`
 `moved_out` covers open deliveries only. They are in the migrations
 `20261206T0900Z_delivery_ledger.sql` and `20261206T1500Z_delivery_references.sql`.
 
-**Released deliveries:** content `records`, no version; one per route and slice, carrying the
+**Released deliveries:** content `records`, no version; one per release, route and slice, its
+content fixed when made (a later release makes a new one, never adds to it), carrying the
 records a decided hold, a retried set-aside record or an applied parent released (found through
 `released_delivery_id` on their rows). Ending without being applied (skipped, superseded, lost)
-gives its records back: set-aside records to open, waiting children set aside ("released delivery
-skipped"), or replaced by a restart.
+gives its records back: set-aside records to open, waiting children set aside with the reason kind
+`skipped`, or replaced by a restart. A waiting record set aside always gets a set-aside record row.
 
 **What each kind stands at:** `live` and `replay`, its version's commit; `starting`, the dataset's
 last commit when the route started; `catch_up`, the slice's last commit when the skip was made;
