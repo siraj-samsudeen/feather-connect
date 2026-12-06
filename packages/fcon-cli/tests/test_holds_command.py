@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from server_kit import Ledger, a_catalog, an_order
 
+from fcon_server.delivery.listing import route_name
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Role
@@ -55,9 +56,10 @@ def test_an_approver_lists_the_holds(
 ):
     approver(make_token, monkeypatch)
 
-    found = [each for each in listed(fcon) if each["route"] and each["route"].endswith(".warehouse")]
+    name = held.run(lambda tx: route_name(tx, held.route_id))
+    found = [each for each in listed(fcon) if each["route"] == name]
 
-    assert [(each["kind"], each["version"], each["state"]) for each in found][-1] == ("delivery", 1, "waiting")
+    assert [(each["kind"], each["version"], each["state"]) for each in found] == [("delivery", 1, "waiting")]
     code, output = fcon("holds", "--env", "staging")
     assert code == 0 and "WAITING" not in output and "waiting" in output
 

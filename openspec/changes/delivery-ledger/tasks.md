@@ -31,14 +31,14 @@
 - [x] 3.5 Holds for records (approval per record): taken out, the rest delivered; approved → a released delivery; rejected → set aside "rejected"; a released record replaced when a newer version reached the route
 - [x] 3.6 Lost versions mark their deliveries lost; a lost or expired version is refused for replay
 - [x] 3.7 Tenants: another tenant's deliveries, holds, cross-references and set-aside records are never read or written
-- [ ] 3.8 Secrets: an error message holding a project secret is stored masked
-- [ ] 3.9 `Destination.reverse` (optional) in the SDK, `implements` knows it; the catalog records whether a destination can reverse
+- [x] 3.8 Secrets: an error message holding a project secret is stored masked
+- [x] 3.9 `Destination.reverse` (optional) in the SDK, `implements` knows it; the catalog records whether a destination can reverse
 - [x] 3.10 The approver grant on tokens: `fcon tokens add --approver`, listed, effective only with the user's grant; `Action.DECIDE_HOLDS`
-- [ ] 3.11 The commands' parsing, output and the error helper's messages
+- [x] 3.11 The commands' parsing, output and the error helper's messages
 - [ ] 3.12 Docs: `docs/architecture.md` (the ledger), `docs/runbook.md` (a route stuck behind a failed delivery), `docs/requirements.md` § 7 (convention 18), `AGENTS.md` if a convention gains an exception
 
 ## 4. Completion
 
-- [ ] 4.1 Run the full suite: every scenario passes, zero pending/undefined steps, HTML report generated
-- [ ] 4.2 Every end-of-change check of the Python column passes (ruff, format, pyright strict, vulture, deptry per package, pytest with 100% coverage)
+- [x] 4.1 Run the full suite: every scenario passes, zero pending/undefined steps, HTML report generated
+- [x] 4.2 Every end-of-change check of the Python column passes (ruff, format, pyright strict, vulture, deptry per package, pytest with 100% coverage)
 - [ ] 4.3 Run `openspec validate delivery-ledger --type change` before archive

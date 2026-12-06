@@ -323,3 +323,17 @@ def test_a_child_taken_out_once_is_not_taken_out_again(family: Family):
     assert split(family.child, attempt) == []
 
     assert waiting_rows(family.child) == [WaitingRow("1001", "1001", "waiting", None)]
+
+
+def test_two_released_children_of_one_state_are_read_from_it_once(state_family: Family):
+    state_family.parent.read_in(an_order(1001), an_order(1002))
+    first = state_family.child.started(state_family.child.deliveries()[0])
+    assert split(state_family.child, first) == []
+    state_family.child.run(lambda tx: recording.block_done(tx, first, 0, []))
+    state_family.child.run(lambda tx: recording.finish(tx, first))
+    state_family.parent.apply(state_family.parent.deliveries()[0])
+    released = next(row.id for row in made(state_family.child) if row.kind == "released")
+
+    attempt = state_family.child.started(released)
+
+    assert [change.key for change in changes_of(state_family.child, attempt)] == ["1001", "1002"]
