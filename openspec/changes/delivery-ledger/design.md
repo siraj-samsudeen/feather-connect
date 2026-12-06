@@ -404,3 +404,53 @@ a `catch_up`, deliveries waiting between the failed commit and the catch-up's go
 catch-up sends the whole slice again: correct, if redundant. A restart leaves an applying or
 reversing delivery alone; the starting deliveries wait behind it. A piece a route's transform
 stops producing keeps its old cross-reference after a reversal.
+
+## Adversarial review of the design, round 5, the last (owner's yes, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. These amend everything above; where they differ, these win.
+
+**Level 2, fixed:**
+
+1. **A reverse touches only what is still its own.** Reversing restores or removes only the
+   cross-references whose delivery is still the reversed one; a reference a later delivery of
+   another slice set (a record that moved) is left as it is. A reverse is refused while a later
+   delivery of the slice is not final and has a block done.
+2. **No reverse move while a sender holds the lease.** Reversing again and giving up a reverse are
+   refused while an attempt's lease is live (*being delivered*); every sender's service checks the
+   delivery's state as well as its attempt, so a sender whose delivery was moved under it stops.
+3. **"Applied last" is stored.** A delivery has `applied_at`, set only by the move from applying to
+   applied (never by giving up a reverse); ties go by id.
+
+**Level 3, stated:** a restart takes the route-and-slice locks before skipping, in the order of
+round 1 (finding 6); a skip moves the failed delivery to skipped before it inserts its catch-up.
+
+## The design as it stands after five rounds
+
+The sections above are kept as the review's record. This summary is what the build follows.
+
+**Locks, in this order:** sealing locks (slice id order); slice counters; the dataset's progress
+row; route-and-slice transaction locks (sorted); delivery rows (id order); per-parent-key locks
+(sorted); cross-reference and waiting rows. Every transaction lock's key includes the tenant. A
+route start or restart takes the progress row lock, then the route-and-slice locks.
+
+**Delivery states** (round 3's table, plus the moves marked *new*, for the owner to confirm):
+waiting → applying → applied; applying → failed; failed → waiting (retry); waiting or failed →
+held; held → waiting (approved) or skipped (rejected, or withdrawn by a skip or restart); failed →
+superseded; waiting or failed → skipped; applied → reversing → reversed; *reversing → reversing*
+(reversed again, fresh tries); *reversing → applied* (a reverse given up, with a reason); any →
+lost. Done for ordering: applied, skipped, superseded, reversed, lost. **Hold states:** waiting →
+approved, rejected or *withdrawn*.
+
+**Columns added by the review rounds:** on `delivery_attempt`, `lease_ends_at` and
+`block_started`; on `delivery`, `tries_from_attempt`, `applied_at`, `superseded_by_id` and the
+snapshot pin's id; on `cross_reference`, `applied_commit`, `is_deleted` and the previous value
+(`prev_dest_id`, `prev_applied_commit`, `prev_delivery_id`, `prev_is_deleted`); on
+`set_aside_record`, `released_delivery_id`; `hold.state` takes `withdrawn`. The unique backstop on
+route, slice, commit and kind for `starting`, `catch_up` and `moved_out` covers open deliveries
+only. They are in the migrations `20261206T0900Z_delivery_ledger.sql` and
+`20261206T1500Z_delivery_references.sql`.
+
+**What each kind stands at:** `live` and `replay`, its version's commit; `starting`, the dataset's
+last commit when the route started; `catch_up`, the slice's last commit when the skip was made;
+`moved_out`, the moving version's commit; `released`, the highest commit of its records (each
+record guarded by its own).
