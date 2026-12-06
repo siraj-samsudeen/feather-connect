@@ -45,7 +45,7 @@ destination is kept, so an update never creates a second copy.
 - **The approver right on API tokens**, and **`fcon holds`** on the API: list, approve and reject,
   with a reason (moved here from issue 57).
 - **A developer's stand-in for delivering**, `fcon data deliver` and its sibling commands, while
-  the deliver task waits for issue 82 (subject to the owner's answer on issue 36).
+  the deliver task waits for issue 82 (owner, 6-Dec-2026).
 - ADRs 0033 and 0034.
 
 ## Capabilities
@@ -86,5 +86,5 @@ destination is kept, so an update never creates a second copy.
   `docs/requirements.md` § 7 (convention 18).
 - Not in this change: the deliver task on workers and real destinations from packages (issue 82),
   the `fcon query` views of deliveries and cross-references (issue 83), retention's expiry and the
-  inbox (issue 37), the dashboard's ledger pages (issues 86 and 87), shape-change holds (R3.14,
-  subject to the owner's answer on issue 36).
+  inbox (issue 37), the dashboard's ledger pages (issues 86 and 87), shape-change holds and R3.14's detection
+  (moved to issue 37 by the owner, 6-Dec-2026).

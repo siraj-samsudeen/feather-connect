@@ -125,7 +125,7 @@ seals make it no deliveries (round 2 fix 4).
 
 ### 7. Holds, kept apart from set-aside records
 
-- `fcon.hold` (rows change): kind `delivery` or `records` (and `shape_change`, reserved for R3.14),
+- `fcon.hold` (rows change): kind `delivery` or `records` (and `shape_change`, reserved for R3.14, which issue 37 builds: owner, 6-Dec-2026),
   its route, dataset and delivery, its state (waiting → approved or rejected), who decided, when
   and why. Only a caller with the approver grant decides (R6.7, decision 9). Approving a delivery
   hold moves the delivery held → waiting; rejecting moves it held → skipped with the reason.
@@ -164,7 +164,7 @@ key reached the route in a newer version meanwhile is replaced.
 
 ### 10. Until issue 82: `fcon data deliver` runs a route's deliveries in its own process
 
-Subject to the owner's answer on issue 36. `fcon data deliver <route>`, in a project's folder,
+The owner's answer on issue 36 (6-Dec-2026, Q1: A). `fcon data deliver <route>`, in a project's folder,
 loads the project's declarations as `fcon run` does, takes the route's destination, and works
 the route's deliveries that may start, oldest first, through the ledger's services and the
 shared sending rules (`fcon_sdk.core.sending`, `keys`, `pieces`): start, send each block not
