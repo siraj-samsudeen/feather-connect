@@ -77,3 +77,9 @@ def test_a_plain_value_that_may_be_a_secret_is_never_described():
 
     assert (careless.password, careless.api_key, careless.address) != ("", "", "")
     assert careless.describe() == {"table": "shop.orders"}
+
+
+def test_a_destination_cannot_reverse_unless_it_says_how(warehouse: fc.Destination):
+    assert not fc.implements(warehouse, "reverse")
+    with pytest.raises(NotImplementedError):
+        warehouse.reverse(None, None)  # type: ignore[arg-type]  # the base's reverse, never called by the hub

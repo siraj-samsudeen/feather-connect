@@ -159,3 +159,22 @@ def test_the_catalog_file_is_the_definitions_as_utf8_json(tmp_path: Path, orders
 
     expected = fc.catalog_definitions(declared, package="shop-flows", version="1.0")
     assert json.loads(path.read_text(encoding="utf-8")) == expected
+
+
+class Reversing(fc.Destination):
+    """A destination that can undo a block it wrote."""
+
+    repeat_safe = "idempotency_key"
+
+    def write(self, ctx: fc.Context, block: fc.ChangeBlock) -> fc.Outcomes:
+        return fc.Outcomes.all_applied(block)
+
+    def reverse(self, ctx: fc.Context, block: fc.ChangeBlock) -> fc.Outcomes:
+        return fc.Outcomes.all_applied(block)
+
+
+def test_a_destination_item_says_whether_it_can_reverse(orders: fc.Dataset, crm: fc.Destination):
+    flow = fc.Flow("orders-sync", orders, to=[crm, fc.Route(Reversing("dw"), name="dw")])
+
+    assert item(catalog(flow), "routes", "shop-flows.crm")["destination"]["can_reverse"] is False
+    assert item(catalog(flow), "routes", "shop-flows.dw")["destination"]["can_reverse"] is True

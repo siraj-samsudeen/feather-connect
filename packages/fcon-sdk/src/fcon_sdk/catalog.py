@@ -49,13 +49,14 @@ def _source(source: Source) -> Item:
 
 
 def _destination(destination: Destination) -> Item:
-    """A route's destination, with how it is repeat-safe, what it does with deletes, how long it remembers a key."""
+    """A route's destination: how it is repeat-safe, its deletes, how long it remembers a key, whether it reverses."""
     memory = destination.key_memory
     return {
         **_connector(destination),
         "repeat_safe": destination.repeat_safe,
         "deletes": destination.deletes,
         "key_memory": None if memory is None else length_setting(memory),
+        "can_reverse": implements(destination, "reverse"),
     }
 
 
