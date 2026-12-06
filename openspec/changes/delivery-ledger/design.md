@@ -493,7 +493,19 @@ catch-up delivery sends the slice's current state, records an approver once reje
 the route's approval was since switched off; a release older than this change that made deliver
 tasks naming deliveries does not exist, so the task's delivery reference cannot break a rollback.
 
-## The design as it stands after ten rounds
+## Adversarial review of the design, round 11 (owner asked for it, 6-Dec-2026; reviewer Claude Sonnet)
+
+Level 1, fixed: round 10's reason kind `skipped` must be allowed by the set-aside record's check;
+the second migration widens it, as it widens the hold's states, and the summary lists it (the
+build was still applying round 10). Level 2, fixed: setting a record aside on a route and key that
+already has an open set-aside record reuses that row (its reason and version updated), so a
+catch-up never makes a second open row for one key; approving a held delivery that had failed sends
+it to waiting with the route's full tries, its earlier failure kept in its attempts. Level 3,
+stated: a delivery held under `approval: always` stays held when approval is switched away, and the
+route's listing says approval is no longer required; a set-aside record retried on a route needing
+approval makes a held released delivery, so it takes a second decision.
+
+## The design as it stands after eleven rounds
 
 The sections above are kept as the review's record. This summary is what the build follows.
 
@@ -531,7 +543,8 @@ approved, rejected or *withdrawn* (decided by `system:fcon-ledger`).
   since reversed is removed instead; a restore clears the previous value it used. A destination's `reverse` must be safe to repeat.
 - Holds: under `approval: always` every delivery is held, except one released by a decided hold;
   switching approval to `always` holds the route's waiting and failed deliveries, and switching it
-  away leaves held ones held. Rejecting a held `catch_up` makes no further catch-up.
+  away leaves held ones held. Rejecting a held `catch_up` makes no further catch-up. Approving a held delivery that had failed
+  sends it to waiting with full tries.
   A held delivery leaving held other than by a decision withdraws its hold. Approving a records
   hold sends only its records still waiting.
 - A restart takes the locks above, withdraws the route's holds, skips its waiting, held and failed
@@ -548,7 +561,8 @@ approved, rejected or *withdrawn* (decided by `system:fcon-ledger`).
 `delivery`, `block_count` (kept at the first attempt), `tries_from_attempt`, `applied_at`,
 `superseded_by_id` and the snapshot pin's id; on `cross_reference`, `applied_commit`, `is_deleted`
 and the previous value (`prev_dest_id`, `prev_applied_commit`, `prev_delivery_id`,
-`prev_is_deleted`); on `set_aside_record`, `released_delivery_id`; `hold.state` takes `withdrawn`.
+`prev_is_deleted`); on `set_aside_record`, `released_delivery_id`; `hold.state` takes `withdrawn`;
+`set_aside_record.reason_kind` takes `skipped`.
 A delivery has no hold column (the hold names its delivery) and no stored `waits_behind` (computed
 when shown). The unique backstop on route, slice, commit and kind for `starting`, `catch_up` and
 `moved_out` covers open deliveries only. They are in the migrations
@@ -559,7 +573,8 @@ content fixed when made (a later release makes a new one, never adds to it), car
 records a decided hold, a retried set-aside record or an applied parent released (found through
 `released_delivery_id` on their rows). Ending without being applied (skipped, superseded, lost)
 gives its records back: set-aside records to open, waiting children set aside with the reason kind
-`skipped`, or replaced by a restart. A waiting record set aside always gets a set-aside record row.
+`skipped`, or replaced by a restart. A waiting record set aside always gets a set-aside record row; setting aside a key that already has
+an open row on the route reuses that row.
 
 **What each kind stands at:** `live` and `replay`, its version's commit; `starting`, the dataset's
 last commit when the route started; `catch_up`, the slice's last commit when the skip was made;
