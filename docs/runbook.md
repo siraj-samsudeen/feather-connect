@@ -71,6 +71,22 @@ packages are installed by the product, the setup's worker hosts none. A read tha
 package crashed" counts against its task; at the third it fails: read the worker's log lines
 naming the task (`package host … said:`) for the package's own output.
 
+### A route is stuck behind a failed delivery
+
+A route works each slice in order, so one failed delivery stops that slice on that route, and
+only there (other routes and slices go on).
+
+- **First checks:** `fcon data deliveries <route>` lists the slice's deliveries; the failed one
+  shows its attempts, each with the error kind and message, and the ones behind it say which
+  version they wait behind. `fcon data set-aside <route>` lists records refused one by one.
+- **What to do:** if the cause is fixed (a password, a missing field at the destination),
+  `fcon data retry <delivery id>`. If a newer version holds the slice's whole state, `fcon data
+  supersede <delivery id> --by <newer id>` lets the newer one carry it. If the version should
+  never go, `fcon data skip <delivery id> --reason "..."`; the skip is recorded with the reason.
+  A delivery held for approval waits for `fcon holds approve` or `reject`.
+- **When to escalate:** a delivery that fails again after a retry, with an error that names the
+  product rather than the destination, goes to the developers with its attempts' output.
+
 ## Alerts
 
 None yet. Each alert a change adds gets an entry here: what it means, who is affected, first
