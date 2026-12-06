@@ -20,7 +20,7 @@ judged by its own commit, and a state sent to a route replacing whole slices is 
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
@@ -145,12 +145,22 @@ class BlockToSend:
 
 
 @dataclass(frozen=True)
+class Origin:
+    """Where a released record came from: its version (none for a slice's state) and the delivery it left."""
+
+    version_id: UUID | None
+    delivery_id: UUID
+
+
+@dataclass(frozen=True)
 class Change:
     """One change to send: its `change_id` and key, upsert or delete, its fields, and where it is stored.
 
     `block_number` and `row_index` point to the record: its version's block and row for a
     version's changes or released records, the delivery's block and row for a slice's state.
-    `commit_number` is the record's own: its version's, or the state's.
+    `commit_number` is the record's own: its version's, or the state's. A released record also says
+    where it came from (`origin`): its version and the delivery it was taken out of, so one refused
+    again is set aside pointing there.
     """
 
     change_id: str
@@ -160,6 +170,7 @@ class Change:
     block_number: int
     row_index: int
     commit_number: int
+    origin: Origin | None = None
 
 
 @dataclass(frozen=True)
@@ -356,10 +367,11 @@ def _released_changes(tx: Transaction, delivery: Delivery, block: int, size: int
     changes: list[Change] = []
     for released in _released(tx, delivery)[block * size : (block + 1) * size]:
         where = (released.block_number, released.row_index)
+        origin = Origin(released.version_id, released.from_delivery_id)
         if released.from_state:
             fields = _from_state(tx, released, states)
             changes.append(
-                Change(change_id(released.key), released.key, "upsert", fields, *where, released.commit_number)
+                Change(change_id(released.key), released.key, "upsert", fields, *where, released.commit_number, origin)
             )
             continue
         if released.state != "sealed":
@@ -371,7 +383,7 @@ def _released_changes(tx: Transaction, delivery: Delivery, block: int, size: int
         if stored is None:  # pragma: no cover - a version's blocks go only when it expires, refused before
             raise LookupError(f"the block of {released.key} is gone")
         record = decode_records(stored.data)[released.row_index]
-        changes.append(_change(released.key, record, key_field, where, released.commit_number))
+        changes.append(replace(_change(released.key, record, key_field, where, released.commit_number), origin=origin))
     return changes
 
 

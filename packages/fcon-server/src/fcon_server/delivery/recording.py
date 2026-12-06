@@ -17,7 +17,7 @@ the sender's masker first.
 
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 from uuid import UUID
 
@@ -30,6 +30,7 @@ from fcon_server.delivery.routes import route
 from fcon_server.delivery.sending import (
     Change,
     Operation,
+    Origin,
     blocks_to_send,
     check_running,
     held_newer,
@@ -68,6 +69,7 @@ class Answer:
     block_number: int = 0
     row_index: int = 0
     commit_number: int | None = None
+    origin: Origin | None = None
 
     @classmethod
     def to(
@@ -92,6 +94,7 @@ class Answer:
             change.block_number,
             change.row_index,
             change.commit_number,
+            change.origin,
         )
 
 
@@ -159,18 +162,7 @@ def _cleaned(answer: Answer, mask: Masker) -> Answer:
     """The answer with its reason cleaned by the masker."""
     if answer.reason is None:
         return answer
-    return Answer(
-        answer.change_id,
-        answer.key,
-        answer.op,
-        answer.payload,
-        answer.outcome,
-        answer.dest_id,
-        mask(answer.reason),
-        answer.block_number,
-        answer.row_index,
-        answer.commit_number,
-    )
+    return replace(answer, reason=mask(answer.reason))
 
 
 _ANSWER_ROWS = """
@@ -257,10 +249,13 @@ def _write_cross_references(tx: Transaction, delivery: Delivery, taken: list[Ans
 
 def _set_aside(tx: Transaction, delivery: Delivery, answer: Answer) -> bool:
     """Sets the refused change's record aside on the route, with the reason; False when the route holds it newer."""
-    where = (delivery.version_id, answer.block_number, answer.row_index, answer.key)
+    origin = answer.origin or Origin(delivery.version_id, delivery.id)  # a released record's own, else the delivery's
+    where = (origin.version_id, answer.block_number, answer.row_index, answer.key)
     reason = answer.reason or REFUSED
     commit = _commit(delivery, answer)
-    return set_aside(tx, Record(delivery.dataset_id, delivery.route_id, *where, "refused", reason, delivery.id, commit))
+    return set_aside(
+        tx, Record(delivery.dataset_id, delivery.route_id, *where, "refused", reason, origin.delivery_id, commit)
+    )
 
 
 @dataclass(frozen=True)

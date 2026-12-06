@@ -15,7 +15,7 @@ import pytest
 from server_kit import Ledger, an_order
 
 from fcon_server.catalog import operator_settings
-from fcon_server.delivery import holds, listing, operating, recording, sending, set_aside, starting
+from fcon_server.delivery import holds, listing, operating, recording, resending, sending, set_aside, starting
 from fcon_server.delivery.holds import Decided, HoldDecidedError, NoSuchHoldError
 from fcon_server.delivery.sending import Change
 from fcon_server.store.context import Context
@@ -514,3 +514,37 @@ def test_another_tenants_set_aside_and_waiting_records_are_not_read(
         listing.set_aside(tx, name_of(warehouse))
     with pytest.raises(LookupError), warehouse.store.transaction(other) as tx:
         listing.waiting(tx, name_of(warehouse))
+
+
+def test_a_record_refused_in_a_released_delivery_is_sent_again_when_asked(warehouse: Ledger):
+    made = released(warehouse)
+    attempt = warehouse.started(made)
+
+    def refuse(tx: Transaction) -> None:
+        changes = sending.block_changes(tx, attempt, 0).changes
+        recording.block_done(
+            tx, attempt, 0, [recording.Answer.to(change, "refused", reason="no") for change in changes]
+        )
+        recording.finish(tx, attempt)
+
+    warehouse.run(refuse)
+    [row] = [each for each in set_aside_rows(warehouse) if each.state == "open"]
+    record_id = warehouse.run(
+        lambda tx: tx.fetch_all(
+            Ids,
+            "SELECT id FROM fcon.set_aside_record WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s"
+            " AND state = 'open'",
+            {"route_id": warehouse.route_id},
+        )
+    )[0].id
+
+    again = warehouse.run(lambda tx: resending.resend(tx, record_id))
+    resent = warehouse.started(again)
+
+    assert row.key == "1001"
+    assert [change.key for change in warehouse.run(lambda tx: sending.block_changes(tx, resent, 0)).changes] == ["1001"]
+
+
+@dataclass(frozen=True)
+class Ids:
+    id: UUID
