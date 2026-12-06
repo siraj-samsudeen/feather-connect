@@ -4,7 +4,8 @@ Stored-versions design decisions 2 to 5 and § Tables. `reading` opens versions 
 blocks; `sealing` seals them; `listing` shows them. Here: what a read knows of its dataset
 (`Dataset`), a version's row (`VersionRow`) and its counts, the state machine (open → sealed or
 cleaned up; sealed → lost or expired, and nothing else), writing blocks set-based (ADR 0022), the
-errors a command can show, and the check that marks a sealed version lost when one of its blocks is gone.
+errors a command can show, and the check that marks a sealed version lost when one of its blocks is
+gone, with its deliveries (`fcon_server.delivery.operating.mark_lost`).
 """
 
 from collections.abc import Mapping, Sequence
@@ -238,4 +239,8 @@ def check_version_blocks(store: Store, context: Context, version_id: UUID) -> bo
         if found is not None and found.count == version.block_count:
             return True
         move_state(tx, version, "lost", {})
+        # Here, not at the top: the ledger reads versions, so it is imported once they are defined.
+        from fcon_server.delivery.operating import mark_lost
+
+        mark_lost(tx, version_id)
     return False

@@ -39,6 +39,10 @@ from fcon_server.store.transaction import Store, Transaction
 type Operation = Literal["upsert", "delete"]
 
 
+class RecordsGoneError(Exception):
+    """A record a delivery carries is in a version no longer kept: the sender fails the delivery as lasting."""
+
+
 class LeaseLostError(Exception):
     """The attempt is no longer the delivery's running one with a live lease: its sender stops."""
 
@@ -281,14 +285,18 @@ class _Released:
     block_number: int
     row_index: int
     commit_number: int
+    number: int
+    state: str
 
 
 _RELEASED = """
-    SELECT w.key, w.version_id, w.block_number, w.row_index, v.commit_number FROM fcon.waiting_record w
+    SELECT w.key, w.version_id, w.block_number, w.row_index, v.commit_number, v.number, v.state
+    FROM fcon.waiting_record w
     JOIN fcon.version v ON v.tenant_id = %(tenant_id)s AND v.id = w.version_id
     WHERE w.tenant_id = %(tenant_id)s AND w.released_delivery_id = %(delivery_id)s
     UNION ALL
-    SELECT s.key, s.version_id, s.block_number, s.row_index, v.commit_number FROM fcon.set_aside_record s
+    SELECT s.key, s.version_id, s.block_number, s.row_index, v.commit_number, v.number, v.state
+    FROM fcon.set_aside_record s
     JOIN fcon.version v ON v.tenant_id = %(tenant_id)s AND v.id = s.version_id
     WHERE s.tenant_id = %(tenant_id)s AND s.released_delivery_id = %(delivery_id)s
     ORDER BY key
@@ -309,6 +317,10 @@ def _released_changes(tx: Transaction, delivery: Delivery, block: int, size: int
     key_field = dataset_of(tx, delivery.dataset_id).key_field
     changes: list[Change] = []
     for released in _released(tx, delivery)[block * size : (block + 1) * size]:
+        if released.state != "sealed":
+            raise RecordsGoneError(
+                f"the record {released.key} is in version {released.number}, which is {released.state}"
+            )
         params = {"version_id": released.version_id, "number": released.block_number}
         stored = tx.fetch_one(_RecordsBlock, _ONE_BLOCK, params)
         if stored is None:  # pragma: no cover - a version's blocks go only when it expires, refused before

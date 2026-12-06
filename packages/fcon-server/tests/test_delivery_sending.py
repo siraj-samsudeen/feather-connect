@@ -19,7 +19,7 @@ from fcon_server.data import snapshot
 from fcon_server.data.versions import Dataset
 from fcon_server.delivery import order, routes, sending
 from fcon_server.delivery.order import Started
-from fcon_server.delivery.sending import BlockToSend, Change, LeaseLostError
+from fcon_server.delivery.sending import BlockToSend, Change, LeaseLostError, RecordsGoneError
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.tables import CROSS_REFERENCE, DELIVERY_BLOCK, HOLD, WAITING_RECORD
@@ -218,7 +218,8 @@ def test_the_pieces_sent_of_a_key_are_its_cross_references(warehouse: Ledger):
     }
 
 
-def test_a_delivery_of_released_records_sends_those_records(warehouse: Ledger):
+def released_1002(warehouse: Ledger) -> tuple[UUID, UUID]:
+    """A delivery of records released into it: 1002 of the first version, taken out for approval."""
     held = warehouse.seal(an_order(1001), an_order(1002))
     released = warehouse.seal(an_order(1003))
 
@@ -257,6 +258,11 @@ def test_a_delivery_of_released_records_sends_those_records(warehouse: Ledger):
 
     warehouse.run(release_1002_into)
     warehouse.move(held, "skipped")
+    return held, released
+
+
+def test_a_delivery_of_released_records_sends_those_records(warehouse: Ledger):
+    _, released = released_1002(warehouse)
     attempt = warehouse.started(released)
 
     blocks = warehouse.run(lambda tx: (sending.blocks_to_send(tx, attempt), sending.block_changes(tx, attempt, 0)))
@@ -265,6 +271,16 @@ def test_a_delivery_of_released_records_sends_those_records(warehouse: Ledger):
         ("1002", "10.00", 1)
     ]
     assert blocks[0] == [BlockToSend(0, maybe_sent=False)]
+
+
+def test_a_released_record_whose_version_is_lost_fails_naming_it(warehouse: Ledger, database_url: str):
+    held, released = released_1002(warehouse)
+    attempt = warehouse.started(released)
+    with psycopg.connect(database_url) as connection:
+        connection.execute(b"UPDATE fcon.version SET state = 'lost' WHERE id = %s", [warehouse.read(held).version_id])
+
+    with pytest.raises(RecordsGoneError, match="in version 1, which is lost"):
+        warehouse.run(lambda tx: sending.block_changes(tx, attempt, 0))
 
 
 def test_another_tenants_delivery_is_not_found(warehouse: Ledger, new_tenant: Callable[[], Context]):

@@ -20,15 +20,20 @@ _SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}  # a length of time's unit, 
 
 @dataclass(frozen=True)
 class Route:
-    """A route in the code: its id, the package version its definition is from, its write mode and its settings.
+    """A route in the code: its id and name, its package version, its dataset, its write mode and its settings.
 
     `chosen` holds the code's values with the operator's over them; a setting neither gives is
-    the product's default (`setting`).
+    the product's default (`setting`). `dataset_id` is None while the catalog has no dataset of
+    the name its definition gives. `can_reverse` says whether its destination implements
+    `reverse`, as the catalog records it (false when it says nothing).
     """
 
     id: UUID
+    name: str
     package_version_id: UUID
+    dataset_id: UUID | None
     write_mode: str
+    can_reverse: bool
     chosen: dict[str, str]
 
     def setting(self, name: str) -> str:
@@ -48,19 +53,21 @@ class Route:
 
 # One query for both: a route by its id, or the routes of a dataset (the other parameter null).
 _ROUTES = """
-    SELECT e.id, e.package_version_id, d.definition ->> 'write_mode' AS write_mode,
+    SELECT e.id, e.name, e.package_version_id, ds.id AS dataset_id, d.definition ->> 'write_mode' AS write_mode,
+        coalesce((d.definition -> 'destination' ->> 'can_reverse')::boolean, false) AS can_reverse,
         COALESCE(d.definition -> 'settings', '{}'::jsonb) || COALESCE(o.chosen, '{}'::jsonb) AS chosen
     FROM fcon.catalog_entry e
     JOIN fcon.catalog_definition d
         ON d.tenant_id = e.tenant_id AND d.package_version_id = e.package_version_id AND d.entry_id = e.id
+    LEFT JOIN fcon.catalog_entry ds
+        ON ds.tenant_id = %(tenant_id)s AND ds.kind = 'dataset' AND ds.name = d.definition ->> 'dataset'
     LEFT JOIN LATERAL (
         SELECT jsonb_object_agg(s.setting, s.value) AS chosen FROM fcon.operator_setting s
         WHERE s.tenant_id = %(tenant_id)s AND s.entry_id = e.id AND s.value IS NOT NULL
     ) o ON true
     WHERE e.tenant_id = %(tenant_id)s AND d.tenant_id = %(tenant_id)s AND e.kind = 'route' AND e.is_in_code
         AND (%(id)s::uuid IS NULL OR e.id = %(id)s)
-        AND (%(dataset_id)s::uuid IS NULL OR d.definition ->> 'dataset' = (
-            SELECT ds.name FROM fcon.catalog_entry ds WHERE ds.tenant_id = %(tenant_id)s AND ds.id = %(dataset_id)s))
+        AND (%(dataset_id)s::uuid IS NULL OR ds.id = %(dataset_id)s)
     ORDER BY e.id
 """
 

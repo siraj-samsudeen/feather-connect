@@ -405,3 +405,17 @@ def test_records_moved_out_of_one_slice_to_two_send_its_state_once(
     read_once(store, tenant, dataset_id, [an_order(1001, day="2026-10-19"), an_order(1002, day="2026-10-20")], None)
 
     assert [made.kind for made in deliveries(store, tenant, dataset_id)].count("moved_out") == 1
+
+
+def test_a_version_held_for_approval_supersedes_nothing(
+    store: Store, tenant: Context, new_catalog: NewCatalog, set_setting: SetSetting
+):
+    dataset_id, routes = new_catalog(tenant, {"warehouse": {}})
+    set_setting(tenant, routes["warehouse"], "supersede-automatically", "on")
+    read_once(store, tenant, dataset_id, [an_order(1001)], None)
+    failed = fail_first_delivery(store, tenant, dataset_id)
+    set_setting(tenant, routes["warehouse"], "approval", "always")
+
+    read_once(store, tenant, dataset_id, [an_order(1001, amount="12.00")], [ON_18_OCT])
+
+    assert state_of(store, tenant, failed) == "failed"

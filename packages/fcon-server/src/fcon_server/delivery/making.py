@@ -87,13 +87,14 @@ def _slices(route: Route, sealed: Sequence[Sealed]) -> list[UUID]:
 def _live(tx: Transaction, dataset_id: UUID, route: Route, version: Sealed) -> None:
     """Adds the version's live delivery for the route, superseding the route's failed ones of the slice when it may.
 
+    One made held supersedes nothing (round 8).
+
     It sends the slice's state when the route replaces slices, or when it supersedes a delivery.
     """
     content: Content = "state" if route.replaces_slices else "changes"
     holds_everything = version.kind == "complete" or content == "state"
-    failed = (
-        _failed(tx, route, version) if route.setting("supersede-automatically") == "on" and holds_everything else []
-    )
+    supersedes = route.setting("supersede-automatically") == "on" and route.setting("approval") != "always"
+    failed = _failed(tx, route, version) if supersedes and holds_everything else []
     if failed:
         content = "state"
     new = NewDelivery(version.partition_id, version.version_id, version.commit_number, "live", content)
