@@ -459,7 +459,23 @@ version was lost fails as a lasting error naming the version. A reversed deliver
 as "applied last", so once D2 is reversed, an earlier D1 cannot be reversed (the operator replays a
 corrected version instead): deliberately not handled.
 
-## The design as it stands after eight rounds
+## Adversarial review of the design, round 9 (owner asked for it, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. Fixed (level 2): a `released` delivery that ends without being applied
+(skipped, superseded or lost) gives its records back: its set-aside records return to open and its
+waiting children are set aside ("released delivery skipped"), or are marked replaced by a restart;
+a skip makes a catch-up when the delivery has an attempt or superseded another; a restart's skips
+make no catch-up, since its starting deliveries cover the slice; the summary now describes a
+`released` delivery's content, slice and commit. Level 3, decided: a delivery goes waiting or
+failed → held only when the route's approval is switched to `always` while it waits, and rejecting
+such a hold on a delivery that superseded another, or is a catch-up, gives a catch-up; the
+stale-overwrite guard applies to a replay too (a record that moved and was applied in its new
+slice at a higher commit is counted replaced, not sent); reusing an open starting delivery that is
+applying keeps its frozen content, the same as a fresh start at that commit; ties by id at one
+commit occur only among the kinds the open backstop covers, so ids made on two servers in the same
+millisecond cannot invert an order that matters.
+
+## The design as it stands after nine rounds
 
 The sections above are kept as the review's record. This summary is what the build follows.
 
@@ -500,8 +516,9 @@ approved, rejected or *withdrawn* (decided by `system:fcon-ledger`).
   hold sends only its records still waiting.
 - A restart takes the locks above, withdraws the route's holds, skips its waiting, held and failed
   deliveries ("restarted from the current state"), marks its waiting records replaced, then makes
-  its starting deliveries, reusing an open one already standing at that commit. A skip of a delivery that has an attempt moves it to skipped, then makes its
-  catch-up at the slice's last commit, pinned, or reuses the open catch-up already standing there. Any newer answer for a key replaces its open
+  its starting deliveries, reusing an open one already standing at that commit; a restart's skips
+  make no catch-up. A skip of a delivery that has an attempt, or that superseded another, moves it to
+  skipped, then makes its catch-up at the slice's last commit, pinned, or reuses the open catch-up already standing there. Any newer answer for a key replaces its open
   set-aside and waiting records.
 - Every stored text is cleaned by the services with the sender's masker; `follow` shows payloads
   only to a caller allowed personal data. `fcon data deliver` removes the database's address from
@@ -516,6 +533,12 @@ A delivery has no hold column (the hold names its delivery) and no stored `waits
 when shown). The unique backstop on route, slice, commit and kind for `starting`, `catch_up` and
 `moved_out` covers open deliveries only. They are in the migrations
 `20261206T0900Z_delivery_ledger.sql` and `20261206T1500Z_delivery_references.sql`.
+
+**Released deliveries:** content `records`, no version; one per route and slice, carrying the
+records a decided hold, a retried set-aside record or an applied parent released (found through
+`released_delivery_id` on their rows). Ending without being applied (skipped, superseded, lost)
+gives its records back: set-aside records to open, waiting children set aside ("released delivery
+skipped"), or replaced by a restart.
 
 **What each kind stands at:** `live` and `replay`, its version's commit; `starting`, the dataset's
 last commit when the route started; `catch_up`, the slice's last commit when the skip was made;
