@@ -310,13 +310,17 @@ def send_block(session: Session, attempt: Started, block: sending.BlockToSend) -
 
 
 def _sent(sender: Sender, block: ChangeBlock, *, reversing: bool) -> Outcomes:
-    """The destination's outcomes for the block: found for maybe-sent changes, else written or reversed."""
+    """The destination's outcomes for the block: found for maybe-sent changes, else written; or all reversed.
+
+    A reverse never asks `find()`: what it would find is what the delivery wrote, still to be undone.
+    """
     destination, ctx = sender.destination, sender.ctx
+    if reversing:
+        return outcomes_or_retry(block, destination.reverse(ctx, block))
     found, rest = find_before_write(destination, ctx, block)
     if not rest.changes:
         return found
-    written = destination.reverse(ctx, rest) if reversing else destination.write(ctx, rest)
-    return Outcomes({**found, **outcomes_or_retry(rest, written)})
+    return Outcomes({**found, **outcomes_or_retry(rest, destination.write(ctx, rest))})
 
 
 def _answer(change: sending.Change, outcomes: Outcomes) -> Answer:

@@ -642,3 +642,14 @@ def test_an_error_recorded_after_the_lease_was_lost_leaves_the_delivery_to_the_n
 
     assert code == 0, err
     assert out.count(": applying") == 1 and "Traceback" not in err
+
+
+def test_a_reverse_undoes_every_block_even_one_a_search_first_destination_finds(fcon: Fcon, project: Path):
+    read(fcon, project, "orders", {"order_id": 1001})
+    fcon("data", "deliver", WAREHOUSE)
+    fcon("data", "reverse", deliveries(fcon)[0]["id"], "--reason", "posted twice")
+    (project / "found").touch()
+
+    fcon("data", "deliver", WAREHOUSE)
+
+    assert sent(project)[-1] == {"route": "warehouse", "kind": "reversed", "key": "1001"}
