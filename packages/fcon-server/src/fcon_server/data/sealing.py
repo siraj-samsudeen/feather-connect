@@ -370,10 +370,12 @@ class _Counter:
     row_version: int
 
 
-# Locked in id order, like the sealing locks: a slice's labels may change while it seals.
+# Locked in id order, like the sealing locks: a slice's labels may change while it seals. `NO KEY`:
+# the counter is no key, so a route start adding a delivery of the slice (its foreign key takes a
+# key-share lock) never waits for a seal that waits for the start's progress row (a deadlock).
 _COUNTERS = """
     SELECT id, last_version_number, row_version FROM fcon.partition
-    WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s) ORDER BY id FOR UPDATE
+    WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s) ORDER BY id FOR NO KEY UPDATE
 """
 
 

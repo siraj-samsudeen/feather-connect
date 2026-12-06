@@ -11,6 +11,8 @@ and setting: set to a value of the setting's type, cleared to null, never delete
   an unknown name, a name no longer in the code) is audited as `refused`, in a transaction of its
   own, and nothing else is written (R10.4).
 - Seeing needs the right to see settings; setting and clearing, the right to change them.
+- A route whose `on` goes from off to on, by a set or a clear, restarts from its dataset's
+  current state in the same transaction (`fcon_server.delivery.starting`, ADR 0034).
 
 For `fcon settings` now, and the dashboard later.
 """
@@ -23,6 +25,7 @@ from typing import Any, LiteralString
 from uuid import UUID
 
 from fcon_server.catalog.known_settings import Kind, Setting, SettingRefusedError, check, setting_named, settings_of
+from fcon_server.delivery.starting import start_route
 from fcon_server.store.tables import OPERATOR_SETTING
 from fcon_server.store.transaction import Store, Transaction
 from fcon_server.users.rights import Action, Caller, require
@@ -286,8 +289,16 @@ def _set(tx: Transaction, change: _Change, typed: str) -> Changed:
     if row is not None and row.value == value:
         return Changed(name, setting, value, already=True)
     _refuse_without_a_reason(change)
+    before = _in_force(entry, setting_named(Kind(entry.kind), setting), row).value
     _write(tx, entry, row, setting, value)
+    _restart_when_switched_on(tx, entry, setting, before, value)
     return Changed(name, setting, value, already=False)
+
+
+def _restart_when_switched_on(tx: Transaction, entry: _Entry, setting: str, before: str, after: str) -> None:
+    """Restarts a route in the code from its dataset's current state when its `on` goes from off to on (ADR 0034)."""
+    if entry.kind == Kind.ROUTE and entry.is_in_code and setting == "on" and (before, after) == ("off", "on"):
+        start_route(tx, entry.id, "restarted")
 
 
 def set_setting(  # noqa: PLR0913  # who, which entry, which setting, the value, and the environment: all needed
@@ -316,6 +327,7 @@ def _clear(tx: Transaction, change: _Change) -> Cleared:
         return Cleared(name, setting, had_value=False, in_force=below)
     _refuse_without_a_reason(change)
     _write(tx, entry, row, setting, None)
+    _restart_when_switched_on(tx, entry, setting, row.value, below.value)
     return Cleared(name, setting, had_value=True, in_force=below)
 
 

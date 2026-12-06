@@ -122,11 +122,15 @@ class Ledger:
         """The dataset as a read knows it."""
         return Dataset(self.dataset_id, "order_id", BY_DAY)
 
-    def seal(self, *records: dict[str, object], slices: list[Values] | None = None, block_size: int = 1000) -> UUID:
-        """Reads and seals the records, `block_size` to a records block; gives the id of the route's newest delivery."""
+    def read_in(self, *records: dict[str, object], slices: list[Values] | None = None, block_size: int = 1000) -> None:
+        """Reads and seals the records into the dataset, `block_size` to a records block."""
         read = start_read(self.store, self.tenant, self.dataset, slices, ReadSettings(block_size=block_size))
         read.add(list(records))
         read.seal()
+
+    def seal(self, *records: dict[str, object], slices: list[Values] | None = None, block_size: int = 1000) -> UUID:
+        """Reads and seals the records, as `read_in`; gives the id of the route's newest delivery."""
+        self.read_in(*records, slices=slices, block_size=block_size)
         return self.deliveries()[-1]
 
     def deliveries(self) -> list[UUID]:
