@@ -1,7 +1,8 @@
 """`fcon data deliver <route>`: a developer's stand-in for the deliver task (#82), from the command line.
 
 It loads the project's declarations as `fcon run` does, takes the route's destination, and works
-every delivery of the route that may start, oldest first, after releasing the route's children
+every delivery of the route that may start, oldest first (one another sender holds is waited for until
+its lease passes: a sender killed part-way leaves it so), after releasing the route's children
 whose parent arrived and setting aside those past the route's `parent-wait-limit`. For each block
 not done: it records the block as started, asks a "search_first" destination's `find()` about the
 changes an earlier attempt may have sent, writes the rest (or reverses them, for a delivery being
@@ -15,11 +16,13 @@ The database's address leaves the environment before package code is imported (c
 import logging
 import os
 import threading
+import time
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
+from uuid import UUID
 
 from fcon_cli import problems
 from fcon_cli.data import ACTOR, printable
@@ -147,14 +150,24 @@ def deliver(settings: DatabaseSettings, name: str, folder: Path, out: TextIO) ->
         found = order.startable(tx, route_id)
     failed = False
     for delivery_id in found:
-        with store.transaction(context) as tx:
-            answer = order.start(tx, delivery_id)
+        answer = _start(store, context, delivery_id)
         if not isinstance(answer, Started):
             continue
         delivery, state = work(Session(store, context, sender), answer)
         print(f"{delivery.kind} delivery {delivery.id}, commit {delivery.commit_number}: {state}", file=out)
         failed = failed or state == "failed"
     return SOME_FAILED if failed else 0
+
+
+def _start(store: Store, context: Context, delivery_id: UUID) -> object:
+    """Starts the delivery; one another sender holds is waited for until its lease passes, as after a crash."""
+    deadline = time.monotonic() + LEASE.total_seconds() * 2
+    while True:
+        with store.transaction(context) as tx:
+            answer = order.start(tx, delivery_id)
+        if not isinstance(answer, order.BeingDelivered) or time.monotonic() > deadline:
+            return answer
+        time.sleep(LEASE.total_seconds() / 10)
 
 
 def work(session: Session, attempt: Started) -> tuple[Delivery, DeliveryState]:

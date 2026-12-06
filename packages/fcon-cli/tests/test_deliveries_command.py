@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 
@@ -47,6 +48,7 @@ _MODULE = '''"""Orders and their lines, to a warehouse that keeps what it is sen
 import json
 import time
 from pathlib import Path
+from uuid import UUID
 
 import fcon_sdk as fc
 from fcon_sdk.testing import MemorySource
@@ -563,3 +565,34 @@ def test_a_destination_with_no_settings_gets_none(project: Path):
     sender = delivering._sender(loaded, "memory", MemoryDestination("memory"), {})  # pyright: ignore[reportPrivateUsage]
 
     assert sender.ctx.settings is None and sender.ctx.clock().tzinfo is not None
+
+
+def started_elsewhere(fcon: Fcon, project: Path, lease: timedelta) -> None:
+    """A sender started the delivery and stopped, its lease still running for `lease`."""
+    from fcon_server.delivery import order
+
+    store = Store(OneConnectionEach(os.environ["FCON_DATABASE_URL"], "test"), SystemClock(), new_id)
+    with store.transaction(Context(tenant_id="default", actor="system:test", request_id="test")) as tx:
+        order.start(tx, UUID(deliveries(fcon)[0]["id"]), lease)
+
+
+def test_a_delivery_a_killed_sender_left_is_sent_once_its_lease_passes(
+    fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch
+):
+    read(fcon, project, "orders", {"order_id": 1001})
+    started_elsewhere(fcon, project, timedelta(milliseconds=300))
+    monkeypatch.setattr(delivering, "LEASE", timedelta(seconds=1))
+
+    code, out, _ = fcon("data", "deliver", WAREHOUSE)
+
+    assert code == 0 and ": applied" in out
+
+
+def test_a_delivery_another_sender_holds_is_left_to_it(fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch):
+    read(fcon, project, "orders", {"order_id": 1001})
+    started_elsewhere(fcon, project, timedelta(minutes=5))
+    monkeypatch.setattr(delivering, "LEASE", timedelta(milliseconds=100))
+
+    code, out, _ = fcon("data", "deliver", WAREHOUSE)
+
+    assert code == 0 and out == ""

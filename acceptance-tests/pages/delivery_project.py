@@ -137,7 +137,7 @@ class Warehouse(fc.Destination):
 
     def _postings(self):
         """Every posting of this route, by its file."""
-        return {path: json.loads(path.read_text(encoding="utf-8")) for path in self._folder().glob("*.json")}
+        return {path: json.loads(path.read_text(encoding="utf-8")) for path in self._folder().glob("W-*.json")}
 
     def _save(self, dest_id, change, block):
         posting = {"dest_id": dest_id, "key": change.key, "idem_key": change.idem_key,
