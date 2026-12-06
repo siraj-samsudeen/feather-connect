@@ -377,3 +377,30 @@ because the approver refused that content.
 comes with retention, issue 37); a route restarted from the current state is not sent the deletes
 made while it was off, on a route that writes by key (its page says it restarted from the current
 state).
+
+## Adversarial review of the design, round 4 (owner's yes, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. These amend everything above; where they differ, these win.
+
+**Level 2, fixed:**
+
+1. **The backstop covers open deliveries only.** The unique index on route, slice, commit and kind
+   for `starting`, `catch_up` and `moved_out` covers only deliveries not in a final state
+   (waiting, held, applying, failed, reversing), so a route switched off and on again with no seal
+   between, or a second skip at the same commit, makes its delivery.
+2. **A stuck reverse has two ways out**, both added to round 3's delivery table for the owner to
+   confirm at the merge: reversing → reversing (an operator reverses again: fresh tries), and
+   reversing → applied (an operator gives up the reverse, with a reason; the cross-references stay
+   as they are).
+3. **"Older" means applied earlier.** Only the delivery of a route and slice applied last may be
+   reversed (by when it was applied, not by commit), so a replay applied after a reversal can be
+   reversed; a refusal names the delivery that was applied later.
+
+**Level 3, stated:** the stand-in runs the destination in its own process, so it cannot stop a call
+that outlives the route's time limit; a call that returns after its lease was lost is not recorded,
+and the next attempt treats its block as maybe sent (a destination neither safe to repeat nor
+searchable may then be written twice: issue 82's package host kills the call at the limit). After
+a `catch_up`, deliveries waiting between the failed commit and the catch-up's go first, then the
+catch-up sends the whole slice again: correct, if redundant. A restart leaves an applying or
+reversing delivery alone; the starting deliveries wait behind it. A piece a route's transform
+stops producing keeps its old cross-reference after a reversal.
