@@ -1,12 +1,12 @@
-"""An operator's moves of deliveries, and a version lost (design decision 5, as the design stands after seven rounds).
+"""An operator's moves of deliveries, and a version lost (design decision 5, as the design stands after eleven rounds).
 
 Each takes the caller's transaction, whose context names the operator and carries the reason the
 audit records keep; the reason given is also kept on the delivery. Each takes the delivery's
 route-and-slice lock before it reads, then the delivery's row (the lock order of the design).
 
 - `retry`: failed → waiting, with the route's full tries.
-- `skip`: waiting, held or failed → skipped; one ever tried is followed by a `catch_up` sending the
-  slice's state at the dataset's last commit, pinned at once; an open catch-up already standing
+- `skip`: waiting, held or failed → skipped; one ever tried, or that superseded another, is
+  followed by a `catch_up` sending the slice's state at the dataset's last commit, pinned at once; an open catch-up already standing
   there is the one, and none is made.
 - `supersede`: failed → superseded by a later delivery of its slice that holds everything (a
   complete version, or a state already); a changes-only one is refused, naming its version. One
@@ -80,23 +80,40 @@ _OPEN_CATCH_UP = """
 
 
 def skip(tx: Transaction, delivery_id: UUID, reason: str) -> UUID | None:
-    """Skips the delivery, saying why; gives the catch-up that follows one that was ever tried, else None.
+    """Skips the delivery, saying why; gives the catch-up that follows one that needs it, else None.
 
-    The catch-up sends the slice's state at the dataset's last commit, pinned at once; an open
-    catch-up of the slice already standing there is given instead of a new one.
+    One that was ever tried, or that superseded another, needs one (round 9).
     """
     delivery = _locked(tx, delivery_id)
     ledger.move(tx, delivery, "skipped", {"reason": reason})
-    if not _has_attempt(tx, delivery.id):
-        return None
-    progress = tx.fetch_one(_Commit, _LAST_COMMIT, {"dataset_id": delivery.dataset_id})
-    commit = delivery.commit_number if progress is None else progress.last_commit_number
-    params = {"route_id": delivery.route_id, "partition_id": delivery.partition_id, "commit_number": commit}
+    if _has_attempt(tx, delivery.id) or superseded_another(tx, delivery.id):
+        return catch_up_after(tx, delivery)
+    return None
+
+
+def catch_up_after(tx: Transaction, skipped: Delivery) -> UUID | None:
+    """The catch-up after a skipped delivery: its slice's state at the dataset's last commit, pinned at once.
+
+    An open catch-up of the slice already standing there is given instead of a new one.
+    """
+    progress = tx.fetch_one(_Commit, _LAST_COMMIT, {"dataset_id": skipped.dataset_id})
+    commit = skipped.commit_number if progress is None else progress.last_commit_number
+    params = {"route_id": skipped.route_id, "partition_id": skipped.partition_id, "commit_number": commit}
     standing = tx.fetch_one(_Id, _OPEN_CATCH_UP, params)
     if standing is not None:
         return standing.id
-    new = NewDelivery(delivery.partition_id, None, commit, "catch_up", "state", reason=f"after skipping {delivery.id}")
-    return add_delivery(tx, delivery.dataset_id, route(tx, delivery.route_id), new)
+    new = NewDelivery(skipped.partition_id, None, commit, "catch_up", "state", reason=f"after skipping {skipped.id}")
+    return add_delivery(tx, skipped.dataset_id, route(tx, skipped.route_id), new)
+
+
+def superseded_another(tx: Transaction, delivery_id: UUID) -> bool:
+    """Whether the delivery superseded another."""
+    found = tx.fetch_one(
+        _Id,
+        "SELECT id FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND superseded_by_id = %(id)s LIMIT 1",
+        {"id": delivery_id},
+    )
+    return found is not None
 
 
 @dataclass(frozen=True)

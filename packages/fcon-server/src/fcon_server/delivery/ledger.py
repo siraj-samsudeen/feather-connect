@@ -8,7 +8,8 @@ live beside it. With every move, as the design's reviews (rounds 2 to 4) say:
 - to waiting or reversing: the tries count from the next attempt (`tries_from_attempt`);
 - from applying to applied: the delivery says when it was applied, which decides what may be reversed;
 - out of held other than by a decision: its waiting hold is withdrawn (a decision closes it first);
-- to a final state: a state delivery's own snapshot pin is let go.
+- to a final state: a state delivery's own snapshot pin is let go;
+- a released delivery ending unapplied: its records are given back (`set_aside.give_back`, round 9).
 """
 
 from collections.abc import Mapping
@@ -17,6 +18,7 @@ from typing import Literal
 from uuid import UUID
 
 from fcon_server.data.snapshot import unpin
+from fcon_server.delivery.set_aside import give_back
 from fcon_server.store.tables import DELIVERY, HOLD
 from fcon_server.store.transaction import Transaction
 
@@ -38,6 +40,7 @@ _MOVES: dict[str, frozenset[str]] = {
 }
 WITHDRAWN_BY = "system:fcon-ledger"  # who closes a hold no decision closed (round 6)
 FINAL = frozenset({"applied", "skipped", "superseded", "reversed", "lost"})
+_UNAPPLIED = frozenset({"skipped", "superseded", "lost"})  # a released delivery ending so gives back its records
 
 
 @dataclass(frozen=True)
@@ -115,6 +118,8 @@ def move(tx: Transaction, delivery: Delivery, to: DeliveryState, values: Mapping
     row_version = tx.update(DELIVERY, {"id": delivery.id}, moved, delivery.row_version)
     if pin_id is not None:
         unpin(tx, delivery.dataset_id, pin_id)
+    if delivery.kind == "released" and to in _UNAPPLIED:
+        give_back(tx, delivery.dataset_id, delivery.id)
     return row_version
 
 

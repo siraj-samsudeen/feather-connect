@@ -36,6 +36,7 @@ from fcon_server.delivery.sending import (
     is_guarded,
     running_delivery,
 )
+from fcon_server.delivery.set_aside import Record, set_aside
 from fcon_server.store.ids import new_id
 from fcon_server.store.tables import DELIVERY, DELIVERY_ATTEMPT, DELIVERY_BLOCK, SET_ASIDE_RECORD, WAITING_RECORD
 from fcon_server.store.transaction import Transaction
@@ -133,11 +134,9 @@ def block_done(  # noqa: PLR0913  # the count left out and the masker are option
     taken = [answer for answer in taken if answer.change_id not in newer]
     _write_cross_references(tx, delivery, taken)
     refused = [answer for answer in cleaned if answer.outcome == "refused"]
-    for answer in refused:
-        _set_aside(tx, delivery, answer)
-    _add_counts(
-        tx, delivery, [answer for answer in cleaned if answer.change_id not in newer], len(newer) + replaced_before
-    )
+    not_kept = sum(not _set_aside(tx, delivery, answer) for answer in refused)
+    counted = [answer for answer in cleaned if answer.change_id not in newer]
+    _add_counts(tx, delivery, counted, len(newer) + replaced_before, not_kept)
     _replace_older(tx, delivery, sorted({answer.key for answer in taken}))
     return True
 
@@ -247,23 +246,12 @@ def _write_cross_references(tx: Transaction, delivery: Delivery, taken: list[Ans
     tx.execute("DELETE FROM pg_temp.taken_change")
 
 
-def _set_aside(tx: Transaction, delivery: Delivery, answer: Answer) -> None:
-    """Sets the refused change's record aside on the route, pointing to its record, with the reason."""
-    tx.insert(
-        SET_ASIDE_RECORD,
-        {
-            "dataset_id": delivery.dataset_id,
-            "route_id": delivery.route_id,
-            "version_id": delivery.version_id,
-            "block_number": answer.block_number,
-            "row_index": answer.row_index,
-            "key": answer.key,
-            "reason_kind": "refused",
-            "reason": answer.reason or "refused by the destination",
-            "state": "open",
-            "delivery_id": delivery.id,
-        },
-    )
+def _set_aside(tx: Transaction, delivery: Delivery, answer: Answer) -> bool:
+    """Sets the refused change's record aside on the route, with the reason; False when the route holds it newer."""
+    where = (delivery.version_id, answer.block_number, answer.row_index, answer.key)
+    reason = answer.reason or "refused by the destination"
+    commit = _commit(delivery, answer)
+    return set_aside(tx, Record(delivery.dataset_id, delivery.route_id, *where, "refused", reason, delivery.id, commit))
 
 
 @dataclass(frozen=True)
@@ -284,10 +272,11 @@ _COUNTS = """
 """
 
 
-def _add_counts(tx: Transaction, delivery: Delivery, answers: list[Answer], replaced: int) -> None:
+def _add_counts(tx: Transaction, delivery: Delivery, answers: list[Answer], replaced: int, not_kept: int) -> None:
     """Adds the block's answers to the delivery's counts, and `replaced`: the changes the route holds newer.
 
-    `answers` leaves those out, so none counts twice.
+    `answers` leaves those out, so none counts twice. `not_kept` refused ones were not set aside, the
+    route's open set-aside row of their key holding a newer record: they count as replaced (round 12).
     """
     now = tx.fetch_one(_Counts, _COUNTS, {"id": delivery.id})
     if now is None:  # pragma: no cover - the delivery is locked by this transaction
@@ -298,8 +287,8 @@ def _add_counts(tx: Transaction, delivery: Delivery, answers: list[Answer], repl
         "applied": now.applied + outcomes.count("applied"),
         "already_current": now.already_current + outcomes.count("already_current"),
         "refused": now.refused + refused,
-        "set_aside": now.set_aside + refused,
-        "replaced": now.replaced + replaced,
+        "set_aside": now.set_aside + refused - not_kept,
+        "replaced": now.replaced + replaced + not_kept,
     }
     tx.update(DELIVERY, {"id": delivery.id}, values, now.row_version)
 

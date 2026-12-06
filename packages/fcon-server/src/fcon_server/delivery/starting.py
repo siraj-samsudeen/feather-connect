@@ -21,6 +21,7 @@ from fcon_server.delivery.ledger import Delivery, withdraw
 from fcon_server.delivery.making import NewDelivery, add_delivery
 from fcon_server.delivery.order import lock_slices
 from fcon_server.delivery.routes import route
+from fcon_server.delivery.set_aside import give_back
 from fcon_server.store.tables import DATASET_PROGRESS, ROUTE_START, WAITING_RECORD
 from fcon_server.store.transaction import Transaction
 
@@ -121,6 +122,8 @@ def _clear_old_work(tx: Transaction, route_id: UUID, delivery_ids: list[UUID]) -
     for hold in tx.fetch_all(_Row, _OPEN_HOLDS, {"route_id": route_id}):
         withdraw(tx, hold.id, hold.row_version, RESTARTED)
     for delivery_id in delivery_ids:
-        ledger.move(tx, ledger.read(tx, delivery_id, held=True), "skipped", {"reason": RESTARTED})
+        delivery = ledger.read(tx, delivery_id, held=True)
+        give_back(tx, delivery.dataset_id, delivery.id, replaced=True)
+        ledger.move(tx, delivery, "skipped", {"reason": RESTARTED})
     for record in tx.fetch_all(_Row, _WAITING, {"route_id": route_id}):
         tx.update(WAITING_RECORD, {"id": record.id}, {"state": "replaced"}, record.row_version)

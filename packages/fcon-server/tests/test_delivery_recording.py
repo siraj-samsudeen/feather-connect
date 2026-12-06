@@ -16,6 +16,7 @@ from server_kit import Ledger, a_catalog, an_order
 
 from fcon_server.data.blocks import decode_records
 from fcon_server.delivery import recording, sending
+from fcon_server.delivery import set_aside as set_aside_module
 from fcon_server.delivery.order import Started
 from fcon_server.delivery.recording import Answer, BlocksNotDoneError
 from fcon_server.delivery.sending import Change
@@ -541,3 +542,16 @@ def test_a_reverse_that_fails_for_now_stays_reversing_for_the_next_run(warehouse
     state = warehouse.run(lambda tx: recording.fail(tx, attempt, "passing", "timed out"))
 
     assert (state, warehouse.read(delivery_id).reason) == ("reversing", None)
+
+
+def test_a_refused_change_older_than_its_keys_open_set_aside_row_counts_as_replaced(warehouse: Ledger):
+    older = warehouse.seal(an_order(1001))
+    newer = warehouse.seal(an_order(1001, amount="12.00"))
+    where = (warehouse.dataset_id, warehouse.route_id, None, 1, 0, "1001")
+    warehouse.run(lambda tx: set_aside_module.set_aside(tx, set_aside_module.Record(*where, "refused", "x", newer, 2)))
+    attempt = warehouse.started(older)
+
+    done(warehouse, attempt, [Answer.to(change, "refused") for change in changes_of(warehouse, attempt)])
+
+    assert (counts(warehouse, older).set_aside, counts(warehouse, older).replaced) == (0, 1)
+    assert [(record[0], record[5]) for record in set_aside(warehouse)] == [("1001", "x")]

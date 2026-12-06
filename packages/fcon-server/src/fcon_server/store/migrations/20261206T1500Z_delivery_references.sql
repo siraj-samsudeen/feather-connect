@@ -55,3 +55,17 @@ CREATE INDEX cross_reference_prev_delivery ON fcon.cross_reference (tenant_id, p
 ALTER TABLE fcon.hold
     DROP CONSTRAINT hold_state,
     ADD CONSTRAINT hold_state CHECK (state IN ('waiting', 'approved', 'rejected', 'withdrawn'));
+
+-- A waiting record a skipped released delivery carried is set aside as
+-- skipped (round 10).
+ALTER TABLE fcon.set_aside_record
+    DROP CONSTRAINT set_aside_record_reason_kind,
+    ADD CONSTRAINT set_aside_record_reason_kind CHECK (
+        reason_kind IN ('invalid', 'transform_error', 'refused', 'parent_missing', 'rejected', 'fetch_failed', 'skipped')
+    );
+
+-- A route holds at most one open set-aside row per key (round 12); a record
+-- with no route counts as one route of its own.
+CREATE UNIQUE INDEX set_aside_record_one_open ON fcon.set_aside_record
+    (tenant_id, coalesce(route_id, '00000000-0000-0000-0000-000000000000'::uuid), key)
+    WHERE state = 'open';

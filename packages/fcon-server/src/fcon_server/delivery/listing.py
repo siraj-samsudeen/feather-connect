@@ -20,6 +20,7 @@ from fcon_sdk.core.partitions import business_name
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.snapshot import SnapshotError, content_as_of
 from fcon_server.data.versions import Dataset
+from fcon_server.delivery import routes
 from fcon_server.delivery.routes import dataset_of
 from fcon_server.store.transaction import Transaction
 
@@ -193,8 +194,14 @@ _STARTS = """
 """
 
 
+NO_LONGER_HELD = "approval no longer required"  # a held delivery's reason once its route's approval is no longer always
+
+
 def deliveries(tx: Transaction, name: str) -> RouteDeliveries:
-    """The route's starting points and deliveries; raises `LookupError` for a route the catalog has none of."""
+    """The route's starting points and deliveries; raises `LookupError` for a route the catalog has none of.
+
+    A held delivery whose route no longer needs approval says so as its reason (round 11).
+    """
     route = _route(tx, name)
     dataset = dataset_of(tx, route.dataset_id)
     rows = tx.fetch_all(_DeliveryRow, _DELIVERIES, {"route_id": route.id})
@@ -203,6 +210,7 @@ def deliveries(tx: Transaction, name: str) -> RouteDeliveries:
         shown = AttemptShown(attempt.number, attempt.state, attempt.error_kind, attempt.error_message)
         attempts.setdefault(attempt.delivery_id, []).append(shown)
     versions = {row.id: row.version for row in rows}
+    needs_approval = routes.route(tx, route.id).setting("approval") == "always"
     shown = [
         DeliveryShown(
             id=row.id,
@@ -212,7 +220,7 @@ def deliveries(tx: Transaction, name: str) -> RouteDeliveries:
             kind=row.kind,
             content=row.content,
             state=row.state,
-            reason=row.reason,
+            reason=NO_LONGER_HELD if row.state == "held" and not needs_approval else row.reason,
             waits_behind=_waits_behind(rows, index),
             superseded_by=None if row.superseded_by_id is None else versions.get(row.superseded_by_id),
             replay_of=row.replay_of_id,

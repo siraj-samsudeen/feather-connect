@@ -523,3 +523,14 @@ def test_a_catch_up_with_nothing_open_at_its_commit_is_reversed(store: Store, te
     archive.run(lambda tx: operating.reverse(tx, catch_up, "posted twice"))
 
     assert one(archive, catch_up).state == "reversing"
+
+
+def test_skipping_a_delivery_never_tried_that_superseded_another_makes_a_catch_up(warehouse: Ledger):
+    first = failed(warehouse, warehouse.seal(an_order(1001)))
+    later = warehouse.seal(an_order(1001, amount="12.00"), slices=[{"day": "2026-10-18"}])
+    warehouse.run(lambda tx: operating.supersede(tx, first, later))
+
+    catch_up = warehouse.run(lambda tx: operating.skip(tx, later, "not this one"))
+
+    assert catch_up is not None
+    assert one(warehouse, catch_up).kind == "catch_up"
