@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from server_kit import Ledger, an_order
 
-from fcon_server.delivery import recording, resending, sending
+from fcon_server.delivery import operating, recording, resending, sending
 from fcon_server.delivery.operating import OperationRefusedError
 from fcon_server.delivery.order import Started
 from fcon_server.store.tables import SET_ASIDE_RECORD
@@ -129,3 +129,22 @@ def test_an_id_corrected_is_kept(warehouse: Ledger):
 
 def test_a_released_delivery_answering_nothing_settles_nothing(warehouse: Ledger):
     assert warehouse.run(lambda tx: resending.settle_retried(tx, warehouse.route_id, [], [])) == set()
+
+
+def test_a_record_given_back_replaces_an_older_open_row_of_its_key(warehouse: Ledger):
+    first = warehouse.seal(an_order(1001))
+    answered(warehouse, warehouse.started(first), "refused", "unknown product")
+    answered(warehouse, warehouse.started(warehouse.seal(an_order(1001, amount="12.00"))), "refused", "still unknown")
+    [row] = rows(warehouse)
+    made = warehouse.run(lambda tx: resending.resend(tx, row.id))
+
+    def older_open(tx: Transaction) -> None:
+        values = {"dataset_id": warehouse.dataset_id, "route_id": warehouse.route_id, "block_number": 1}
+        older = {**values, "row_index": 0, "key": "1001", "reason_kind": "refused", "reason": "older"}
+        tx.insert(SET_ASIDE_RECORD, {**older, "state": "open", "delivery_id": first})
+
+    warehouse.run(older_open)
+
+    warehouse.run(lambda tx: operating.skip(tx, made, "not now"))
+
+    assert [(each.reason, each.state) for each in rows(warehouse)] == [("still unknown", "open"), ("older", "replaced")]

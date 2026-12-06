@@ -4,7 +4,7 @@ A route has at most one open set-aside row per key (a unique index): setting asi
 already has one reuses it, with the new reason and record, when the new record's commit is not
 older; an older one leaves the row and counts as replaced (round 12). A `released` delivery that ends without being applied
 (skipped, superseded, lost) gives its records back: the set-aside records it was retrying are open
-again (replaced, when the key has an open row again); the waiting records it carried are set aside ("skipped"), or replaced when a restart skips it.
+again (of it and an open row of its key since, the older is replaced); the waiting records it carried are set aside ("skipped"), or replaced when a restart skips it.
 """
 
 from dataclasses import asdict, dataclass
@@ -87,12 +87,16 @@ class _Retrying:
     route_id: UUID | None
     key: str
     row_version: int
+    commit_number: int
 
 
 _RETRYING = """
-    SELECT id, route_id, key, row_version FROM fcon.set_aside_record
-    WHERE tenant_id = %(tenant_id)s AND released_delivery_id = %(delivery_id)s AND state = 'retrying'
-    ORDER BY id FOR UPDATE
+    SELECT s.id, s.route_id, s.key, s.row_version, coalesce(v.commit_number, d.commit_number, 0) AS commit_number
+    FROM fcon.set_aside_record s
+    LEFT JOIN fcon.version v ON v.tenant_id = %(tenant_id)s AND v.id = s.version_id
+    LEFT JOIN fcon.delivery d ON d.tenant_id = %(tenant_id)s AND d.id = s.delivery_id
+    WHERE s.tenant_id = %(tenant_id)s AND s.released_delivery_id = %(delivery_id)s AND s.state = 'retrying'
+    ORDER BY s.id FOR UPDATE OF s
 """
 
 
@@ -126,8 +130,11 @@ def give_back(tx: Transaction, dataset_id: UUID, delivery_id: UUID, *, replaced:
     """Gives back the records of a released delivery that ends unapplied; `replaced` when a restart ends it."""
     params = {"delivery_id": delivery_id}
     for row in tx.fetch_all(_Retrying, _RETRYING, params):
-        newer = tx.fetch_one(_Open, _OPEN, {"route_id": row.route_id, "key": row.key})
-        back = {"state": "open" if newer is None else "replaced", "released_delivery_id": None}
+        other = tx.fetch_one(_Open, _OPEN, {"route_id": row.route_id, "key": row.key})
+        if other is not None and other.commit_number < row.commit_number:  # the older of the two goes
+            tx.update(SET_ASIDE_RECORD, {"id": other.id}, {"state": "replaced"}, other.row_version)
+            other = None
+        back = {"state": "open" if other is None else "replaced", "released_delivery_id": None}
         tx.update(SET_ASIDE_RECORD, {"id": row.id}, back, row.row_version)
     for row in tx.fetch_all(_Carried, _CARRIED, params):
         kept = False
