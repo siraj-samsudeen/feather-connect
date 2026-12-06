@@ -707,3 +707,18 @@ def test_a_renewal_the_database_refuses_is_tried_again(fcon: Fcon, project: Path
     fcon("data", "deliver", WAREHOUSE)
 
     assert len(tries) >= 3 and [each["state"] for each in deliveries(fcon)] == ["applied"]
+
+
+def test_a_delivery_whose_blocks_cannot_be_listed_fails_as_lasting(
+    fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch
+):
+    read(fcon, project, "orders", {"order_id": 1001})
+
+    def unreadable(*_: object) -> None:
+        raise SnapshotError("the base of commit 1 expired")
+
+    monkeypatch.setattr("fcon_server.delivery.sending.blocks_to_send", unreadable)
+
+    code, out, err = fcon("data", "deliver", WAREHOUSE)
+
+    assert code == delivering.SOME_FAILED and ": failed" in out and "Traceback" not in err

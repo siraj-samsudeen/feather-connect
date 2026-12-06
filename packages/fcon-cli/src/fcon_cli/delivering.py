@@ -190,8 +190,9 @@ def work(session: Session, attempt: Started) -> tuple[Delivery, DeliveryState]:
     store, context = session.store, session.context
     with store.transaction(context) as tx:
         delivery = ledger.read(tx, attempt.delivery_id)
-        blocks = sending.blocks_to_send(tx, attempt)
     try:
+        with store.transaction(context) as tx:
+            blocks = sending.blocks_to_send(tx, attempt)
         for block in blocks:
             send_block(session, attempt, block)
         with store.transaction(context) as tx:
