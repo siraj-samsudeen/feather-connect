@@ -288,8 +288,11 @@ class _KeptAlive:
 
     def _renew(self, store: Store, context: Context, attempt: Started) -> None:
         while not self._stop.wait(LEASE.total_seconds() / 3):
-            if not sending.keep_alive(store, context, attempt, self._started_at):
-                return
+            try:
+                if not sending.keep_alive(store, context, attempt, self._started_at):
+                    return
+            except BusyError, psycopg.OperationalError:  # the database was busy or out of reach: next tick
+                continue
 
     def __enter__(self) -> None:
         self._thread.start()

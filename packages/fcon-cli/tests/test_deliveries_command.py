@@ -686,3 +686,24 @@ def test_a_delivery_whose_slice_cannot_be_read_is_said_and_passed_over(
     code, out, _ = fcon("data", "deliver", WAREHOUSE)
 
     assert code == 0 and "the base of commit 1 expired" in out
+
+
+def test_a_renewal_the_database_refuses_is_tried_again(fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch):
+    read(fcon, project, "orders", {"order_id": 1001})
+    (project / "slow").touch()
+    monkeypatch.setattr(delivering, "LEASE", timedelta(milliseconds=60))
+    tries: list[str] = []
+
+    def busy_then_fine(*_: object) -> bool:
+        tries.append("try")
+        if len(tries) == 1:
+            raise BusyError
+        if len(tries) == 2:
+            raise psycopg.OperationalError("the server at db.example:5432 is gone")
+        return True
+
+    monkeypatch.setattr(server_sending, "keep_alive", busy_then_fine)
+
+    fcon("data", "deliver", WAREHOUSE)
+
+    assert len(tries) >= 3 and [each["state"] for each in deliveries(fcon)] == ["applied"]
