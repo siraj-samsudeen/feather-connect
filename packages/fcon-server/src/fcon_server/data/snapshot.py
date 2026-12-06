@@ -424,7 +424,11 @@ def unpin(tx: Transaction, dataset_id: UUID, pin_id: UUID) -> None:
 def remove_pin(store: Store, context: Context, dataset: Dataset, pin_id: UUID) -> None:
     """Removes the pin, then expires the replaced bases of the dataset that no pin needs any more."""
     with store.transaction(context) as tx:
-        tx.execute("DELETE FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": pin_id})
+        tx.execute(
+            "DELETE FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s"
+            " AND id = %(id)s",
+            {"dataset_id": dataset.id, "id": pin_id},
+        )
         _expire_unneeded_bases(tx, dataset.id)
 
 
@@ -437,7 +441,8 @@ class _ReplacedBase:
 
 
 # A pin at N needs its slice's newest kept base at or below N, so a replaced base is unneeded when
-# every pin at or above it has a newer kept base of the slice at or below the pin.
+# every pin at or above it has a newer kept base of the slice at or below the pin. A base another
+# transaction is expiring is skipped: two sends, or a send and a compaction, finish together.
 _UNNEEDED = """
     SELECT b.id, b.row_version FROM fcon.snapshot_base b
     WHERE b.tenant_id = %(tenant_id)s AND b.dataset_id = %(dataset_id)s AND b.state = 'replaced'
@@ -449,6 +454,7 @@ _UNNEEDED = """
                     WHERE n.tenant_id = %(tenant_id)s AND n.partition_id = b.partition_id
                         AND n.state IN ('current', 'replaced')
                         AND n.commit_number > b.commit_number AND n.commit_number <= p.commit_number))
+    FOR UPDATE OF b SKIP LOCKED
 """
 
 

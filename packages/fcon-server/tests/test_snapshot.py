@@ -662,3 +662,32 @@ def test_a_commit_read_from_a_base_reads_the_same_once_a_newer_base_replaced_it(
     snapshot.compact(store, tenant, dataset, slice_id)
 
     assert snapshot.slice_as_of(store, tenant, dataset, slice_id, 1) == before
+
+
+def test_two_pins_let_go_at_once_both_end_well(store: Store, tenant: Context):
+    dataset = orders()
+    slice_id, _ = two_commits(store, tenant, dataset)
+    snapshot.compact(store, tenant, dataset, slice_id, commit_number=1)
+    kept = snapshot.add_pin(store, tenant, dataset, 1, "keeps the first base")
+    snapshot.compact(store, tenant, dataset, slice_id)
+    with store.transaction(tenant) as tx:  # the first base is unneeded now, not yet expired
+        tx.execute("DELETE FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": kept})
+    pins = [snapshot.add_pin(store, tenant, dataset, 2, f"delivery {number}") for number in (1, 2)]
+    errors: list[BaseException] = []
+
+    def let_go_second() -> None:
+        try:
+            with store.transaction(tenant) as tx:
+                snapshot.unpin(tx, dataset.id, pins[1])
+        except BaseException as err:  # noqa: BLE001 - the test reports what the racing release raised
+            errors.append(err)
+
+    with store.transaction(tenant) as tx:
+        snapshot.unpin(tx, dataset.id, pins[0])
+        racing = threading.Thread(target=let_go_second)
+        racing.start()
+        racing.join(timeout=1)
+    racing.join()
+
+    assert errors == []
+    assert bases_of(store, tenant, slice_id) == [BaseRow(1, "expired", 1), BaseRow(2, "current", 1)]
