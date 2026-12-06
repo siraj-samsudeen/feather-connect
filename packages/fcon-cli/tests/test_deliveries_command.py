@@ -601,7 +601,11 @@ def test_a_delivery_another_sender_holds_is_left_to_it(fcon: Fcon, project: Path
 
 @pytest.mark.parametrize(
     "error",
-    [BusyError(), ChangedBySomeoneElseError(), psycopg.OperationalError("the server closed the connection")],
+    [
+        BusyError(),
+        ChangedBySomeoneElseError(),
+        psycopg.OperationalError("the server closed the connection at db.example:5432"),
+    ],
     ids=["busy", "changed", "connection"],
 )
 def test_a_database_error_while_sending_is_a_passing_one(
@@ -617,7 +621,9 @@ def test_a_database_error_while_sending_is_a_passing_one(
     code, out, _ = fcon("data", "deliver", WAREHOUSE)
 
     assert code == 0 and ": applying" in out
-    assert deliveries(fcon)[0]["attempts"][0]["error_kind"] == "passing"
+    [attempt] = deliveries(fcon)[0]["attempts"]
+    assert attempt["error_kind"] == "passing"
+    assert "the server closed" not in attempt["error_message"]  # an address it names is never kept
 
 
 def test_an_error_recorded_after_the_lease_was_lost_leaves_the_delivery_to_the_next_run(

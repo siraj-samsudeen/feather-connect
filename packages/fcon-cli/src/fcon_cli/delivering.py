@@ -7,7 +7,8 @@ whose parent arrived and setting aside those past the route's `parent-wait-limit
 not done: it records the block as started, asks a "search_first" destination's `find()` about the
 changes an earlier attempt may have sent, writes the rest (or reverses them, for a delivery being
 reversed) while a timer on a connection of its own renews the attempt's lease, then records the
-answers. A passing error (a `Retry`, a connection's, the database busy or a row changed meanwhile) leaves the delivery applying for the next run;
+answers. A passing error (a `Retry`, a connection's, the database busy or unreachable, or a row changed
+meanwhile) counts as a try and leaves the delivery applying for the next run;
 `fc.Fail` or any other error fails it. Every stored text is cleaned of the project's secret values.
 
 The database's address leaves the environment before package code is imported (convention 16).
@@ -196,8 +197,13 @@ def work(session: Session, attempt: Started) -> tuple[Delivery, DeliveryState]:
         return delivery, _fail(session, attempt, "lasting", _reason(err))
 
 
+DATABASE_TROUBLE = "the database was busy or unreachable"  # never the driver's text, which names its address
+
+
 def _reason(err: BaseException) -> str:
-    """What an error says: a `Fail`'s or `Retry`'s reason, else its text, else its class."""
+    """What an error says: a `Fail`'s or `Retry`'s reason, else its text, else its class; the database's, fixed."""
+    if isinstance(err, psycopg.OperationalError):
+        return DATABASE_TROUBLE
     reason = err.reason if isinstance(err, (Fail, Retry)) else str(err)
     return reason or type(err).__name__
 
