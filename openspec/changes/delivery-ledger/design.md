@@ -223,3 +223,69 @@ developer's command, and the deliver task comes with issue 82.
   (unique, `ON CONFLICT DO NOTHING`). Tests: two starts of one slice, a move at an old version.
 - **A hold's reason, or a corrected id, injects into a page or a log.** Reasons are plain text
   checked at the API's edge (length, no control characters), as issue 57's reasons are.
+
+## Adversarial review of the design (owner's yes, 6-Dec-2026; reviewer Claude Sonnet)
+
+These amend the decisions above; where they differ, these win.
+
+**Level 1, fixed in the design:**
+
+1. **Maybe sent, from any cut-short attempt** (decision 4). The attempt records the block it is
+   sending (`block_started`), committed before the destination is called. A block is maybe sent
+   when any earlier attempt of the delivery started it and no `delivery_block` row exists for it,
+   whatever ended that attempt (crashed, retried or failed), as `fcon_sdk.core.sending` says.
+2. **An attempt holds a lease** (decision 4). A `running` attempt has `lease_ends_at`, from the
+   database's clock (ADR 0029), renewed with each block. `start` refuses while another attempt's
+   lease is live (*being delivered*), and ends a running attempt whose lease has passed as
+   `crashed`. Every service a sender calls checks its own attempt is still the running one.
+3. **No stale overwrite by a late delivery** (decisions 7, 8). A cross-reference keeps the commit
+   number it was applied at (`applied_commit`). Before a block is sent, and again in
+   `block_done`, a change whose key was already applied on that route at a higher commit is left
+   out and counted replaced (a `released`, `catch_up`, `replay` or retried set-aside record never
+   overwrites newer data). A replay is the exception the operator asked for: it is refused while
+   a newer one exists (decision 5), so it never meets this case.
+4. **No child is stranded by a parent racing it** (decision 8). `split_children` and the parent's
+   `block_done` take the same transaction lock per parent route and parent key (sorted), and a
+   child's waiting row is written under it, so a parent applied just before is seen and one
+   applied just after finds the row. `fcon data deliver` also releases, each run, waiting children
+   whose parent's cross-reference exists.
+5. **Secrets and personal data** (Threats). The services clean every stored text (an error's
+   message, a refusal's reason, an answer's reason) with the sender's masker before writing, never
+   trusting the caller; payloads keep personal fields as the version's blocks do (masked on show,
+   R10.5), and `follow` shows payloads only to a caller allowed personal data.
+
+**Level 2, fixed:**
+
+6. **One lock order, and a seal never stops on a delivery's race.** The order is: sealing locks
+   (slice id order), slice counters, the dataset's progress row, route-and-slice locks (sorted),
+   delivery rows (id order), cross-reference and waiting rows. A seal's automatic supersede reads
+   the failed delivery `FOR UPDATE`, skips it if it has moved, and never raises "changed by
+   someone else".
+7. **A route start takes only the progress row lock** (decision 6, ADR 0034). Seals read routes
+   after that lock, so it is enough, and it never blocks every slice's seals; the row is inserted
+   when absent.
+8. **A restart clears the route's old work.** Switching a route on again skips its deliveries
+   still waiting, held or failed, with the reason "restarted from the current state", before its
+   starting deliveries are made. Under `approval: always` every delivery the route gets is held,
+   whatever its kind, except one released by a decided hold.
+10. **A state delivery is frozen and pinned.** Every `state` delivery pins its commit, and the pin
+   goes when the delivery reaches a final state. Its content, its key order and its block size are
+   fixed at its first attempt; a delivery is superseded only before its first attempt or after it
+   failed. A slice the snapshot cannot give (a lost or expired version) fails the delivery as a
+   lasting error, naming it; the operator skips it or replays a later version.
+11. **Ties at one commit go by id** (UUIDv7, made in order), with a unique backstop on route,
+   slice, commit and kind for `starting`, `catch_up` and `moved_out`.
+12. **The task's delivery reference is added `NOT VALID`**, so a development database holding a
+   deliver task made before deliveries existed still upgrades.
+13. **Reversing** applies only to the latest applied delivery of a route and slice. A reverse that
+   fails leaves the delivery reversing, with its attempt and reason, and the next run tries again;
+   later deliveries of that slice wait behind it.
+
+**Deliberately not handled (level 3, and level 2 finding 9):** a delivery sent back to waiting
+after some of its blocks were done resumes at its first block not done, with no catch-up (its done
+blocks hold), so finding 9 needs nothing; a version sealed while an older release of the product
+runs after a rollback gets no deliveries (the repair waits for the first real rollback need); a
+`moved_out` delivery at the same commit as its slice's own `state` delivery sends the slice twice,
+harmlessly; a replay already waiting for the same version is not refused; a lost version found
+mid-send lets at most one more block through; a route transform changed between attempts can
+change a record's pieces. `waits_behind` is computed when shown, not stored.
