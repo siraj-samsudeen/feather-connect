@@ -289,3 +289,51 @@ runs after a rollback gets no deliveries (the repair waits for the first real ro
 harmlessly; a replay already waiting for the same version is not refused; a lost version found
 mid-send lets at most one more block through; a route transform changed between attempts can
 change a record's pieces. `waits_behind` is computed when shown, not stored.
+
+## Adversarial review of the design, round 2 (owner's yes, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. These amend everything above; where they differ, these win.
+
+**Level 2, fixed:**
+
+1. **A delete leaves a tombstone.** Applying a delete keeps the cross-reference row, marked
+   deleted, with the commit it was applied at, instead of removing it; the stale-overwrite guard
+   (round 1, fix 3) sees it, so a late upsert of an older commit never brings a deleted record
+   back. Parent before child ignores a deleted parent. Any newer answer for a key, a delete
+   included, replaces that key's open set-aside and waiting records on the route.
+2. **Tries count from the last move to waiting.** The delivery keeps the attempt number its tries
+   start from (`tries_from_attempt`), set by every move to waiting; a delivery sent again by an
+   operator gets the route's full tries.
+3. **Reversing is sent like a delivery.** `start` takes a reversing delivery as it takes a waiting
+   one: an attempt with its lease under the route-and-slice lock, so two senders never both call
+   the destination's `reverse`. A reverse that fails ends its attempt retried or failed and leaves
+   the delivery reversing; the next run tries again. Reversing is refused while a later delivery
+   of the slice is applying. Once reversed, the cross-references that delivery set are removed
+   (not marked deleted), so an older version may be replayed; the hub restores nothing itself:
+   what undoing means is the destination's `reverse` (R6.6).
+4. **Pins go at every final state.** `ledger.move` removes a `state` delivery's snapshot pin on
+   every move to applied, skipped, superseded, reversed or lost, not only in `finish`.
+5. **A hold never outlives its delivery.** A held delivery that leaves held other than by a
+   decision (an operator's skip, a restart) closes its hold as `withdrawn`, a state added to round
+   3's hold table, for the owner to confirm at the merge. A restart also marks the route's waiting
+   records replaced.
+6. **Late deliveries keep their records' commits.** A `released` delivery stands at the highest
+   commit of the records it carries, and the stale-overwrite guard compares each record's own
+   commit; a `catch_up` stands at its failed delivery's commit.
+7. **A lease is renewed while a block is in flight.** The sender renews its attempt's lease on a
+   timer (every third of the lease) while the destination is called, as the engine renews a
+   claim; a sender that cannot renew stops before recording the block.
+8. **A state delivery reads its slice once per attempt.** Its block count is kept at the first
+   attempt, and the slice's content is read once per attempt, not per block.
+9. **The stand-in keeps the database address from package code, and acts as the database.**
+   `fcon data deliver` removes the database's address from the environment before it imports the
+   project's code. Every `fcon data` command acts with the database's own access, on the server's
+   machine, as `fcon data read` does (`system:fcon-data`); rights checks apply to the API's
+   `fcon holds` and, later, to the deliver task's operators.
+
+**Deliberately not handled (level 3):** the stand-in can be pointed at a real destination by a
+developer who has the database's access (as `fcon data read` can write any dataset); a child
+released by its parent on a route needing approval is held again; a waiting answer from `start`
+is not a try (issue 82 counts tries); two waiting copies of one key released together keep the
+later commit's. The lock order of round 1 (finding 6) takes the per-parent-key locks after the
+delivery rows and before the cross-reference and waiting rows.
