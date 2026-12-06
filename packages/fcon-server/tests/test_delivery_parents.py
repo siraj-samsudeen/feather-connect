@@ -1,0 +1,260 @@
+"""Parent before child: a child's record waits for its parent's to reach the parent route (decision 8, twelve rounds).
+
+The routes here share one dataset of orders: `lines` is the child of `warehouse`, linked by the
+order's id, so each order is its own parent.
+"""
+
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from uuid import UUID
+
+import pytest
+from psycopg.types.json import Jsonb
+from server_kit import Ledger, a_catalog, an_order
+
+from fcon_server.delivery import listing, parents, recording, sending
+from fcon_server.delivery.order import Started
+from fcon_server.delivery.sending import Change
+from fcon_server.store.context import Context
+from fcon_server.store.tables import CROSS_REFERENCE
+from fcon_server.store.transaction import Store, Transaction
+
+pytestmark = pytest.mark.database
+
+
+@dataclass(frozen=True)
+class Family:
+    parent: Ledger
+    child: Ledger
+
+
+@pytest.fixture
+def family(store: Store, tenant: Context) -> Family:
+    """A route `warehouse` and its child route `lines`, of one dataset of orders."""
+    dataset_id, routes = a_catalog(store, tenant, {"warehouse": {}, "lines": {}})
+    parent = Ledger(store, tenant, dataset_id, routes["warehouse"])
+    child = Ledger(store, tenant, dataset_id, routes["lines"])
+    parent_name = parent.run(lambda tx: listing.route_name(tx, parent.route_id))
+    link = {"parent": {"dataset": "orders", "route": parent_name, "link_field": "order_id"}}
+    child.run(
+        lambda tx: tx.execute(
+            "UPDATE fcon.catalog_definition SET definition = definition || %(link)s"
+            " WHERE tenant_id = %(tenant_id)s AND entry_id = %(id)s",
+            {"link": Jsonb(link), "id": child.route_id},
+        )
+    )
+    return Family(parent, child)
+
+
+def changes_of(route: Ledger, attempt: Started) -> list[Change]:
+    return route.run(lambda tx: sending.block_changes(tx, attempt, 0).changes)
+
+
+def split(route: Ledger, attempt: Started) -> list[str]:
+    going = route.run(lambda tx: parents.split_children(tx, attempt, changes_of(route, attempt)))
+    return [change.key for change in going]
+
+
+@dataclass(frozen=True)
+class WaitingRow:
+    key: str
+    parent_key: str | None
+    state: str
+    released_delivery_id: UUID | None
+
+
+def waiting_rows(route: Ledger) -> list[WaitingRow]:
+    return route.run(
+        lambda tx: tx.fetch_all(
+            WaitingRow,
+            "SELECT key, parent_key, state, released_delivery_id FROM fcon.waiting_record"
+            " WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s ORDER BY key",
+            {"route_id": route.route_id},
+        )
+    )
+
+
+@dataclass(frozen=True)
+class Made:
+    id: UUID
+    kind: str
+    content: str
+    state: str
+    waiting_for_parent: int
+
+
+def made(route: Ledger) -> list[Made]:
+    return route.run(
+        lambda tx: tx.fetch_all(
+            Made,
+            "SELECT id, kind, content, state, waiting_for_parent FROM fcon.delivery"
+            " WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s ORDER BY commit_number, id",
+            {"route_id": route.route_id},
+        )
+    )
+
+
+def child_waiting(family: Family) -> Started:
+    """Seals order 1001, which both routes get, and starts the child's delivery, whose record waits."""
+    family.parent.read_in(an_order(1001))
+    attempt = family.child.started(family.child.deliveries()[0])
+    assert split(family.child, attempt) == []
+    return attempt
+
+
+def test_a_child_whose_parent_has_not_arrived_waits_for_it(family: Family):
+    child_waiting(family)
+
+    assert waiting_rows(family.child) == [WaitingRow("1001", "1001", "waiting", None)]
+    assert made(family.child)[0].waiting_for_parent == 1
+
+
+def test_a_child_whose_parent_arrived_goes(family: Family):
+    family.parent.read_in(an_order(1001))
+    family.parent.apply(family.parent.deliveries()[0])
+    attempt = family.child.started(family.child.deliveries()[0])
+
+    assert split(family.child, attempt) == ["1001"]
+    assert waiting_rows(family.child) == []
+
+
+def test_a_deleted_parent_counts_as_not_arrived(family: Family):
+    family.parent.read_in(an_order(1001))
+    parent_delivery = family.parent.deliveries()[0]
+
+    def tombstone(tx: Transaction) -> None:
+        values = {"route_id": family.parent.route_id, "dataset_id": family.parent.dataset_id, "key": "1001"}
+        tx.insert(
+            CROSS_REFERENCE,
+            {**values, "change_id": "1001", "delivery_id": parent_delivery, "applied_commit": 1, "is_deleted": True},
+        )
+
+    family.parent.run(tombstone)
+    attempt = family.child.started(family.child.deliveries()[0])
+
+    assert split(family.child, attempt) == []
+
+
+def test_every_change_of_a_route_with_no_parent_goes(warehouse: Ledger):
+    attempt = warehouse.started(warehouse.seal(an_order(1001)))
+
+    assert split(warehouse, attempt) == ["1001"]
+
+
+def test_a_parent_applied_releases_its_waiting_children_in_one_released_delivery(family: Family):
+    child_waiting(family)
+
+    family.parent.apply(family.parent.deliveries()[0])
+
+    released = [row for row in made(family.child) if row.kind == "released"]
+    assert [(row.content, row.state) for row in released] == [("records", "waiting")]
+    assert waiting_rows(family.child) == [WaitingRow("1001", "1001", "released", released[0].id)]
+
+
+def test_a_released_child_is_sent_from_its_version(family: Family):
+    first = child_waiting(family)
+    family.child.run(lambda tx: recording.block_done(tx, first, 0, []))
+    family.child.run(lambda tx: recording.finish(tx, first))
+    family.parent.apply(family.parent.deliveries()[0])
+    released = next(row for row in made(family.child) if row.kind == "released")
+
+    family.child.apply(released.id)
+
+    assert family.child.read(released.id).state == "applied"
+
+
+def test_release_ready_children_releases_those_whose_parent_is_there(family: Family):
+    child_waiting(family)
+    parent_delivery = family.parent.deliveries()[0]
+
+    def parent_arrived(tx: Transaction) -> None:
+        values = {"route_id": family.parent.route_id, "dataset_id": family.parent.dataset_id, "key": "1001"}
+        tx.insert(CROSS_REFERENCE, {**values, "change_id": "1001", "delivery_id": parent_delivery, "applied_commit": 1})
+
+    family.parent.run(parent_arrived)
+
+    released = family.child.run(lambda tx: parents.release_ready_children(tx, family.child.route_id))
+
+    assert len(released) == 1
+    assert [row.state for row in waiting_rows(family.child)] == ["released"]
+
+
+def test_release_ready_children_of_a_route_with_no_parent_releases_nothing(warehouse: Ledger):
+    assert warehouse.run(lambda tx: parents.release_ready_children(tx, warehouse.route_id)) == []
+
+
+def test_release_ready_children_with_no_parent_there_releases_nothing(family: Family):
+    child_waiting(family)
+
+    assert family.child.run(lambda tx: parents.release_ready_children(tx, family.child.route_id)) == []
+
+
+@dataclass(frozen=True)
+class SetAsideRow:
+    key: str
+    reason_kind: str
+    reason: str
+
+
+def test_a_child_waiting_past_the_routes_limit_is_set_aside_as_parent_missing(family: Family):
+    child_waiting(family)
+    family.child.run(
+        lambda tx: tx.execute(
+            "UPDATE fcon.waiting_record SET created_at = created_at - interval '2 days'"
+            " WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s",
+            {"route_id": family.child.route_id},
+        )
+    )
+
+    assert family.child.run(lambda tx: parents.expire_waiting_children(tx, family.child.route_id)) == 1
+
+    assert [row.state for row in waiting_rows(family.child)] == ["set_aside"]
+    rows = family.child.run(
+        lambda tx: tx.fetch_all(
+            SetAsideRow,
+            "SELECT key, reason_kind, reason FROM fcon.set_aside_record"
+            " WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s",
+            {"route_id": family.child.route_id},
+        )
+    )
+    assert rows == [SetAsideRow("1001", "parent_missing", "parent 1001 missing")]
+
+
+def test_a_child_within_the_routes_limit_keeps_waiting(family: Family):
+    child_waiting(family)
+
+    assert family.child.run(lambda tx: parents.expire_waiting_children(tx, family.child.route_id)) == 0
+
+
+def test_a_parent_applied_while_its_child_splits_is_seen_by_the_child(family: Family):
+    family.parent.read_in(an_order(1001))
+    parent_attempt = family.parent.started(family.parent.deliveries()[0])
+    child_attempt = family.child.started(family.child.deliveries()[0])
+    child_changes = changes_of(family.child, child_attempt)
+    parent_changes = changes_of(family.parent, parent_attempt)
+    going: list[list[Change]] = []
+
+    def child_splits(tx: Transaction) -> None:
+        going.append(parents.split_children(tx, child_attempt, child_changes))
+
+    with family.parent.store.transaction(family.parent.tenant) as tx:
+        answers = [recording.Answer.to(change, "applied", dest_id="W-1") for change in parent_changes]
+        recording.block_done(tx, parent_attempt, 0, answers)
+        racing = threading.Thread(target=family.child.run, args=(child_splits,))
+        racing.start()
+        time.sleep(0.5)
+        assert going == []
+    racing.join()
+
+    assert [[change.key for change in each] for each in going] == [["1001"]]
+    assert waiting_rows(family.child) == []
+
+
+def test_another_tenants_cross_references_are_not_read(warehouse: Ledger, new_tenant: Callable[[], Context]):
+    warehouse.apply(warehouse.seal(an_order(1001)))
+    name = warehouse.run(lambda tx: listing.route_name(tx, warehouse.route_id))
+
+    with pytest.raises(LookupError), warehouse.store.transaction(new_tenant()) as tx:
+        listing.cross_references(tx, name, "1001")

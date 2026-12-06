@@ -23,7 +23,7 @@ from uuid import UUID
 
 from fcon_sdk.core.keys import block_key
 from fcon_server.data.blocks import BlockRecord, encode_records
-from fcon_server.delivery import ledger
+from fcon_server.delivery import ledger, parents
 from fcon_server.delivery.ledger import Delivery, DeliveryState
 from fcon_server.delivery.order import Started
 from fcon_server.delivery.routes import route
@@ -110,6 +110,7 @@ def block_done(  # noqa: PLR0913  # the count left out and the masker are option
     """Marks the block done with its answers; gives False, writing nothing, when it was done already.
 
     `replaced_before` counts the changes `block_changes` left out because the route holds them newer.
+    On a parent route, the children waiting for the keys it took are released (`parents`).
     """
     delivery = running_delivery(tx, attempt)
     running = check_running(tx, attempt)
@@ -132,12 +133,14 @@ def block_done(  # noqa: PLR0913  # the count left out and the masker are option
         pairs = [(answer.change_id, _commit(delivery, answer)) for answer in taken]
         newer = held_newer(tx, delivery.route_id, pairs)
     taken = [answer for answer in taken if answer.change_id not in newer]
+    parent_keys = parents.children_to_release(tx, delivery.route_id, [a.key for a in taken if a.op != "delete"])
     _write_cross_references(tx, delivery, taken)
     refused = [answer for answer in cleaned if answer.outcome == "refused"]
     not_kept = sum(not _set_aside(tx, delivery, answer) for answer in refused)
     counted = [answer for answer in cleaned if answer.change_id not in newer]
     _add_counts(tx, delivery, counted, len(newer) + replaced_before, not_kept)
     _replace_older(tx, delivery, sorted({answer.key for answer in taken}))
+    parents.release_children(tx, delivery.route_id, parent_keys)
     return True
 
 

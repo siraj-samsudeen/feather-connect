@@ -25,7 +25,8 @@ class Route:
     `chosen` holds the code's values with the operator's over them; a setting neither gives is
     the product's default (`setting`). `dataset_id` is None while the catalog has no dataset of
     the name its definition gives. `can_reverse` says whether its destination implements
-    `reverse`, as the catalog records it (false when it says nothing).
+    `reverse`, as the catalog records it (false when it says nothing). A child route names its
+    parent route and the field of its records holding the parent's key (`parent_route`, `link_field`).
     """
 
     id: UUID
@@ -35,6 +36,8 @@ class Route:
     write_mode: str
     can_reverse: bool
     chosen: dict[str, str]
+    parent_route: str | None = None
+    link_field: str | None = None
 
     def setting(self, name: str) -> str:
         """The value in force of the route's setting `name`."""
@@ -55,7 +58,8 @@ class Route:
 _ROUTES = """
     SELECT e.id, e.name, e.package_version_id, ds.id AS dataset_id, d.definition ->> 'write_mode' AS write_mode,
         coalesce((d.definition -> 'destination' ->> 'can_reverse')::boolean, false) AS can_reverse,
-        COALESCE(d.definition -> 'settings', '{}'::jsonb) || COALESCE(o.chosen, '{}'::jsonb) AS chosen
+        COALESCE(d.definition -> 'settings', '{}'::jsonb) || COALESCE(o.chosen, '{}'::jsonb) AS chosen,
+        d.definition -> 'parent' ->> 'route' AS parent_route, d.definition -> 'parent' ->> 'link_field' AS link_field
     FROM fcon.catalog_entry e
     JOIN fcon.catalog_definition d
         ON d.tenant_id = e.tenant_id AND d.package_version_id = e.package_version_id AND d.entry_id = e.id

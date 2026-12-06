@@ -19,7 +19,7 @@ from fcon_server.delivery import holds, listing, operating, recording, sending, 
 from fcon_server.delivery.holds import Decided, HoldDecidedError, NoSuchHoldError
 from fcon_server.delivery.sending import Change
 from fcon_server.store.context import Context
-from fcon_server.store.tables import SET_ASIDE_RECORD
+from fcon_server.store.tables import HOLD, SET_ASIDE_RECORD
 from fcon_server.store.transaction import Transaction
 from fcon_server.users.rights import Caller, GrantMissingError, NotAllowedError, Role
 
@@ -490,3 +490,15 @@ def test_the_stale_overwrite_guard_applies_to_a_replay(warehouse: Ledger):
     replay = warehouse.run(lambda tx: operating.replay(tx, delivery_id, "again"))
 
     assert warehouse.run(lambda tx: sending.is_guarded(tx, warehouse.read(replay))) is True
+
+
+def test_a_hold_of_no_delivery_is_closed_by_its_decision_alone(warehouse: Ledger):
+    def shape_change(tx: Transaction) -> UUID:
+        values = {"kind": "shape_change", "dataset_id": warehouse.dataset_id, "state": "waiting"}
+        return UUID(str(tx.insert(HOLD, values)["id"]))
+
+    hold_id = warehouse.run(shape_change)
+
+    assert holds.decide(warehouse.store, approver(warehouse), hold_id, approve=True, reason="fine") == Decided(
+        hold_id, "approved", None
+    )
