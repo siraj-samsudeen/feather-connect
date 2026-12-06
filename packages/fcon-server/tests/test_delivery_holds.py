@@ -502,3 +502,15 @@ def test_a_hold_of_no_delivery_is_closed_by_its_decision_alone(warehouse: Ledger
     assert holds.decide(warehouse.store, approver(warehouse), hold_id, approve=True, reason="fine") == Decided(
         hold_id, "approved", None
     )
+
+
+def test_another_tenants_set_aside_and_waiting_records_are_not_read(
+    warehouse: Ledger, new_tenant: Callable[[], Context]
+):
+    records_held(warehouse, "1001")
+    other = new_tenant()
+
+    with pytest.raises(LookupError), warehouse.store.transaction(other) as tx:
+        listing.set_aside(tx, name_of(warehouse))
+    with pytest.raises(LookupError), warehouse.store.transaction(other) as tx:
+        listing.waiting(tx, name_of(warehouse))

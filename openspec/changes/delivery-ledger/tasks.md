@@ -26,14 +26,14 @@
 
 - [x] 3.1 The migration `20261206T0900Z_delivery_ledger.sql` (design § Tables), the task's delivery foreign key, the token's `is_hold_approver`; the store's table descriptions; the answers' days made by the upgrade beside the record blocks', and readiness's check of them
 - [x] 3.2 The state machine: every move of round 3's table allowed, every other refused; moves at the row version read
-- [ ] 3.3 Concurrency: two starts of one route and slice; a route start racing a seal (neither misses a commit); a block marked done twice writes once
+- [x] 3.3 Concurrency: two starts of one route and slice; a route start racing a seal (neither misses a commit); a block marked done twice writes once
 - [x] 3.4 Crash safety: a `running` attempt found by the next start is ended `crashed` and its first block not done is maybe sent
-- [ ] 3.5 Holds for records (approval per record): taken out, the rest delivered; approved → a released delivery; rejected → set aside "rejected"; a released record replaced when a newer version reached the route
-- [ ] 3.6 Lost versions mark their deliveries lost; a lost or expired version is refused for replay
-- [ ] 3.7 Tenants: another tenant's deliveries, holds, cross-references and set-aside records are never read or written
+- [x] 3.5 Holds for records (approval per record): taken out, the rest delivered; approved → a released delivery; rejected → set aside "rejected"; a released record replaced when a newer version reached the route
+- [x] 3.6 Lost versions mark their deliveries lost; a lost or expired version is refused for replay
+- [x] 3.7 Tenants: another tenant's deliveries, holds, cross-references and set-aside records are never read or written
 - [ ] 3.8 Secrets: an error message holding a project secret is stored masked
 - [ ] 3.9 `Destination.reverse` (optional) in the SDK, `implements` knows it; the catalog records whether a destination can reverse
-- [ ] 3.10 The approver grant on tokens: `fcon tokens add --approver`, listed, effective only with the user's grant; `Action.DECIDE_HOLDS`
+- [x] 3.10 The approver grant on tokens: `fcon tokens add --approver`, listed, effective only with the user's grant; `Action.DECIDE_HOLDS`
 - [ ] 3.11 The commands' parsing, output and the error helper's messages
 - [ ] 3.12 Docs: `docs/architecture.md` (the ledger), `docs/runbook.md` (a route stuck behind a failed delivery), `docs/requirements.md` § 7 (convention 18), `AGENTS.md` if a convention gains an exception
 
