@@ -28,6 +28,7 @@ from fcon_sdk.changes import Change, ChangeBlock
 from fcon_sdk.values import Partition
 from fcon_server.catalog.definitions import read_definitions
 from fcon_server.catalog.recording import record
+from fcon_server.data.snapshot import SnapshotError
 from fcon_server.delivery import sending as server_sending
 from fcon_server.delivery.order import Started
 from fcon_server.store.clock import SystemClock
@@ -653,3 +654,35 @@ def test_a_reverse_undoes_every_block_even_one_a_search_first_destination_finds(
     fcon("data", "deliver", WAREHOUSE)
 
     assert sent(project)[-1] == {"route": "warehouse", "kind": "reversed", "key": "1001"}
+
+
+def test_a_delivery_another_runner_finished_meanwhile_is_passed_over(
+    fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch
+):
+    read(fcon, project, "orders", {"order_id": 1001})
+    fcon("data", "deliver", WAREHOUSE)
+    applied = UUID(deliveries(fcon)[0]["id"])
+
+    def listed_before_it_was_applied(*_: object) -> list[UUID]:
+        return [applied]
+
+    monkeypatch.setattr("fcon_server.delivery.order.startable", listed_before_it_was_applied)
+
+    code, out, err = fcon("data", "deliver", WAREHOUSE)
+
+    assert (code, out, err) == (0, "", "")
+
+
+def test_a_delivery_whose_slice_cannot_be_read_is_said_and_passed_over(
+    fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch
+):
+    read(fcon, project, "orders", {"order_id": 1001})
+
+    def unreadable(*_: object) -> None:
+        raise SnapshotError("the base of commit 1 expired")
+
+    monkeypatch.setattr("fcon_server.delivery.order.start", unreadable)
+
+    code, out, _ = fcon("data", "deliver", WAREHOUSE)
+
+    assert code == 0 and "the base of commit 1 expired" in out

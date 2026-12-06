@@ -42,8 +42,9 @@ from fcon_sdk.core.keys import block_key, idem_key
 from fcon_sdk.core.sending import find_before_write, outcomes_or_retry
 from fcon_sdk.settings import Settings
 from fcon_sdk.values import Partition
+from fcon_server.data.snapshot import SnapshotError
 from fcon_server.delivery import ledger, listing, operating, order, parents, recording, sending
-from fcon_server.delivery.ledger import Delivery, DeliveryState
+from fcon_server.delivery.ledger import Delivery, DeliveryState, StateMoveError
 from fcon_server.delivery.order import LEASE, Started
 from fcon_server.delivery.recording import Answer, ErrorKind
 from fcon_server.store.context import Context
@@ -154,7 +155,7 @@ def deliver(settings: DatabaseSettings, name: str, folder: Path, out: TextIO) ->
         found = order.startable(tx, route_id)
     failed = False
     for delivery_id in found:
-        answer = _start(store, context, delivery_id)
+        answer = _start(store, context, delivery_id, out)
         if not isinstance(answer, Started):
             continue
         delivery, state = work(Session(store, context, sender), answer)
@@ -163,12 +164,22 @@ def deliver(settings: DatabaseSettings, name: str, folder: Path, out: TextIO) ->
     return SOME_FAILED if failed else 0
 
 
-def _start(store: Store, context: Context, delivery_id: UUID) -> object:
-    """Starts the delivery; one another sender holds is waited for until its lease passes, as after a crash."""
+def _start(store: Store, context: Context, delivery_id: UUID, out: TextIO) -> object:
+    """Starts the delivery; one another sender holds is waited for until its lease passes, as after a crash.
+
+    One another runner finished since it was listed gives None; one whose slice can no longer be
+    read is said on `out` and gives None: the route's other deliveries are worked all the same.
+    """
     deadline = time.monotonic() + LEASE.total_seconds() * 2
     while True:
-        with store.transaction(context) as tx:
-            answer = order.start(tx, delivery_id)
+        try:
+            with store.transaction(context) as tx:
+                answer = order.start(tx, delivery_id)
+        except StateMoveError:
+            return None
+        except SnapshotError as err:
+            print(f"delivery {delivery_id}: {err}", file=out)
+            return None
         if not isinstance(answer, order.BeingDelivered) or time.monotonic() > deadline:
             return answer
         time.sleep(LEASE.total_seconds() / 10)
