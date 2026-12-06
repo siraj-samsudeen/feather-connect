@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import psycopg
 import pytest
 
 from fcon_cli import delivering
@@ -31,7 +32,7 @@ from fcon_server.delivery import sending as server_sending
 from fcon_server.delivery.order import Started
 from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
-from fcon_server.store.errors import ChangedBySomeoneElseError
+from fcon_server.store.errors import BusyError, ChangedBySomeoneElseError
 from fcon_server.store.ids import new_id
 from fcon_server.store.migrate import upgrade
 from fcon_server.store.pool import OneConnectionEach
@@ -596,3 +597,42 @@ def test_a_delivery_another_sender_holds_is_left_to_it(fcon: Fcon, project: Path
     code, out, _ = fcon("data", "deliver", WAREHOUSE)
 
     assert code == 0 and out == ""
+
+
+@pytest.mark.parametrize(
+    "error",
+    [BusyError(), ChangedBySomeoneElseError(), psycopg.OperationalError("the server closed the connection")],
+    ids=["busy", "changed", "connection"],
+)
+def test_a_database_error_while_sending_is_a_passing_one(
+    fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+):
+    read(fcon, project, "orders", {"order_id": 1001})
+
+    def broken(*_: object) -> None:
+        raise error
+
+    monkeypatch.setattr(delivering, "send_block", broken)
+
+    code, out, _ = fcon("data", "deliver", WAREHOUSE)
+
+    assert code == 0 and ": applying" in out
+    assert deliveries(fcon)[0]["attempts"][0]["error_kind"] == "passing"
+
+
+def test_an_error_recorded_after_the_lease_was_lost_leaves_the_delivery_to_the_next_run(
+    fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch
+):
+    read(fcon, project, "orders", {"order_id": 1001})
+    read(fcon, project, "orders", {"order_id": 1002})
+    (project / "fail").touch()
+
+    def lease_lost(_: object, attempt: Started, *__: object, **___: object) -> str:
+        raise server_sending.LeaseLostError(attempt)
+
+    monkeypatch.setattr("fcon_server.delivery.recording.fail", lease_lost)
+
+    code, out, err = fcon("data", "deliver", WAREHOUSE)
+
+    assert code == 0, err
+    assert out.count(": applying") == 1 and "Traceback" not in err

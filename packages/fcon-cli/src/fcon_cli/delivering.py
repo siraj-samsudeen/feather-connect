@@ -7,7 +7,7 @@ whose parent arrived and setting aside those past the route's `parent-wait-limit
 not done: it records the block as started, asks a "search_first" destination's `find()` about the
 changes an earlier attempt may have sent, writes the rest (or reverses them, for a delivery being
 reversed) while a timer on a connection of its own renews the attempt's lease, then records the
-answers. A passing error (a `Retry`, a connection's) leaves the delivery applying for the next run;
+answers. A passing error (a `Retry`, a connection's, the database busy or a row changed meanwhile) leaves the delivery applying for the next run;
 `fc.Fail` or any other error fails it. Every stored text is cleaned of the project's secret values.
 
 The database's address leaves the environment before package code is imported (convention 16).
@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 from uuid import UUID
+
+import psycopg
 
 from fcon_cli import problems
 from fcon_cli.data import ACTOR, printable
@@ -44,6 +46,7 @@ from fcon_server.delivery.ledger import Delivery, DeliveryState
 from fcon_server.delivery.order import LEASE, Started
 from fcon_server.delivery.recording import Answer, ErrorKind
 from fcon_server.store.context import Context
+from fcon_server.store.errors import BusyError, ChangedBySomeoneElseError
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store, Transaction
 from fcon_server.users.tenant import request_tenant
@@ -187,7 +190,7 @@ def work(session: Session, attempt: Started) -> tuple[Delivery, DeliveryState]:
             return delivery, ledger.read(tx, delivery.id).state
     except sending.LeaseLostError:
         return delivery, "applying"
-    except (Retry, OSError) as err:
+    except (Retry, OSError, BusyError, ChangedBySomeoneElseError, psycopg.OperationalError) as err:
         return delivery, _fail(session, attempt, "passing", _reason(err))
     except Exception as err:  # noqa: BLE001 - any error of the destination's is a lasting one, said in the ledger
         return delivery, _fail(session, attempt, "lasting", _reason(err))
@@ -200,9 +203,16 @@ def _reason(err: BaseException) -> str:
 
 
 def _fail(session: Session, attempt: Started, kind: ErrorKind, reason: str) -> DeliveryState:
-    """Records the attempt's error, cleaned of secrets; gives the delivery's state after it."""
-    with session.store.transaction(session.context) as tx:
-        return recording.fail(tx, attempt, kind, reason, mask=session.sender.mask.text)
+    """Records the attempt's error, cleaned of secrets; gives the delivery's state after it.
+
+    An attempt whose lease was lost meanwhile (its block ran past the route's time-limit) records
+    nothing: the delivery stays applying, for the next run to find.
+    """
+    try:
+        with session.store.transaction(session.context) as tx:
+            return recording.fail(tx, attempt, kind, reason, mask=session.sender.mask.text)
+    except sending.LeaseLostError:
+        return "applying"
 
 
 @dataclass(frozen=True)
