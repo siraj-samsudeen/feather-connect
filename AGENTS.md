@@ -158,6 +158,12 @@ weekly as a report, the Windows and macOS tests do not block, Dependabot propose
 18. The change that closes an issue updates the Issues and Status of its requirements in
     `docs/requirements.md` § 7 in the same PR. Checked by review.
 
+**Adversarial reviews** (owner, 6-Dec-2026). An adversarial review the owner agreed to runs up
+to **5 rounds**, not 3: after each round's fixes, another round runs while the last one found
+anything at level 1 or 2, and it stops at the first round that finds none. After the fifth, stop
+and propose the next step to the owner. Ordinary reviews keep the limit of 3 in § Review
+guidelines.
+
 **Who decides** (owner, 23-Nov-2026; the full table is in [`docs/process.md`](docs/process.md)).
 The owner decides scope, the agreed design, the proposal and specs, every ADR, and the merge. The
 developer running a build approves its design and tasks. A product question the agreed design does
