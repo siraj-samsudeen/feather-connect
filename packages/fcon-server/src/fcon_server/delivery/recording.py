@@ -138,6 +138,9 @@ def block_done(  # noqa: PLR0913  # the count left out and the masker are option
         pairs = [(answer.change_id, _commit(delivery, answer)) for answer in taken]
         newer = held_newer(tx, delivery.route_id, pairs)
     taken = [answer for answer in taken if answer.change_id not in newer]
+    # The parent-key locks come before the cross-references are written: a child splitting at the same
+    # time takes the same lock before it reads them, so it sees this parent's references, or this block
+    # finds its waiting row (design point 4); taken after, the two would lock in opposite orders.
     parent_keys = parents.children_to_release(tx, delivery.route_id, [a.key for a in taken if a.op != "delete"])
     _write_cross_references(tx, delivery, taken)
     refused = [answer for answer in cleaned if answer.outcome == "refused"]
@@ -329,10 +332,11 @@ def _replace_older(tx: Transaction, delivery: Delivery, keys: list[str]) -> None
     if not keys:
         return
     params = {"route_id": delivery.route_id, "keys": keys, "commit_number": delivery.commit_number}
-    for found in tx.fetch_all(_Open, _OPEN_SET_ASIDE, params):
-        tx.update(SET_ASIDE_RECORD, {"id": found.id}, {"state": "replaced"}, found.row_version)
+    # Waiting rows before set-aside rows: the order deciding a hold and setting a waiting record aside lock them in.
     for found in tx.fetch_all(_Open, _WAITING, params):
         tx.update(WAITING_RECORD, {"id": found.id}, {"state": "replaced"}, found.row_version)
+    for found in tx.fetch_all(_Open, _OPEN_SET_ASIDE, params):
+        tx.update(SET_ASIDE_RECORD, {"id": found.id}, {"state": "replaced"}, found.row_version)
 
 
 def finish(tx: Transaction, attempt: Started) -> None:
