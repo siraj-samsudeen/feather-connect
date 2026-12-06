@@ -325,3 +325,83 @@ def test_a_failed_delivery_of_another_slice_is_not_superseded(
     read_once(store, tenant, dataset_id, [an_order(1002, day="2026-10-19")], [ON_19_OCT])
 
     assert state_of(store, tenant, failed) == "failed"
+
+
+def test_a_superseded_delivery_names_the_one_that_superseded_it(
+    store: Store, tenant: Context, new_catalog: NewCatalog, set_setting: SetSetting
+):
+    dataset_id, routes = new_catalog(tenant, {"warehouse": {}})
+    set_setting(tenant, routes["warehouse"], "supersede-automatically", "on")
+    read_once(store, tenant, dataset_id, [an_order(1001)], None)
+    failed = fail_first_delivery(store, tenant, dataset_id)
+
+    read_once(store, tenant, dataset_id, [an_order(1001, amount="12.00")], [ON_18_OCT])
+
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(
+            Id,
+            "SELECT superseded_by_id AS id FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": failed},
+        )
+    assert found is not None and found.id == deliveries_ids(store, tenant, dataset_id)[-1]
+
+
+def deliveries_ids(store: Store, tenant: Context, dataset_id: UUID) -> list[UUID]:
+    with store.transaction(tenant) as tx:
+        return [
+            row.id
+            for row in tx.fetch_all(
+                Id,
+                "SELECT id FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s"
+                " ORDER BY id",
+                {"dataset_id": dataset_id},
+            )
+        ]
+
+
+@dataclass(frozen=True)
+class Pin:
+    commit_number: int
+    reason: str
+
+
+def test_a_delivery_of_a_slices_state_pins_its_commit(store: Store, tenant: Context, new_catalog: NewCatalog):
+    dataset_id, _ = new_catalog(tenant, {"warehouse": {"write_mode": "replace_slice"}})
+
+    read_once(store, tenant, dataset_id, [an_order(1001)], None)
+
+    [delivery_id] = deliveries_ids(store, tenant, dataset_id)
+    with store.transaction(tenant) as tx:
+        pins = tx.fetch_all(
+            Pin,
+            "SELECT commit_number, reason FROM fcon.snapshot_pin"
+            " WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s",
+            {"dataset_id": dataset_id},
+        )
+    assert pins == [Pin(1, f"delivery {delivery_id}")]
+
+
+def test_a_delivery_of_changes_pins_nothing(store: Store, tenant: Context, new_catalog: NewCatalog):
+    dataset_id, _ = new_catalog(tenant, {"warehouse": {}})
+
+    read_once(store, tenant, dataset_id, [an_order(1001)], None)
+
+    with store.transaction(tenant) as tx:
+        pins = tx.fetch_all(
+            Pin,
+            "SELECT commit_number, reason FROM fcon.snapshot_pin"
+            " WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s",
+            {"dataset_id": dataset_id},
+        )
+    assert pins == []
+
+
+def test_records_moved_out_of_one_slice_to_two_send_its_state_once(
+    store: Store, tenant: Context, new_catalog: NewCatalog
+):
+    dataset_id, _ = new_catalog(tenant, {"warehouse": {"write_mode": "replace_slice"}})
+    read_once(store, tenant, dataset_id, [an_order(1001), an_order(1002)], None)
+
+    read_once(store, tenant, dataset_id, [an_order(1001, day="2026-10-19"), an_order(1002, day="2026-10-20")], None)
+
+    assert [made.kind for made in deliveries(store, tenant, dataset_id)].count("moved_out") == 1

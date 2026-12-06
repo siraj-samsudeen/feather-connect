@@ -1,0 +1,354 @@
+"""What a sender records: a block done with its answers, then the attempt finished or failed (design decisions 4 and 7).
+
+`block_done` marks a block done once (`ON CONFLICT DO NOTHING` on the delivery and number); a
+second call writes nothing else. In the same transaction: the block's answers, per change what
+was sent and what the destination answered, as one zstd Parquet block of `fcon.delivery_answer`,
+written set-based without an audit record (ADR 0022); the route's cross-references of what was
+applied or already current (a delete removes its row; a known destination id is kept when the
+answer gives none), set-based and never over one applied at a higher commit (adversarial review
+3), whose changes count as replaced instead; a set-aside record per refused change; the
+delivery's counts; and an open set-aside record of the route and key a newer version applied,
+replaced (HC-10). Every text stored is cleaned by the sender's masker first (adversarial review 5).
+
+`finish` applies the delivery once every block is done, and lets a state delivery's pinned
+commit go; `fail` ends the attempt: a lasting error, or a passing one at the route's last try,
+fails the delivery; another passing one leaves it applying for the next run.
+"""
+
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+from uuid import UUID
+
+from fcon_sdk.core.keys import block_key
+from fcon_server.data.blocks import BlockRecord, encode_records
+from fcon_server.data.snapshot import unpin
+from fcon_server.delivery import ledger
+from fcon_server.delivery.ledger import Delivery, DeliveryState
+from fcon_server.delivery.making import pin_reason
+from fcon_server.delivery.order import Started
+from fcon_server.delivery.routes import route
+from fcon_server.delivery.sending import Change, Operation, blocks_to_send, check_running, held_newer, running_delivery
+from fcon_server.store.ids import new_id
+from fcon_server.store.tables import DELIVERY, DELIVERY_ATTEMPT, DELIVERY_BLOCK, SET_ASIDE_RECORD
+from fcon_server.store.transaction import Transaction
+
+type Outcome = Literal["applied", "already_current", "refused", "skipped", "unanswered"]
+type Masker = Callable[[str], str]
+type ErrorKind = Literal["passing", "lasting"]
+
+_TAKEN = frozenset({"applied", "already_current"})  # the destination holds the change: its cross-reference is kept
+
+
+def unmasked(text: str) -> str:
+    """The text as it is: the masker of a sender with no secrets to hide."""
+    return text
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What the destination answered for one change, with what was sent and where the change's record is."""
+
+    change_id: str
+    key: str
+    op: Operation
+    payload: Any
+    outcome: Outcome
+    dest_id: str | None = None
+    reason: str | None = None
+    block_number: int = 0
+    row_index: int = 0
+
+    @classmethod
+    def to(
+        cls,
+        change: Change,
+        outcome: Outcome,
+        *,
+        dest_id: str | None = None,
+        reason: str | None = None,
+        payload: Any = None,
+    ) -> Answer:
+        """The answer to `change`; what was sent is its fields unless `payload` says otherwise."""
+        sent = change.fields if payload is None else payload
+        return cls(
+            change.change_id,
+            change.key,
+            change.op,
+            sent,
+            outcome,
+            dest_id,
+            reason,
+            change.block_number,
+            change.row_index,
+        )
+
+
+class BlocksNotDoneError(Exception):
+    """A delivery asked to finish with blocks not done."""
+
+
+def block_done(  # noqa: PLR0913  # the count left out and the masker are options beside what is recorded
+    tx: Transaction,
+    attempt: Started,
+    block: int,
+    answers: Sequence[Answer],
+    *,
+    replaced_before: int = 0,
+    mask: Masker = unmasked,
+) -> bool:
+    """Marks the block done with its answers; gives False, writing nothing, when it was done already.
+
+    `replaced_before` counts the changes `block_changes` left out because the route holds them newer.
+    """
+    delivery = running_delivery(tx, attempt)
+    running = check_running(tx, attempt)
+    marked = tx.insert_if_absent(
+        DELIVERY_BLOCK,
+        {
+            "delivery_id": delivery.id,
+            "number": block,
+            "idempotency_key": block_key(str(delivery.id), block),
+            "attempt_id": running.id,
+        },
+    )
+    if marked is None:
+        return False
+    cleaned = [_cleaned(answer, mask) for answer in answers]
+    _write_answers(tx, delivery, running.id, block, cleaned)
+    taken = [answer for answer in cleaned if answer.outcome in _TAKEN]
+    newer = held_newer(tx, delivery.route_id, delivery.commit_number, [answer.change_id for answer in taken])
+    taken = [answer for answer in taken if answer.change_id not in newer]
+    _write_cross_references(tx, delivery, taken)
+    refused = [answer for answer in cleaned if answer.outcome == "refused"]
+    for answer in refused:
+        _set_aside(tx, delivery, answer)
+    _add_counts(
+        tx, delivery, [answer for answer in cleaned if answer.change_id not in newer], len(newer) + replaced_before
+    )
+    _replace_set_aside(tx, delivery, sorted({answer.key for answer in taken}))
+    return True
+
+
+def _cleaned(answer: Answer, mask: Masker) -> Answer:
+    """The answer with its reason cleaned by the masker."""
+    if answer.reason is None:
+        return answer
+    return Answer(
+        answer.change_id,
+        answer.key,
+        answer.op,
+        answer.payload,
+        answer.outcome,
+        answer.dest_id,
+        mask(answer.reason),
+        answer.block_number,
+        answer.row_index,
+    )
+
+
+_ANSWER_ROWS = """
+    CREATE TEMPORARY TABLE IF NOT EXISTS new_answer (
+        tenant_id text NOT NULL, id uuid NOT NULL, attempt_id uuid NOT NULL, delivery_id uuid NOT NULL,
+        block_number integer NOT NULL, row_count integer NOT NULL, data bytea NOT NULL
+    ) ON COMMIT DROP
+"""
+_WRITE_ANSWERS = """
+    INSERT INTO fcon.delivery_answer
+        (tenant_id, id, created_at, created_by, attempt_id, delivery_id, block_number, row_count, data)
+    SELECT a.tenant_id, a.id, %(stamped_at)s, %(stamped_by)s, a.attempt_id, a.delivery_id, a.block_number,
+        a.row_count, a.data
+    FROM pg_temp.new_answer a WHERE a.tenant_id = %(tenant_id)s
+"""
+
+
+def _write_answers(tx: Transaction, delivery: Delivery, attempt_id: UUID, block: int, answers: list[Answer]) -> None:
+    """Writes the block's answers as one Parquet block, set-based, with no audit record (ADR 0022)."""
+    records = [
+        BlockRecord(
+            {
+                "change_id": answer.change_id,
+                "key": answer.key,
+                "op": answer.op,
+                "payload": json.dumps(answer.payload, default=str, sort_keys=True),
+                "outcome": answer.outcome,
+                "dest_id": answer.dest_id,
+                "reason": answer.reason,
+            }
+        )
+        for answer in answers
+    ]
+    tx.execute(_ANSWER_ROWS)
+    row = (new_id(), attempt_id, delivery.id, block, len(records), encode_records(records))
+    tx.copy_rows("new_answer", ["id", "attempt_id", "delivery_id", "block_number", "row_count", "data"], [row])
+    tx.execute(_WRITE_ANSWERS, tx.stamp())
+    tx.execute("DELETE FROM pg_temp.new_answer")
+
+
+_TAKEN_ROWS = """
+    CREATE TEMPORARY TABLE IF NOT EXISTS taken_change (
+        tenant_id text NOT NULL, id uuid NOT NULL, key text COLLATE pg_c_utf8 NOT NULL,
+        change_id text COLLATE pg_c_utf8 NOT NULL, destination_id text, is_delete boolean NOT NULL
+    ) ON COMMIT DROP
+"""
+_REMOVE_DELETED = """
+    DELETE FROM fcon.cross_reference x USING pg_temp.taken_change c
+    WHERE x.tenant_id = %(tenant_id)s AND c.tenant_id = x.tenant_id AND c.is_delete
+        AND x.route_id = %(route_id)s AND x.change_id = c.change_id AND x.applied_commit <= %(commit_number)s
+"""
+_KEEP_TAKEN = """
+    INSERT INTO fcon.cross_reference AS x (tenant_id, id, route_id, dataset_id, key, change_id, destination_id,
+        delivery_id, applied_commit, created_at, created_by, updated_at, updated_by, row_version)
+    SELECT c.tenant_id, c.id, %(route_id)s, %(dataset_id)s, c.key, c.change_id, c.destination_id, %(delivery_id)s,
+        %(commit_number)s, %(stamped_at)s, %(stamped_by)s, %(stamped_at)s, %(stamped_by)s, 1
+    FROM pg_temp.taken_change c WHERE c.tenant_id = %(tenant_id)s AND NOT c.is_delete
+    ON CONFLICT (tenant_id, route_id, change_id) DO UPDATE SET
+        key = EXCLUDED.key, destination_id = coalesce(EXCLUDED.destination_id, x.destination_id),
+        delivery_id = EXCLUDED.delivery_id, applied_commit = EXCLUDED.applied_commit,
+        updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by, row_version = x.row_version + 1
+    WHERE x.applied_commit <= EXCLUDED.applied_commit
+"""
+
+
+def _write_cross_references(tx: Transaction, delivery: Delivery, taken: list[Answer]) -> None:
+    """Keeps the route's cross-references of the changes the destination holds, set-based (ADR 0022).
+
+    A delete removes its row; another change's row is added or updated, unless one applied at a
+    higher commit is there.
+    """
+    if not taken:
+        return
+    tx.execute(_TAKEN_ROWS)
+    rows = [(new_id(), answer.key, answer.change_id, answer.dest_id, answer.op == "delete") for answer in taken]
+    tx.copy_rows("taken_change", ["id", "key", "change_id", "destination_id", "is_delete"], rows)
+    params = {
+        "route_id": delivery.route_id,
+        "dataset_id": delivery.dataset_id,
+        "delivery_id": delivery.id,
+        "commit_number": delivery.commit_number,
+    }
+    tx.execute(_REMOVE_DELETED, params)
+    tx.execute(_KEEP_TAKEN, {**params, **tx.stamp()})
+    tx.execute("DELETE FROM pg_temp.taken_change")
+
+
+def _set_aside(tx: Transaction, delivery: Delivery, answer: Answer) -> None:
+    """Sets the refused change's record aside on the route, pointing to its record, with the reason."""
+    tx.insert(
+        SET_ASIDE_RECORD,
+        {
+            "dataset_id": delivery.dataset_id,
+            "route_id": delivery.route_id,
+            "version_id": delivery.version_id,
+            "block_number": answer.block_number,
+            "row_index": answer.row_index,
+            "key": answer.key,
+            "reason_kind": "refused",
+            "reason": answer.reason or "refused by the destination",
+            "state": "open",
+            "delivery_id": delivery.id,
+        },
+    )
+
+
+@dataclass(frozen=True)
+class _Counts:
+    """The delivery's counts as they stand, and its row version."""
+
+    applied: int
+    already_current: int
+    refused: int
+    set_aside: int
+    replaced: int
+    row_version: int
+
+
+_COUNTS = """
+    SELECT applied, already_current, refused, set_aside, replaced, row_version FROM fcon.delivery
+    WHERE tenant_id = %(tenant_id)s AND id = %(id)s
+"""
+
+
+def _add_counts(tx: Transaction, delivery: Delivery, answers: list[Answer], replaced: int) -> None:
+    """Adds the block's answers to the delivery's counts, and `replaced`: the changes the route holds newer.
+
+    `answers` leaves those out, so none counts twice.
+    """
+    now = tx.fetch_one(_Counts, _COUNTS, {"id": delivery.id})
+    if now is None:  # pragma: no cover - the delivery is locked by this transaction
+        raise LookupError(delivery.id)
+    outcomes = [answer.outcome for answer in answers]
+    refused = outcomes.count("refused")
+    values = {
+        "applied": now.applied + outcomes.count("applied"),
+        "already_current": now.already_current + outcomes.count("already_current"),
+        "refused": now.refused + refused,
+        "set_aside": now.set_aside + refused,
+        "replaced": now.replaced + replaced,
+    }
+    tx.update(DELIVERY, {"id": delivery.id}, values, now.row_version)
+
+
+@dataclass(frozen=True)
+class _Open:
+    """An open set-aside record to replace."""
+
+    id: UUID
+    row_version: int
+
+
+# Its own commit: its version's, else the delivery's that set it aside.
+_OPEN_OLDER = """
+    SELECT s.id, s.row_version FROM fcon.set_aside_record s
+    LEFT JOIN fcon.version v ON v.tenant_id = %(tenant_id)s AND v.id = s.version_id
+    LEFT JOIN fcon.delivery d ON d.tenant_id = %(tenant_id)s AND d.id = s.delivery_id
+    WHERE s.tenant_id = %(tenant_id)s AND s.route_id = %(route_id)s AND s.state = 'open' AND s.key = ANY(%(keys)s)
+        AND coalesce(v.commit_number, d.commit_number) < %(commit_number)s
+    ORDER BY s.id FOR UPDATE OF s
+"""
+
+
+def _replace_set_aside(tx: Transaction, delivery: Delivery, keys: list[str]) -> None:
+    """Replaces the route's open set-aside records of these keys that are older than the delivery (HC-10)."""
+    if not keys:
+        return
+    params = {"route_id": delivery.route_id, "keys": keys, "commit_number": delivery.commit_number}
+    for found in tx.fetch_all(_Open, _OPEN_OLDER, params):
+        tx.update(SET_ASIDE_RECORD, {"id": found.id}, {"state": "replaced"}, found.row_version)
+
+
+def finish(tx: Transaction, attempt: Started) -> None:
+    """Applies the delivery: its attempt succeeded, its pinned commit let go.
+
+    Raises `BlocksNotDoneError` while a block is not done, and `LeaseLostError` as every service.
+    """
+    left = blocks_to_send(tx, attempt)
+    if left:
+        raise BlocksNotDoneError(f"delivery {attempt.delivery_id} has {len(left)} block(s) not done")
+    delivery = running_delivery(tx, attempt)
+    running = check_running(tx, attempt)
+    tx.update(DELIVERY_ATTEMPT, {"id": running.id}, {"state": "succeeded", "ended_at": tx.now()}, running.row_version)
+    ledger.move(tx, delivery, "applied")
+    if delivery.content == "state":
+        unpin(tx, delivery.dataset_id, pin_reason(delivery.id))
+
+
+def fail(tx: Transaction, attempt: Started, kind: ErrorKind, message: str, *, mask: Masker = unmasked) -> DeliveryState:
+    """Ends the attempt with the error, its message cleaned by the masker; gives the delivery's state after.
+
+    A lasting error, or a passing one at the route's last try, fails the delivery; another passing
+    one ends the attempt `retried` and leaves the delivery applying.
+    """
+    delivery = running_delivery(tx, attempt)
+    running = check_running(tx, attempt)
+    last_try = attempt.attempt >= int(route(tx, delivery.route_id).setting("tries"))
+    fails = kind == "lasting" or last_try
+    values = {"error_kind": kind, "error_message": mask(message), "ended_at": tx.now()}
+    tx.update(
+        DELIVERY_ATTEMPT, {"id": running.id}, {"state": "failed" if fails else "retried", **values}, running.row_version
+    )
+    if not fails:
+        return delivery.state
+    ledger.move(tx, delivery, "failed")
+    return "failed"

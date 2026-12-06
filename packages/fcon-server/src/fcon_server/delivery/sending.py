@@ -67,7 +67,7 @@ def check_running(tx: Transaction, attempt: Started) -> RunningAttempt:
     return found
 
 
-def _delivery(tx: Transaction, attempt: Started) -> Delivery:
+def running_delivery(tx: Transaction, attempt: Started) -> Delivery:
     """The attempt's delivery, locked, once the attempt is checked; `LookupError` when the tenant has none."""
     delivery = ledger.read(tx, attempt.delivery_id, held=True)
     check_running(tx, attempt)
@@ -88,14 +88,14 @@ _BLOCK_STARTED = """
 
 def renew(tx: Transaction, attempt: Started, lease: timedelta = LEASE) -> None:
     """Moves the attempt's lease to end `lease` from the database's now."""
-    _delivery(tx, attempt)
+    running_delivery(tx, attempt)
     found = check_running(tx, attempt)
     tx.execute(_RENEW, {"id": found.id, "lease": lease})
 
 
 def mark_block_started(tx: Transaction, attempt: Started, block: int, lease: timedelta = LEASE) -> None:
     """Records that the attempt starts sending `block`, and renews its lease; commit it before sending."""
-    _delivery(tx, attempt)
+    running_delivery(tx, attempt)
     found = check_running(tx, attempt)
     tx.execute(_BLOCK_STARTED, {"id": found.id, "block": block, "lease": lease})
 
@@ -150,7 +150,7 @@ _STARTED_BEFORE = """
 
 def blocks_to_send(tx: Transaction, attempt: Started) -> list[BlockToSend]:
     """The delivery's blocks no `delivery_block` row marks done, in order, each maybe sent or not."""
-    delivery = _delivery(tx, attempt)
+    delivery = running_delivery(tx, attempt)
     params = {"delivery_id": delivery.id, "number": attempt.attempt}
     done = {row.number for row in tx.fetch_all(_Number, _DONE, params)}
     started = {row.number for row in tx.fetch_all(_Number, _STARTED_BEFORE, params)}
@@ -163,7 +163,7 @@ def blocks_to_send(tx: Transaction, attempt: Started) -> list[BlockToSend]:
 
 def block_changes(tx: Transaction, attempt: Started, block: int) -> BlockOfChanges:
     """The changes of the delivery's block `block`, without those the route holds newer."""
-    delivery = _delivery(tx, attempt)
+    delivery = running_delivery(tx, attempt)
     if delivery.content == "changes":
         changes = _version_changes(tx, delivery, block)
     elif delivery.content == "state":

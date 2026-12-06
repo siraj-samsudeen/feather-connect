@@ -9,6 +9,9 @@ route's `approval: always` each delivery is made held, with its hold. Under
 `supersede-automatically: on` a version that holds everything (a complete one, or a state)
 supersedes the route's failed deliveries of its slice, and its delivery is switched to the state.
 
+A delivery that sends a state pins its commit in the snapshot until it is applied (adversarial
+review 10); a superseded delivery names the one that superseded it.
+
 Lock order (the design's adversarial review, point 6): after the seal's locks, the route-and-slice
 locks, sorted, then delivery rows in id order. A failed delivery that moved meanwhile is skipped,
 never "changed by someone else".
@@ -18,11 +21,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
+from fcon_server.data.snapshot import pin
 from fcon_server.data.versions import VersionKind
 from fcon_server.delivery import ledger
 from fcon_server.delivery.ledger import Content, Delivery, DeliveryKind
 from fcon_server.delivery.order import lock_slices
 from fcon_server.delivery.routes import Route, routes_of
+from fcon_server.store.ids import new_id
 from fcon_server.store.tables import DELIVERY, HOLD
 from fcon_server.store.transaction import Transaction
 
@@ -57,7 +62,7 @@ def add_deliveries(tx: Transaction, dataset_id: UUID, sealed: Sequence[Sealed]) 
     lock_slices(tx, [(route.id, partition_id) for route in routes for partition_id in _slices(route, sealed)])
     for route in routes:
         for version in sealed:
-            _add(tx, dataset_id, route, _live(tx, route, version))
+            _live(tx, dataset_id, route, version)
             if route.replaces_slices:
                 for old in version.moved_from:
                     _add(tx, dataset_id, route, _New(old, None, version.commit_number, "moved_out", "state"))
@@ -72,13 +77,25 @@ def _slices(route: Route, sealed: Sequence[Sealed]) -> list[UUID]:
     ]
 
 
-def _live(tx: Transaction, route: Route, version: Sealed) -> _New:
-    """The version's live delivery for the route; a state when the route replaces slices or it supersedes."""
+def _live(tx: Transaction, dataset_id: UUID, route: Route, version: Sealed) -> None:
+    """Adds the version's live delivery for the route, superseding the route's failed ones of the slice when it may.
+
+    It sends the slice's state when the route replaces slices, or when it supersedes a delivery.
+    """
     content: Content = "state" if route.replaces_slices else "changes"
     holds_everything = version.kind == "complete" or content == "state"
-    if route.setting("supersede-automatically") == "on" and holds_everything and _supersede(tx, route, version):
+    failed = (
+        _failed(tx, route, version) if route.setting("supersede-automatically") == "on" and holds_everything else []
+    )
+    if failed:
         content = "state"
-    return _New(version.partition_id, version.version_id, version.commit_number, "live", content)
+    new = _New(version.partition_id, version.version_id, version.commit_number, "live", content)
+    delivery_id = _add(tx, dataset_id, route, new)
+    if delivery_id is None:  # pragma: no cover - a version is sealed once; the unique index is the backstop
+        return
+    for delivery in failed:
+        reason = f"superseded by commit {version.commit_number}"
+        ledger.move(tx, delivery, "superseded", {"reason": reason, "superseded_by_id": delivery_id})
 
 
 _FAILED = (
@@ -91,24 +108,31 @@ _FAILED = (
 )
 
 
-def _supersede(tx: Transaction, route: Route, version: Sealed) -> bool:
-    """Supersedes the route's failed deliveries of the version's slice; gives whether there was one.
+def _failed(tx: Transaction, route: Route, version: Sealed) -> list[Delivery]:
+    """The route's failed deliveries of the version's slice, before its commit, locked.
 
     Read `FOR UPDATE`: a row that moved meanwhile no longer matches, so it is skipped.
     """
     params = {"route_id": route.id, "partition_id": version.partition_id, "commit_number": version.commit_number}
-    failed = tx.fetch_all(Delivery, _FAILED, params)
-    for delivery in failed:
-        ledger.move(tx, delivery, "superseded", {"reason": f"superseded by commit {version.commit_number}"})
-    return bool(failed)
+    return tx.fetch_all(Delivery, _FAILED, params)
 
 
-def _add(tx: Transaction, dataset_id: UUID, route: Route, new: _New) -> None:
-    """Adds the delivery unless it is there already; held, with its hold, when the route needs approval."""
+def pin_reason(delivery_id: UUID) -> str:
+    """Why a state delivery pins its commit: it names the delivery, which lets the pin go when applied."""
+    return f"delivery {delivery_id}"
+
+
+def _add(tx: Transaction, dataset_id: UUID, route: Route, new: _New) -> UUID | None:
+    """Adds the delivery unless it is there already, and gives its id, or None.
+
+    Held, with its hold, when the route needs approval; a state pins its commit.
+    """
     held = route.setting("approval") == "always"
+    delivery_id = new_id()
     key = tx.insert_if_absent(
         DELIVERY,
         {
+            "id": delivery_id,
             "route_id": route.id,
             "dataset_id": dataset_id,
             "partition_id": new.partition_id,
@@ -120,14 +144,19 @@ def _add(tx: Transaction, dataset_id: UUID, route: Route, new: _New) -> None:
             "package_version_id": route.package_version_id,
         },
     )
-    if key is not None and held:
+    if key is None:
+        return None
+    if held:
         tx.insert(
             HOLD,
             {
                 "kind": "delivery",
                 "route_id": route.id,
                 "dataset_id": dataset_id,
-                "delivery_id": key["id"],
+                "delivery_id": delivery_id,
                 "state": "waiting",
             },
         )
+    if new.content == "state":
+        pin(tx, dataset_id, new.commit_number, pin_reason(delivery_id))
+    return delivery_id
