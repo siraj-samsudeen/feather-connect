@@ -337,3 +337,43 @@ released by its parent on a route needing approval is held again; a waiting answ
 is not a try (issue 82 counts tries); two waiting copies of one key released together keep the
 later commit's. The lock order of round 1 (finding 6) takes the per-parent-key locks after the
 delivery rows and before the cross-reference and waiting rows.
+
+## Adversarial review of the design, round 3 (owner's yes, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. These amend everything above; where they differ, these win.
+
+**Level 2, fixed:**
+
+1. **Reversing restores the cross-reference it replaced.** A cross-reference keeps the value its
+   last delivery replaced (the previous id, commit, delivery and deleted mark). Reversing a
+   delivery puts that previous value back, and removes the row only when that delivery made it.
+   Only the latest applied delivery of a route and slice may be reversed, and none older than one
+   already reversed, so one previous value is enough.
+2. **A reverse has tries too.** The move to reversing sets `tries_from_attempt`. After the route's
+   last try, or a lasting error, the sender stops: the delivery stays reversing with the reason
+   "the reverse is stuck: <error>", its slice waits behind it, and an operator reverses it again
+   (which gives it fresh tries) once the destination is fixed.
+3. **Renewal stops at the route's time limit.** The renewal timer runs on a connection of its own,
+   never the one recording the block, and stops renewing once the block has run longer than the
+   route's `time-limit`; the sender then loses its lease and the block counts as maybe sent.
+4. **A restart closes every open hold of the route.** Delivery holds and records holds are
+   withdrawn. Approving a records hold carries only its records still waiting; with none left, it
+   closes with no delivery.
+5. **A pin per delivery; a catch-up reads the latest state.** Each `state` delivery holds a pin of
+   its own (the pin's id on the delivery), so finishing one never drops another's. A `catch_up`
+   stands at, and reads, the slice's last commit when the skip is made, and is pinned at once, so
+   compaction cannot have passed it.
+6. **A route that replaces whole slices is sent whole slices.** The stale-overwrite guard never
+   leaves a record out of a `state` delivery of a replace-whole-slices route: the slice it sends is
+   complete or it would delete what it leaves out.
+
+**Level 3, decided in one line each:** a destination's `reverse` must be safe to repeat (a crash
+after it reversed and before the hub recorded it calls it again), which `Destination.reverse`'s
+description says; every transaction lock's key includes the tenant; rejecting a delivery hold
+skips its changes for good with no catch-up, unlike an operator's skip of a failed delivery,
+because the approver refused that content.
+
+**Deliberately not handled (level 3):** tombstones are kept while the dataset exists (pruning
+comes with retention, issue 37); a route restarted from the current state is not sent the deletes
+made while it was off, on a route that writes by key (its page says it restarted from the current
+state).
