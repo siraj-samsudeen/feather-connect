@@ -226,8 +226,13 @@ def slice_as_of(store: Store, context: Context, dataset: Dataset, partition_id: 
     the read needs is no longer kept; `LookupError` for a slice that is not the dataset's.
     """
     with store.transaction(context) as tx:
-        _check_commit(tx, dataset, commit_number)
-        return _as_of(tx, dataset, _partition(tx, dataset, partition_id), commit_number)
+        return content_as_of(tx, dataset, partition_id, commit_number)
+
+
+def content_as_of(tx: Transaction, dataset: Dataset, partition_id: UUID, commit_number: int) -> Content:
+    """`slice_as_of` inside the caller's transaction, for a delivery that sends a slice's state."""
+    _check_commit(tx, dataset, commit_number)
+    return _as_of(tx, dataset, _partition(tx, dataset, partition_id), commit_number)
 
 
 def record_as_of(store: Store, context: Context, dataset: Dataset, key: str, commit_number: int) -> RecordAsOf | None:
@@ -380,7 +385,7 @@ def compact(
     built = build_base(store, context, dataset, partition_id, commit_number)
     swap_base(store, context, built)
     with store.transaction(context) as tx:
-        _expire_unneeded_bases(tx, dataset)
+        _expire_unneeded_bases(tx, dataset.id)
     return built.id
 
 
@@ -395,15 +400,33 @@ def add_pin(store: Store, context: Context, dataset: Dataset, commit_number: int
     """
     with store.transaction(context) as tx:
         _check_commit(tx, dataset, commit_number)
-        row = tx.insert(SNAPSHOT_PIN, {"dataset_id": dataset.id, "commit_number": commit_number, "reason": reason})
+        return pin(tx, dataset.id, commit_number, reason)
+
+
+def pin(tx: Transaction, dataset_id: UUID, commit_number: int, reason: str) -> UUID:
+    """Pins the dataset's commit inside the caller's transaction, unchecked, and gives the pin's id.
+
+    For a commit the caller knows the dataset has reached, such as a delivery's that a seal gave.
+    """
+    row = tx.insert(SNAPSHOT_PIN, {"dataset_id": dataset_id, "commit_number": commit_number, "reason": reason})
     return cast(UUID, row["id"])
+
+
+def unpin(tx: Transaction, dataset_id: UUID, reason: str) -> None:
+    """Removes the dataset's pins given for `reason`, then expires the replaced bases no pin needs any more."""
+    tx.execute(
+        "DELETE FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s"
+        " AND reason = %(reason)s",
+        {"dataset_id": dataset_id, "reason": reason},
+    )
+    _expire_unneeded_bases(tx, dataset_id)
 
 
 def remove_pin(store: Store, context: Context, dataset: Dataset, pin_id: UUID) -> None:
     """Removes the pin, then expires the replaced bases of the dataset that no pin needs any more."""
     with store.transaction(context) as tx:
         tx.execute("DELETE FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": pin_id})
-        _expire_unneeded_bases(tx, dataset)
+        _expire_unneeded_bases(tx, dataset.id)
 
 
 @dataclass(frozen=True)
@@ -440,9 +463,9 @@ def _remove_bases(tx: Transaction, base_ids: list[UUID]) -> None:
     tx.execute("DELETE FROM fcon.snapshot_base WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s)", params)
 
 
-def _expire_unneeded_bases(tx: Transaction, dataset: Dataset) -> None:
+def _expire_unneeded_bases(tx: Transaction, dataset_id: UUID) -> None:
     """Expires the dataset's replaced bases that no pin needs: their blocks removed, their rows kept as `expired`."""
-    unneeded = tx.fetch_all(_ReplacedBase, _UNNEEDED, {"dataset_id": dataset.id})
+    unneeded = tx.fetch_all(_ReplacedBase, _UNNEEDED, {"dataset_id": dataset_id})
     tx.execute(_REMOVE_BLOCKS, {"ids": [base.id for base in unneeded]})
     for base in unneeded:
         tx.update(SNAPSHOT_BASE, {"id": base.id}, {"state": "expired"}, base.row_version)

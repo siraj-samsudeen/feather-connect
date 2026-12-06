@@ -6,6 +6,7 @@ one flow of the test's tenant.
 `record_package`: a recorder of a package of a test's own, from its code, as a worker hosts it.
 `force_task`, `force_run` and `force_worker`: set a task's, a run's or a worker's columns by hand, for the engine's tests that
 need a state no move makes yet, or a time the database's clock can't be moved to (ADR 0029).
+`warehouse`: a route of a dataset by day, and what the ledger's tests do to it (`server_kit.Ledger`).
 `new_catalog`: a maker of a dataset and its routes in a tenant's catalog, and `set_setting`, a setter of an
 operator's value of an entry's setting, for the ledger's tests.
 `api`: a client of the whole app, the environment "staging", on the session's database; `make_token`, the maker of
@@ -23,6 +24,7 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.types.json import Jsonb
+from server_kit import Ledger, a_catalog
 
 from fcon_sdk import import_declarations
 from fcon_sdk.catalog import catalog_definitions
@@ -32,7 +34,7 @@ from fcon_server.catalog.recording import record
 from fcon_server.signing import SecretKeys
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
-from fcon_server.store.tables import CATALOG_DEFINITION, CATALOG_ENTRY, OPERATOR_SETTING, PACKAGE_VERSION, PARTITION
+from fcon_server.store.tables import CATALOG_ENTRY, OPERATOR_SETTING, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
@@ -88,47 +90,17 @@ type Routes = Mapping[str, Mapping[str, object]]
 type NewCatalog = Callable[[Context, Routes], tuple[UUID, dict[str, UUID]]]
 
 
-def _entry(store: Store, context: Context, kind: str, name: str, version: UUID, definition: object) -> UUID:
-    """Adds one catalog entry of the version's package, its definition in that version, and gives the entry's id."""
-    package = name.split(".")[0]
-    with store.transaction(context) as tx:
-        entry = tx.insert(
-            CATALOG_ENTRY,
-            {"kind": kind, "name": name, "package": package, "package_version_id": version, "is_in_code": True},
-        )
-        values = {"package_version_id": version, "entry_id": entry["id"], "name": name, "definition": Jsonb(definition)}
-        tx.insert(CATALOG_DEFINITION, values)
-    assert isinstance(entry["id"], UUID)
-    return entry["id"]
-
-
 @pytest.fixture
 def new_catalog(store: Store) -> NewCatalog:
     """A maker of a dataset and its routes, each route given as its name and its definition's own items."""
+    return lambda context, routes: a_catalog(store, context, routes)
 
-    def make(context: Context, routes: Routes) -> tuple[UUID, dict[str, UUID]]:
-        """Records a package version declaring a dataset and the routes; gives the dataset's id and the routes'."""
-        package = f"shop-{secrets.token_hex(3)}"
-        with store.transaction(context) as tx:
-            version = tx.insert(PACKAGE_VERSION, {"package": package, "version": "1.0", "checksum": "0" * 64})
-        version_id = version["id"]
-        assert isinstance(version_id, UUID)
-        dataset = f"{package}.orders"
-        dataset_id = _entry(store, context, "dataset", dataset, version_id, {"name": dataset, "key": "order_id"})
-        route_ids = {
-            name: _entry(
-                store,
-                context,
-                "route",
-                f"{package}.{name}",
-                version_id,
-                {"name": f"{package}.{name}", "dataset": dataset, "write_mode": "upsert", **items},
-            )
-            for name, items in routes.items()
-        }
-        return dataset_id, route_ids
 
-    return make
+@pytest.fixture
+def warehouse(store: Store, tenant: Context) -> Ledger:
+    """The route `warehouse` of a dataset by day of the test's tenant, which upserts."""
+    dataset_id, routes = a_catalog(store, tenant, {"warehouse": {}})
+    return Ledger(store, tenant, dataset_id, routes["warehouse"])
 
 
 @pytest.fixture

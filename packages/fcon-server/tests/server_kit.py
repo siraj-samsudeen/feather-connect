@@ -1,16 +1,30 @@
-"""Rows the server's tests make inside a transaction of their own, imported by name (pytest's `pythonpath`).
+"""Rows the server's tests make, imported by name (pytest's `pythonpath`).
 
 `a_delivery`: a waiting delivery of a route, dataset and slice of its own, for a deliver task to
 name now that a task's delivery is a foreign key (delivery-ledger).
+`a_catalog`: a dataset by day of its own and its routes, recorded in a package version of their own.
+`Ledger`: one route of such a dataset, with what the ledger's tests do to it: seal records, start
+a delivery, move it, read it.
 """
 
 import secrets
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from fcon_server.store.tables import CATALOG_ENTRY, DELIVERY, PACKAGE_VERSION, PARTITION
-from fcon_server.store.transaction import Transaction
+from fcon_sdk.core.partitions import Field, Scheme, Values
+from fcon_server.data.reading import ReadSettings, start_read
+from fcon_server.data.versions import Dataset
+from fcon_server.delivery import ledger, order
+from fcon_server.delivery.order import BeingDelivered, Paused, Started, WaitingBehind
+from fcon_server.store.context import Context
+from fcon_server.store.tables import CATALOG_DEFINITION, CATALOG_ENTRY, DELIVERY, PACKAGE_VERSION, PARTITION
+from fcon_server.store.transaction import Store, Transaction
+
+BY_DAY = Scheme((Field("day", "day", "ordered_at"),))
+DATASET_DEFINITION = {"key": "order_id", "partition": [vars(field) for field in BY_DAY.fields], "time_zone": "UTC"}
 
 
 def a_delivery(tx: Transaction) -> UUID:
@@ -44,3 +58,111 @@ def a_delivery(tx: Transaction) -> UUID:
         },
     )
     return UUID(str(delivery["id"]))
+
+
+def _entry(tx: Transaction, kind: str, name: str, version: object, definition: object) -> UUID:
+    """Adds one catalog entry of the version's package and its definition in that version; gives the entry's id."""
+    entry = tx.insert(
+        CATALOG_ENTRY,
+        {"kind": kind, "name": name, "package": name.split(".")[0], "package_version_id": version, "is_in_code": True},
+    )
+    values = {"package_version_id": version, "entry_id": entry["id"], "name": name, "definition": Jsonb(definition)}
+    tx.insert(CATALOG_DEFINITION, values)
+    return UUID(str(entry["id"]))
+
+
+def a_catalog(
+    store: Store, context: Context, routes: Mapping[str, Mapping[str, object]]
+) -> tuple[UUID, dict[str, UUID]]:
+    """Records a package version declaring the dataset `<package>.orders`, by day, and the routes.
+
+    Each route is given as its name and its definition's own items. Gives the dataset's id and the routes'.
+    """
+    package = f"shop-{secrets.token_hex(3)}"
+    dataset = f"{package}.orders"
+    with store.transaction(context) as tx:
+        version = tx.insert(PACKAGE_VERSION, {"package": package, "version": "1.0", "checksum": "0" * 64})["id"]
+        dataset_id = _entry(tx, "dataset", dataset, version, {"name": dataset, **DATASET_DEFINITION})
+        route_ids = {
+            name: _entry(
+                tx,
+                "route",
+                f"{package}.{name}",
+                version,
+                {"name": f"{package}.{name}", "dataset": dataset, "write_mode": "upsert", **items},
+            )
+            for name, items in routes.items()
+        }
+    return dataset_id, route_ids
+
+
+def an_order(order_id: int, day: str = "2026-10-18", amount: str = "10.00") -> dict[str, object]:
+    """An order of the day `day`."""
+    return {"order_id": order_id, "ordered_at": f"{day}T09:30:00+00:00", "amount": amount}
+
+
+@dataclass(frozen=True)
+class _Id:
+    """A row's id."""
+
+    id: UUID
+
+
+@dataclass
+class Ledger:
+    """A route of a dataset by day of its own, and what the ledger's tests do to it."""
+
+    store: Store
+    tenant: Context
+    dataset_id: UUID
+    route_id: UUID
+
+    @property
+    def dataset(self) -> Dataset:
+        """The dataset as a read knows it."""
+        return Dataset(self.dataset_id, "order_id", BY_DAY)
+
+    def seal(self, *records: dict[str, object], slices: list[Values] | None = None, block_size: int = 1000) -> UUID:
+        """Reads and seals the records, `block_size` to a records block; gives the id of the route's newest delivery."""
+        read = start_read(self.store, self.tenant, self.dataset, slices, ReadSettings(block_size=block_size))
+        read.add(list(records))
+        read.seal()
+        return self.deliveries()[-1]
+
+    def deliveries(self) -> list[UUID]:
+        """The route's deliveries, by commit then id."""
+        with self.store.transaction(self.tenant) as tx:
+            found = tx.fetch_all(
+                _Id,
+                "SELECT id FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s"
+                " ORDER BY commit_number, id",
+                {"route_id": self.route_id},
+            )
+        return [row.id for row in found]
+
+    def start(self, delivery_id: UUID) -> Started | WaitingBehind | Paused | BeingDelivered:
+        """Starts the delivery in a transaction of its own."""
+        with self.store.transaction(self.tenant) as tx:
+            return order.start(tx, delivery_id)
+
+    def started(self, delivery_id: UUID) -> Started:
+        """Starts the delivery, which must start."""
+        answer = self.start(delivery_id)
+        assert isinstance(answer, Started), answer
+        return answer
+
+    def move(self, delivery_id: UUID, *states: ledger.DeliveryState) -> None:
+        """Moves the delivery through `states`, one transaction each."""
+        for state in states:
+            with self.store.transaction(self.tenant) as tx:
+                ledger.move(tx, ledger.read(tx, delivery_id), state)
+
+    def read(self, delivery_id: UUID) -> ledger.Delivery:
+        """The delivery's row as it is now."""
+        with self.store.transaction(self.tenant) as tx:
+            return ledger.read(tx, delivery_id)
+
+    def run[T](self, work: Callable[[Transaction], T]) -> T:
+        """Runs `work` in a transaction of the tenant's own and gives what it gives."""
+        with self.store.transaction(self.tenant) as tx:
+            return work(tx)

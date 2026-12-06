@@ -1,4 +1,4 @@
-"""A route as the ledger reads it: its catalog entry, its current definition and its settings in force.
+"""A route as the ledger reads it: its catalog entry, its current definition and its settings in force; its dataset.
 
 A route belongs to the dataset its current definition names (`fcon_sdk.catalog`'s `dataset`). A
 setting's value in force is the operator's, else the code's, else the product's default, as
@@ -6,9 +6,12 @@ setting's value in force is the operator's, else the code's, else the product's 
 """
 
 from dataclasses import dataclass
+from typing import Any, cast
 from uuid import UUID
 
+from fcon_sdk.core.partitions import Field, Scheme
 from fcon_server.catalog.known_settings import Kind, setting_named
+from fcon_server.data.versions import Dataset
 from fcon_server.store.transaction import Transaction
 
 
@@ -65,3 +68,33 @@ def route(tx: Transaction, route_id: UUID) -> Route:
     if found is None:
         raise LookupError(f"no route {route_id} in the code")
     return found
+
+
+@dataclass(frozen=True)
+class _DatasetDefinition:
+    """A dataset's current definition in the catalog."""
+
+    definition: dict[str, Any]
+
+
+_DATASET = """
+    SELECT d.definition FROM fcon.catalog_entry e
+    JOIN fcon.catalog_definition d
+        ON d.tenant_id = e.tenant_id AND d.package_version_id = e.package_version_id AND d.entry_id = e.id
+    WHERE e.tenant_id = %(tenant_id)s AND d.tenant_id = %(tenant_id)s AND e.id = %(id)s
+"""
+
+
+def dataset_of(tx: Transaction, dataset_id: UUID) -> Dataset:
+    """The dataset as its current definition gives it: its key and its partition scheme.
+
+    Raises `LookupError` when the catalog has no such dataset.
+    """
+    found = tx.fetch_one(_DatasetDefinition, _DATASET, {"id": dataset_id})
+    if found is None:
+        raise LookupError(f"no dataset {dataset_id} in the catalog")
+    definition = found.definition
+    # Any: each a Field's own attributes, as the catalog wrote them
+    fields = cast(list[dict[str, Any]], definition.get("partition", []))
+    scheme = Scheme(tuple(Field(**each) for each in fields), str(definition.get("time_zone", "UTC")))
+    return Dataset(dataset_id, str(definition["key"]), scheme)
