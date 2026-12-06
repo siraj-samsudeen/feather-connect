@@ -3,6 +3,8 @@
 `RIGHTS` maps each action to the least role it needs, and `require` checks a caller against it,
 in the service layer that the dashboard, the API and the command line all call. The role is read
 fresh on each request. A refusal is audited against the tenant, as the caller (design point 11).
+Deciding holds needs a grant besides the role (delivery-ledger, design decision 9):
+`require_hold_approver`.
 """
 
 from dataclasses import dataclass
@@ -40,6 +42,8 @@ class Action(StrEnum):
     RETRY_TASKS = "retry tasks"
     CHECK_PROJECT = "check a project"
     MANAGE_TOKENS = "manage API tokens"
+    # The delivery ledger (delivery-ledger, design decision 9), with the approver grant besides.
+    DECIDE_HOLDS = "decide holds"
 
 
 RIGHTS = {
@@ -52,6 +56,7 @@ RIGHTS = {
     Action.RETRY_TASKS: Role.OPERATOR,
     Action.CHECK_PROJECT: Role.DEVELOPER,
     Action.MANAGE_TOKENS: Role.ADMINISTRATOR,
+    Action.DECIDE_HOLDS: Role.OPERATOR,
 }
 
 
@@ -59,12 +64,14 @@ RIGHTS = {
 class Caller:
     """Who asks: the request's or command's context, the role it acts with, and whether it may see personal data.
 
-    `may_see_personal_data` is an API token's grant (server-commands, design decision 1).
+    `may_see_personal_data` is an API token's grant (server-commands, design decision 1);
+    `may_decide_holds` the approver grant, a token's and its user's both (delivery-ledger, decision 9).
     """
 
     context: Context
     role: Role
     may_see_personal_data: bool = False
+    may_decide_holds: bool = False
 
 
 class NotAllowedError(Exception):
@@ -82,6 +89,28 @@ class NotAllowedError(Exception):
         return f"only {article} {least} or above may {self.action}"
 
 
+class GrantMissingError(Exception):
+    """The caller's role is enough, but it lacks the grant the action needs besides."""
+
+
+def _refuse(store: Store, caller: Caller, refused: Exception) -> None:
+    """Writes a `refused` audit record against the tenant, saying why, in a transaction of its own."""
+    with store.transaction(caller.context) as tx:
+        tx.refuse(TENANT, "", str(refused))
+
+
+def require_hold_approver(store: Store, caller: Caller) -> None:
+    """Refuses a caller below an operator, or without the approver grant, as `require` refuses one.
+
+    Raises `NotAllowedError`, or `GrantMissingError` saying the right is missing, each audited.
+    """
+    require(store, caller, Action.DECIDE_HOLDS)
+    if not caller.may_decide_holds:
+        refused = GrantMissingError("deciding holds needs the right to decide holds")
+        _refuse(store, caller, refused)
+        raise refused
+
+
 def require(store: Store, caller: Caller, action: Action) -> None:
     """Refuses a caller whose role is below the least one `action` needs.
 
@@ -90,6 +119,5 @@ def require(store: Store, caller: Caller, action: Action) -> None:
     """
     if caller.role.rank < RIGHTS[action].rank:
         refused = NotAllowedError(action)
-        with store.transaction(caller.context) as tx:
-            tx.refuse(TENANT, "", str(refused))
+        _refuse(store, caller, refused)
         raise refused

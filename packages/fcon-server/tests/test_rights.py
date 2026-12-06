@@ -13,7 +13,16 @@ from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.pool import OneConnectionEach
 from fcon_server.store.transaction import Store
-from fcon_server.users.rights import RIGHTS, Action, Caller, NotAllowedError, Role, require
+from fcon_server.users.rights import (
+    RIGHTS,
+    Action,
+    Caller,
+    GrantMissingError,
+    NotAllowedError,
+    Role,
+    require,
+    require_hold_approver,
+)
 
 CONTEXT = Context(tenant_id="default", actor="user:1", request_id="r-1")
 # An allowed action never reaches the database.
@@ -111,3 +120,31 @@ def test_a_refusal_names_the_least_role_the_action_needs():
 
 def test_a_caller_may_not_see_personal_data_unless_granted():
     assert Caller(CONTEXT, Role.DEVELOPER).may_see_personal_data is False
+
+
+def test_an_operator_with_the_approver_grant_may_decide_holds():
+    require_hold_approver(NO_DATABASE, Caller(CONTEXT, Role.OPERATOR, may_decide_holds=True))
+
+
+@pytest.mark.database
+def test_a_viewer_with_the_approver_grant_decides_no_holds(store: Store, tenant: Context):
+    with pytest.raises(NotAllowedError):
+        require_hold_approver(store, Caller(tenant, Role.VIEWER, may_decide_holds=True))
+
+
+@pytest.mark.database
+def test_an_operator_without_the_grant_is_refused_naming_the_right(store: Store, tenant: Context):
+    with pytest.raises(GrantMissingError, match="deciding holds needs the right to decide holds"):
+        require_hold_approver(store, Caller(tenant, Role.OPERATOR))
+
+
+@pytest.mark.database
+def test_a_refusal_for_a_missing_grant_is_audited(store: Store, tenant: Context, database_url: str):
+    with pytest.raises(GrantMissingError):
+        require_hold_approver(store, Caller(tenant, Role.OPERATOR))
+
+    with psycopg.connect(database_url) as connection:
+        reasons = connection.execute(
+            "SELECT reason FROM fcon.audit WHERE tenant_id = %s AND action = 'refused'", [tenant.tenant_id]
+        ).fetchall()
+    assert reasons == [("deciding holds needs the right to decide holds",)]

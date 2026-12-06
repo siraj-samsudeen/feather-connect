@@ -30,12 +30,13 @@ ONE_TIME_PASSWORD_BYTES = 18  # 24 characters, none of them a space
 
 @dataclass(frozen=True)
 class NewUser:
-    """A user an administrator asks to add: the name and password typed, the role, a display name."""
+    """A user an administrator asks to add: the name and password typed, the role, a display name, the approver grant."""
 
     name: str
     password: str
     role: Role = Role.VIEWER
     display_name: str | None = None
+    is_hold_approver: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,6 +112,7 @@ def add_user(store: Store, caller: Caller, new: NewUser) -> AddedUser:
                     "state": ACTIVE,
                     "password_hash": password_hash,
                     "must_choose_password": not first,
+                    "is_hold_approver": new.is_hold_approver,
                 },
             )
     except AlreadyExistsError:

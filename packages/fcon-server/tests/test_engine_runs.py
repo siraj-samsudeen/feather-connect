@@ -15,6 +15,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.attempts import LastingError, fail, finish
 from fcon_server.engine.claims import ClaimedTask, claim
@@ -290,7 +291,10 @@ def test_a_deliver_task_does_not_hold_its_run_open(store: Store, tenant: Context
     claimed = claim_one(store, tenant)
     with store.transaction(tenant) as tx:
         add_task(
-            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
+            tx,
+            NewTask(
+                kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=a_delivery(tx)
+            ),
         )
 
     with store.transaction(tenant) as tx:
@@ -537,7 +541,10 @@ def test_cancelling_a_run_leaves_its_deliver_tasks(store: Store, tenant: Context
     run_id = running_run(store, tenant, flow_id, force_run)
     with store.transaction(tenant) as tx:
         deliver = add_task(
-            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
+            tx,
+            NewTask(
+                kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=a_delivery(tx)
+            ),
         )
     assert deliver is not None
 
@@ -819,7 +826,9 @@ def test_a_failed_deliver_task_does_not_fail_a_days_run(
     """The owner's answer 3 on #43 (3-Dec-2026): only a failed plan, read or seal task fails it."""
     run_id = days_run(store, tenant, flow_id)
     seal_task_of(store, tenant, run_id, flow_id, new_partition(tenant), force_task, "done")
-    deliver = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
+    with store.transaction(tenant) as tx:
+        delivery_id = a_delivery(tx)
+    deliver = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=delivery_id)
     with store.transaction(tenant) as tx:
         deliver_id = add_task(tx, deliver)
     assert deliver_id is not None

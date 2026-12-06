@@ -12,6 +12,10 @@ packages record in parallel and a package version is either all in the catalog o
    it, or is marked no longer in the code. The operator's values of such entries stay, flagged:
    logged as a warning, and given back to say.
 
+A route new to its dataset (a new entry, one whose definition names another dataset, or one back
+in the code) starts from the dataset's current state, in the same transaction
+(`fcon_server.delivery.starting`, ADR 0034).
+
 For `fcon catalog record` now, and the install path later.
 """
 
@@ -25,6 +29,7 @@ from psycopg.types.json import Jsonb
 
 from fcon_server.catalog.definitions import Definition, PackageDefinitions
 from fcon_server.catalog.known_settings import Kind
+from fcon_server.delivery.starting import start_route
 from fcon_server.store.tables import CATALOG_DEFINITION, CATALOG_ENTRY, PACKAGE_VERSION
 from fcon_server.store.transaction import Store, Transaction
 from fcon_server.users.rights import Action, Caller, require
@@ -109,6 +114,7 @@ class _Entry:
     name: str
     is_in_code: bool
     row_version: int
+    dataset: str | None
 
 
 @dataclass(frozen=True)
@@ -133,12 +139,16 @@ _CHECKSUM = """
     WHERE tenant_id = %(tenant_id)s AND package = %(package)s AND version = %(version)s
 """
 
-# Every entry of the package, locked in id order (convention 13).
+# Every entry of the package, locked in id order (convention 13), with the dataset its current
+# definition names (a route's).
 _ENTRIES = """
-    SELECT id, kind, name, is_in_code, row_version FROM fcon.catalog_entry
-    WHERE tenant_id = %(tenant_id)s AND package = %(package)s
-    ORDER BY id
-    FOR UPDATE
+    SELECT e.id, e.kind, e.name, e.is_in_code, e.row_version, d.definition ->> 'dataset' AS dataset
+    FROM fcon.catalog_entry e
+    LEFT JOIN fcon.catalog_definition d
+        ON d.tenant_id = %(tenant_id)s AND d.package_version_id = e.package_version_id AND d.entry_id = e.id
+    WHERE e.tenant_id = %(tenant_id)s AND e.package = %(package)s
+    ORDER BY e.id
+    FOR UPDATE OF e
 """
 
 _FLAGGED = """
@@ -168,6 +178,7 @@ class _Recording:
         self._by_name = {entry.name: entry for entry in found}
         self._declared: set[UUID] = set()
         self.renamed: list[Renamed] = []
+        self.new_routes: list[UUID] = []
 
     def _continued_entry(self, definition: Definition) -> _Entry | None:
         """The entry this definition continues: by its name, else by the old name of a rename.
@@ -194,7 +205,12 @@ class _Recording:
         if entry is None:
             values = {"kind": definition.kind.value, "name": definition.name, "package": self._definitions.package}
             key = self._tx.insert(CATALOG_ENTRY, values | {"package_version_id": self._version_id, "is_in_code": True})
+            if definition.kind == Kind.ROUTE:
+                self.new_routes.append(cast(UUID, key["id"]))
             return cast(UUID, key["id"])
+        is_new_to_dataset = not entry.is_in_code or entry.dataset != definition.body.get("dataset")
+        if definition.kind == Kind.ROUTE and is_new_to_dataset:
+            self.new_routes.append(entry.id)
         values = {"name": definition.name, "package_version_id": self._version_id, "is_in_code": True}
         self._tx.update(CATALOG_ENTRY, {"id": entry.id}, values, entry.row_version)
         self._declared.add(entry.id)
@@ -244,6 +260,8 @@ def _record(tx: Transaction, definitions: PackageDefinitions) -> Recorded:
     for definition in definitions.definitions:
         recording.declare(definition)
     recording.retire_the_rest()
+    for route_id in recording.new_routes:
+        start_route(tx, route_id, "added")
     flagged = recording.flagged()
     return Recorded(package, version, False, dict(counts), tuple(recording.renamed), flagged)
 

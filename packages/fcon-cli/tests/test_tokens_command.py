@@ -146,9 +146,9 @@ def test_the_list_never_shows_a_token(database: str, capsys: pytest.CaptureFixtu
     assert (code, lines) == (
         0,
         [
-            "NAME  USER       ROLE       PERSONAL DATA  STATE    EXPIRES",
-            "ci    build-bot  developer  yes            active   <time>",
-            "dash  build-bot  viewer     no             revoked  <time>",
+            "NAME  USER       ROLE       PERSONAL DATA  HOLDS  STATE    EXPIRES",
+            "ci    build-bot  developer  yes            no     active   <time>",
+            "dash  build-bot  viewer     no             no     revoked  <time>",
         ],
     )
 
@@ -180,3 +180,11 @@ def test_revoking_an_unknown_token_is_refused(database: str, capsys: pytest.Capt
     code, _, err = run(capsys, "revoke", "ci")
 
     assert (code, err.splitlines()) == (2, ["error: no token is named ci.", "  See the tokens: fcon tokens list"])
+
+
+def test_a_token_made_as_an_approver_may_decide_holds(database: str, capsys: pytest.CaptureFixture[str]):
+    run(capsys, "add", "ci", "--user", "build-bot", "--role", "operator", "--approver")
+
+    with psycopg.connect(database) as connection:
+        made = connection.execute("SELECT is_hold_approver FROM fcon.api_token").fetchall()
+    assert made == [(True,)]

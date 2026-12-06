@@ -159,3 +159,42 @@ in force is the operator's, else the code's, else the product's default
 (`fcon_server.catalog`). Until packages can be installed, `fcon catalog record <file>` records a
 package version from a file of its definitions, the file the flow library writes from the code
 (`fcon_sdk.write_catalog`), with each connector's settings described as JSON Schema.
+
+## Deliveries: the ledger
+
+Sealing a version makes one delivery per route that takes its dataset, for the version's slice
+(`fcon_server.delivery`, ADR 0033). A delivery is a row with a kind (`live`, `starting`,
+`catch_up`, `moved_out`, `replay`, `released`) and a state (waiting, applying, applied, failed,
+held, skipped, superseded, reversing, reversed, lost). A route works a slice's deliveries in
+commit order, one sender at a time: the sender takes a transaction lock on the route and slice,
+starts the oldest open delivery, and holds a lease on its attempt that it renews while it works.
+A delivery behind a failed, held or applying one waits; a paused route keeps its deliveries
+waiting; a route switched off makes none.
+
+A version's records go out in blocks of the route's `batch-size`. Each block has an idempotency
+key, the delivery's id with the block's number, which the destination receives; a block done is
+recorded once (`delivery_block`), so a sender killed part-way resumes at the first block not
+done, and the destination's key makes a block sent but not recorded harmless. What the
+destination answered for each record (applied, already current, refused, and the id it gave) is
+kept with the exact payload sent, in Parquet blocks split by day (`delivery_answer`), with
+secrets removed. Outcomes are counted on the delivery itself.
+
+Around the ledger:
+
+- **Cross-references** keep each record's id at the destination against its key, per route, so
+  a later change updates that record there. An operator can correct one.
+- **Set-aside records**: a record the destination refused is set aside while the rest go on, to
+  be sent again or dismissed; a newer version of the key replaces it.
+- **Holds**: a route with approval holds a delivery, or one record, until a person with the
+  approver right (on the user and on the token) approves or rejects it (`fcon holds`).
+- **Parent before child**: a route that names a parent route keeps a child record waiting until
+  its parent's key has reached the destination, then releases it in a `released` delivery; after
+  the route's `parent-wait-limit` it is set aside.
+- **Route starts**: a route added to a live flow, or restarted, first receives each slice's
+  state as of the last commit (a `starting` delivery reading a pinned snapshot, ADR 0034), then
+  follows live.
+
+The lock order, which every path keeps: the sealing locks, the slice counters, a route and
+slice's lock, the delivery rows, the per-parent-key locks, then cross-references and waiting
+rows. Until workers run deliveries (#82), `fcon data deliver <route>` runs them from a
+project folder, the way `fcon run` runs a flow: package code never gets the database address.

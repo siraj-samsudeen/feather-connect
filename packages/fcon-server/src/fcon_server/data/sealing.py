@@ -8,7 +8,8 @@ the present records of its slices whose keys are in none of its key lists, writt
 records in a block of their version. Rows that are not changes are listed on their blocks as left
 out, and new records as added. Each version with changes gets its number from its slice's counter; one with none is not
 stored. Last, the dataset's progress row gives the commit number and takes the position; then
-each version is sealed through `tx.update`, its one audit record, with its counts. Nothing is
+each version is sealed through `tx.update`, its one audit record, with its counts; last, each route's
+deliveries of the stored versions are made (`fcon_server.delivery.making`). Nothing is
 written per row in the audit log, and the log line names counts, never a record's content or key.
 """
 
@@ -40,6 +41,7 @@ from fcon_server.data.versions import (
     stored_blocks,
     write_blocks,
 )
+from fcon_server.delivery.making import Sealed, add_deliveries
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.tables import DATASET_PROGRESS, PARTITION
@@ -195,7 +197,21 @@ def _seal(tx: Transaction, dataset: Dataset, read_id: UUID, position: object) ->
     _delete(tx, sealing, blocks)
     _number(tx, sealing)
     commit_number = _commit(tx, sealing)
-    return _finish(tx, sealing, commit_number)
+    results = _finish(tx, sealing, commit_number)
+    add_deliveries(tx, dataset.id, _stored(sealing, results))
+    return results
+
+
+def _stored(sealing: _Sealing, results: Sequence[SliceResult]) -> list[Sealed]:
+    """The versions the seal stored, for their deliveries: each with its commit and the slices it moved records from."""
+    stored: list[Sealed] = []
+    for result in results:
+        if result.version_id is None or result.commit_number is None:
+            continue
+        tally = sealing.tallies.get(result.version_id)
+        moved_from = tuple(sorted(tally.moved_from or [])) if tally else ()
+        stored.append(Sealed(result.version_id, result.partition_id, result.kind, result.commit_number, moved_from))
+    return stored
 
 
 def _refuse_empty(sealing: _Sealing) -> None:
@@ -354,10 +370,12 @@ class _Counter:
     row_version: int
 
 
-# Locked in id order, like the sealing locks: a slice's labels may change while it seals.
+# Locked in id order, like the sealing locks: a slice's labels may change while it seals. `NO KEY`:
+# the counter is no key, so a route start adding a delivery of the slice (its foreign key takes a
+# key-share lock) never waits for a seal that waits for the start's progress row (a deadlock).
 _COUNTERS = """
     SELECT id, last_version_number, row_version FROM fcon.partition
-    WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s) ORDER BY id FOR UPDATE
+    WHERE tenant_id = %(tenant_id)s AND id = ANY(%(ids)s) ORDER BY id FOR NO KEY UPDATE
 """
 
 

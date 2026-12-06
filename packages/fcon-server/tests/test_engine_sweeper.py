@@ -17,6 +17,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
@@ -93,9 +94,9 @@ def a_run(store: Store, tenant: Context, flow_id: UUID, scheduled_at: datetime =
 
 def add(store: Store, tenant: Context, flow_id: UUID, kind: TaskKind = "deliver", run_id: UUID | None = None) -> UUID:
     """Adds a queued task of the flow, a deliver task unless `kind` says otherwise, and gives its id."""
-    delivery_id = new_id() if kind == "deliver" else None
-    task = NewTask(kind=kind, flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=delivery_id)
     with store.transaction(tenant) as tx:
+        delivery_id = a_delivery(tx) if kind == "deliver" else None
+        task = NewTask(kind=kind, flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=delivery_id)
         task_id = add_task(tx, task)
     assert task_id is not None
     return task_id

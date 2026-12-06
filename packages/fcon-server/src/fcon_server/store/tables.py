@@ -62,6 +62,29 @@ WORKER = Table("fcon.worker", key=("tenant_id", "id"), changes=True)
 # An API token (server-commands, design decision 1): only its SHA-256 is kept, never shown.
 API_TOKEN = Table("fcon.api_token", key=("tenant_id", "id"), changes=True, secret=frozenset({"token_hash"}))
 
+# The delivery ledger (delivery-ledger, design § Tables). Answers are written in bulk, set-based
+# and not audited per row (ADR 0022), split by day like record blocks (ADR 0023).
+ROUTE_START = Table("fcon.route_start", key=("tenant_id", "id"), changes=False)
+DELIVERY = Table("fcon.delivery", key=("tenant_id", "id"), changes=True)
+DELIVERY_ATTEMPT = Table("fcon.delivery_attempt", key=("tenant_id", "id"), changes=True)
+DELIVERY_BLOCK = Table("fcon.delivery_block", key=("tenant_id", "id"), changes=False)
+DELIVERY_ANSWER = Table("fcon.delivery_answer", key=("tenant_id", "id", "created_at"), changes=False)
+CROSS_REFERENCE = Table("fcon.cross_reference", key=("tenant_id", "id"), changes=True)
+HOLD = Table("fcon.hold", key=("tenant_id", "id"), changes=True)
+SET_ASIDE_RECORD = Table("fcon.set_aside_record", key=("tenant_id", "id"), changes=True)
+WAITING_RECORD = Table("fcon.waiting_record", key=("tenant_id", "id"), changes=True)
+DELIVERY_LEDGER = (
+    ROUTE_START,
+    DELIVERY,
+    DELIVERY_ATTEMPT,
+    DELIVERY_BLOCK,
+    DELIVERY_ANSWER,
+    CROSS_REFERENCE,
+    HOLD,
+    SET_ASIDE_RECORD,
+    WAITING_RECORD,
+)
+
 TABLES = (
     TENANT,
     USER,
@@ -75,4 +98,5 @@ TABLES = (
     *ENGINE,
     WORKER,
     API_TOKEN,
+    *DELIVERY_LEDGER,
 )

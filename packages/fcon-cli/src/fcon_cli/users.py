@@ -8,6 +8,7 @@ helper.
 import getpass
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import TextIO
 
 from fcon_cli import problems
@@ -51,17 +52,15 @@ def _with_article(role: Role) -> str:
     return f"{'an' if role.value[0] in 'aeiou' else 'a'} {role}"
 
 
-def add(  # noqa: PLR0913  # the command's own arguments, plus where it reads and writes like every command
-    settings: DatabaseSettings, name: str, role: Role, display_name: str | None, stdin: TextIO, out: TextIO
-) -> None:
-    """Add a user with the password read from `stdin`, and say on `out` who was added.
+def add(settings: DatabaseSettings, new: NewUser, stdin: TextIO, out: TextIO) -> None:
+    """Add the user `new` with the password read from `stdin`, and say on `out` who was added.
 
     Raises ProblemError when the database is not ready, no password is given, or the name or password is refused.
     """
     store = open_store(settings)
     password = read_password(stdin)
     try:
-        added = add_user(store, cli_caller(), NewUser(name, password, role, display_name))
+        added = add_user(store, cli_caller(), replace(new, password=password))
     except NameNotAllowedError as err:
         raise ProblemError(problems.user_name_not_allowed(err.name)) from None
     except NameTakenError as err:

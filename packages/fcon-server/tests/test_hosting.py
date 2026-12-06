@@ -23,6 +23,7 @@ from typing import IO
 from uuid import UUID
 
 import pytest
+from server_kit import a_delivery
 
 from fcon_sdk.boundary.blocks import CrossingRecord, encode_block
 from fcon_sdk.boundary.frames import Frame, read_frame, write_frame
@@ -115,7 +116,7 @@ def host(package: Package) -> Iterator[HostProcess]:
 
 def claimed_task(store: Store, tenant: Context, flow_id: UUID) -> ClaimedTask:
     with store.transaction(tenant) as tx:
-        add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()))
+        add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=a_delivery(tx)))
     with store.transaction(tenant) as tx:
         claimed = claim(tx, ENGINE)
     assert claimed is not None

@@ -285,3 +285,42 @@ def test_the_list_shows_each_tokens_user(at_now: Store, tenant: Context):
     make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.DEVELOPER))
 
     assert [each.user for each in list_tokens(at_now, administrator(tenant))] == ["build-bot"]
+
+
+def make_approver(database_url: str, tenant: Context, name: str) -> None:
+    with psycopg.connect(database_url) as connection:
+        connection.execute(
+            "UPDATE fcon.user SET is_hold_approver = true WHERE tenant_id = %s AND name = %s", [tenant.tenant_id, name]
+        )
+
+
+def test_an_approvers_token_of_an_approver_may_decide_holds(at_now: Store, tenant: Context, database_url: str):
+    make_approver(database_url, tenant, "build-bot")
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR, may_decide_holds=True))
+
+    caller = token_caller(at_now, tenant, made.token)
+
+    assert caller is not None and caller.may_decide_holds is True
+
+
+def test_deciding_holds_needs_the_users_grant_too(at_now: Store, tenant: Context):
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR, may_decide_holds=True))
+
+    caller = token_caller(at_now, tenant, made.token)
+
+    assert caller is not None and caller.may_decide_holds is False
+
+
+def test_a_token_made_without_the_grant_decides_no_holds(at_now: Store, tenant: Context, database_url: str):
+    make_approver(database_url, tenant, "build-bot")
+    made = make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR))
+
+    caller = token_caller(at_now, tenant, made.token)
+
+    assert caller is not None and caller.may_decide_holds is False
+
+
+def test_the_list_shows_whether_a_token_may_decide_holds(at_now: Store, tenant: Context):
+    make_token(at_now, administrator(tenant), NewToken("ci", "build-bot", Role.OPERATOR, may_decide_holds=True))
+
+    assert [each.may_decide_holds for each in list_tokens(at_now, administrator(tenant))] == [True]

@@ -1,4 +1,4 @@
-"""The server commands `fcon status`, `fcon runs` and `fcon retry` (server-commands, design decisions 4 to 6; ADR 0032).
+"""The server commands `fcon status`, `fcon runs`, `fcon retry` and `fcon holds` (server-commands, design decisions 4 to 6; ADR 0032).
 
 Each reaches the server `--env` names (`fcon_cli.environments`) through its API
 (`fcon_cli.api_client`), and answers as the project commands do: a report, as text or `--json`
@@ -9,6 +9,7 @@ environment, an answer not of the API's shape). The rules are the server's; this
 
 import argparse
 import io
+import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +22,7 @@ from fcon_cli.environments import Environment, environment
 from fcon_cli.project.findings import Report, UsedWronglyError
 from fcon_cli.table import print_table
 
-COMMANDS = ("status", "runs", "retry")
+COMMANDS = ("status", "runs", "retry", "holds")
 JSON_HELP = "answer with one JSON object (docs/server-commands.md)"
 ENV_HELP = "the environment's name: its address and token are FCON_ENV_<NAME>_URL and _TOKEN, or in fcon.local.toml"
 MOST_RUNS = 100
@@ -37,7 +38,7 @@ def _limit(text: str) -> int:
 
 
 def add_parsers(commands: Any) -> None:
-    """Adds `status`, `runs` and `retry` to the command line's subcommands."""
+    """Adds `status`, `runs`, `retry` and `holds` to the command line's subcommands."""
     commands.add_parser("status", help="an environment's status: its workers, and each flow's last run")
     runs = commands.add_parser("runs", help="an environment's latest runs, newest first, with their failed tasks")
     runs.add_argument("--flow", help="only the runs of this flow, by its full name")
@@ -45,6 +46,10 @@ def add_parsers(commands: Any) -> None:
     retry = commands.add_parser("retry", help="queue a failed task to run again (an operator's token)")
     retry.add_argument("task", type=UUID, help="the task's id, as fcon runs shows it")
     retry.add_argument("--reason", help="why, for the audit log (needed in a protected environment)")
+    holds = commands.add_parser("holds", help="list the holds, or approve or reject one (an approver's token)")
+    holds.add_argument("decision", nargs="?", choices=("approve", "reject"), help="approve or reject the hold")
+    holds.add_argument("hold", nargs="?", type=UUID, help="the hold's id, as fcon holds shows it")
+    holds.add_argument("--reason", help="why (needed to decide)")
     for name in COMMANDS:
         commands.choices[name].add_argument("--env", required=True, help=ENV_HELP)
         commands.choices[name].add_argument("--json", action="store_true", help=JSON_HELP)
@@ -105,6 +110,28 @@ def retry(env: Environment, report: Report, task_id: UUID, reason: str | None) -
     report.closing = f"the {task.get('kind')} task {task.get('id')} is queued to run again."
 
 
+def holds(env: Environment, report: Report, decision: str | None, hold: UUID | None, reason: str | None) -> None:
+    """`fcon holds`: the holds, waiting ones first; or, with a decision, the hold approved or rejected, saying why."""
+    if decision is None:
+        listed = cast(list[Json], call(env, "GET", "/api/v1/holds").get("holds", []))
+        report.data = {"holds": listed}
+        rows = [
+            (h["id"], h["kind"], h["route"] or "", h["slice"] or "", str(h["version"] or ""), h["state"])
+            for h in listed
+        ]
+        report.lines += _table([("HOLD", "KIND", "ROUTE", "SLICE", "VERSION", "STATE"), *rows]) if rows else []
+        report.closing = None if rows else "no holds."
+        return
+    if hold is None or not reason:
+        raise UsedWronglyError(
+            "hold-decision-incomplete", f"fcon holds {decision}", "a decision needs the hold's id and a reason",
+            f"Run: fcon holds {decision} <hold id> --env {env.name} --reason <why>",
+        )  # fmt: skip
+    decided = call(env, "POST", f"/api/v1/holds/{quote(str(hold))}/{decision}", {"reason": reason})
+    report.data = {"hold": decided}
+    report.closing = f"the hold {hold} is {decided.get('state')}."
+
+
 def run_command(args: argparse.Namespace, *, cwd: Path, environ: Mapping[str, str], out: TextIO) -> int:
     """Runs the server command in `args`, prints its report on `out`, and gives its exit code.
 
@@ -120,6 +147,8 @@ def run_command(args: argparse.Namespace, *, cwd: Path, environ: Mapping[str, st
                     status(env, report)
                 case "runs":
                     runs(env, report, args.flow, args.limit)
+                case "holds":
+                    holds(env, report, args.decision, args.hold, args.reason)
                 case _:
                     retry(env, report, args.task, args.reason)
         except KeyError, TypeError, ValueError:  # an answer of another shape: a key missing, a type or a time wrong
@@ -127,5 +156,8 @@ def run_command(args: argparse.Namespace, *, cwd: Path, environ: Mapping[str, st
             raise unexpected_answer(env) from None
     except UsedWronglyError as err:
         report.stop(err)
+    if args.command == "holds" and args.json and report.ok and "holds" in report.data:
+        print(json.dumps(report.data["holds"], ensure_ascii=False), file=out)  # the list itself, as the contract says
+        return report.exit_code
     report.print(out, as_json=args.json)
     return report.exit_code

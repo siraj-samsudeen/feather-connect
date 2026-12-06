@@ -17,8 +17,9 @@ from typing import Any, NoReturn
 
 from fcon_cli import catalog as catalog_commands
 from fcon_cli import data as data_commands
+from fcon_cli import deliveries as ledger_commands
+from fcon_cli import delivering, problems, server_commands
 from fcon_cli import operator_settings as settings_commands
-from fcon_cli import problems, server_commands
 from fcon_cli import tokens as token_commands
 from fcon_cli import users as user_commands
 from fcon_cli import worker as worker_command
@@ -28,8 +29,9 @@ from fcon_cli.logs import configure_logging
 from fcon_cli.problems import ProblemError
 from fcon_cli.project import commands as project_commands
 from fcon_cli.server import run_server
-from fcon_cli.settings import Settings, load_database_settings, load_settings, load_worker_settings
+from fcon_cli.settings import DatabaseSettings, Settings, load_database_settings, load_settings, load_worker_settings
 from fcon_server.store.clock import Clock, SystemClock
+from fcon_server.users.accounts import NewUser
 from fcon_server.users.rights import Role
 from fcon_server.users.tokens import NewToken
 
@@ -87,6 +89,7 @@ def _parser() -> argparse.ArgumentParser:
     role.add_argument("--admin", action="store_true", help="an administrator (the first user always is)")
     role.add_argument("--role", choices=[r.value for r in Role], help="the user's role (default viewer)")
     add.add_argument("--display-name", help="the name shown beside the user name")
+    add.add_argument("--approver", action="store_true", help="they may decide holds, with an approver's token")
     users_commands.add_parser("list", help="list the users, with their role and state")
     disable = users_commands.add_parser("disable", help="disable a user: every session of theirs ends at once")
     disable.add_argument("name", help="the user's name")
@@ -151,6 +154,7 @@ def _add_tokens_parser(commands: Any) -> None:
         "--role", required=True, choices=[role.value for role in token_commands.TOKEN_ROLES], help="the token's role"
     )
     add.add_argument("--personal-data", action="store_true", help="it may see personal data unmasked")
+    add.add_argument("--approver", action="store_true", help="it may decide holds, when its user may too")
     add.add_argument("--expires-in-days", type=int, default=90, metavar="N", help="1 to 365 (default 90)")
     tokens_parser.add_parser("list", help="list the tokens, with their user, role, state and expiry; never a token")
     revoke = tokens_parser.add_parser("revoke", help="revoke a token: it stops working at once")
@@ -162,7 +166,9 @@ def _tokens_command(args: argparse.Namespace) -> None:
     settings = load_database_settings(os.environ, Path.cwd())
     match args.tokens_command:
         case "add":
-            new = NewToken(args.name, args.user, Role(args.role), args.personal_data, args.expires_in_days)
+            new = NewToken(
+                args.name, args.user, Role(args.role), args.personal_data, args.expires_in_days, args.approver
+            )
             token_commands.add(settings, new, sys.stdout)
         case "list":
             token_commands.show_list(settings, sys.stdout)
@@ -195,24 +201,105 @@ def _add_data_commands(commands: Any) -> None:
     record.add_argument("dataset", help="the dataset's full name in the catalog")
     record.add_argument("key", help="the record's key")
     record.add_argument("--as-of", type=int, metavar="N", help="the record as it was at commit N")
+    _add_ledger_commands(data_commands)
 
 
-def _data_command(args: argparse.Namespace) -> None:
-    """Run the `fcon data` command in `args` against the database the settings name."""
+def _add_ledger_commands(data_commands: Any) -> None:
+    """The delivery ledger's `fcon data` commands (delivery-ledger, #36)."""
+    deliver = data_commands.add_parser("deliver", help="work a route's deliveries with the project's destination")
+    deliver.add_argument("route", help="the route's full name in the catalog")
+    deliver.add_argument("--project", type=Path, default=None, help="the project's folder (default: here)")
+    for command, text in (
+        ("deliveries", "list a route's starts and deliveries"),
+        ("set-aside", "list the records set aside on a route"),
+        ("waiting", "list the records waiting for approval or a parent"),
+    ):
+        listing = data_commands.add_parser(command, help=text)
+        listing.add_argument("route", help="the route's full name in the catalog")
+        listing.add_argument("--json", action="store_true", help="print JSON")
+    follow = data_commands.add_parser("follow", help="follow a record to the destination")
+    follow.add_argument("key", help="the record's key")
+    follow.add_argument("--route", required=True, help="the route's full name in the catalog")
+    follow.add_argument("--json", action="store_true", help="print JSON")
+    xref = data_commands.add_parser("xref", help="show, or correct, the destination's id of a record")
+    xref.add_argument("route", help="the route's full name in the catalog")
+    xref.add_argument("key", help="the record's key")
+    xref.add_argument("--set", dest="dest_id", help="the destination's id to keep instead")
+    xref.add_argument("--reason", help="why the id is corrected (needed with --set)")
+    xref.add_argument("--json", action="store_true", help="print JSON")
+    retry = data_commands.add_parser("retry", help="send a failed delivery again")
+    retry.add_argument("delivery", help="the delivery's id")
+    resend = data_commands.add_parser("resend", help="send a set-aside record again")
+    resend.add_argument("record", help="the set-aside record's id")
+    supersede = data_commands.add_parser("supersede", help="supersede a failed delivery by a later one")
+    supersede.add_argument("delivery", help="the failed delivery's id")
+    supersede.add_argument("--by", required=True, help="the later delivery's id")
+    for command, text in (
+        ("skip", "skip a delivery"),
+        ("replay", "send a delivery's version again"),
+        ("reverse", "undo an applied delivery at the destination"),
+        ("dismiss", "close a set-aside record"),
+    ):
+        moved = data_commands.add_parser(command, help=text)
+        moved.add_argument("id", help="the delivery's id (the set-aside record's, for dismiss)")
+        moved.add_argument("--reason", required=True, help="why")
+
+
+def _ledger_command(args: argparse.Namespace, settings: DatabaseSettings) -> bool:
+    """Runs a delivery ledger's `fcon data` command other than `deliver`; False for another command."""
+    out, as_json = sys.stdout, getattr(args, "json", False)
+    commands: dict[str, Callable[[], None]] = {
+        "deliveries": lambda: ledger_commands.show_deliveries(settings, args.route, out, as_json=as_json),
+        "set-aside": lambda: ledger_commands.show_set_aside(settings, args.route, out, as_json=as_json),
+        "waiting": lambda: ledger_commands.show_waiting(settings, args.route, out, as_json=as_json),
+        "follow": lambda: ledger_commands.follow(settings, args.route, args.key, out, as_json=as_json),
+        "xref": lambda: _xref(args, settings),
+        "retry": lambda: ledger_commands.retry(settings, args.delivery, out),
+        "resend": lambda: ledger_commands.resend(settings, args.record, out),
+        "supersede": lambda: ledger_commands.supersede(settings, args.delivery, args.by, out),
+        "skip": lambda: ledger_commands.skip(settings, args.id, args.reason, out),
+        "replay": lambda: ledger_commands.replay(settings, args.id, args.reason, out),
+        "reverse": lambda: ledger_commands.reverse(settings, args.id, args.reason, out),
+        "dismiss": lambda: ledger_commands.dismiss(settings, args.id, args.reason, out),
+    }
+    command = commands.get(args.data_command)
+    if command is None:
+        return False
+    command()
+    return True
+
+
+def _xref(args: argparse.Namespace, settings: DatabaseSettings) -> None:
+    """`fcon data xref`: shows the key's id at the destination, or corrects it with --set, saying why."""
+    if args.dest_id is None:
+        ledger_commands.show_xref(settings, args.route, args.key, sys.stdout, as_json=args.json)
+        return
+    if not args.reason:
+        raise ProblemError(problems.needs_a_reason("correcting an id needs a reason"))
+    ledger_commands.set_xref(settings, (args.route, args.key), args.dest_id, args.reason, sys.stdout)
+
+
+def _data_command(args: argparse.Namespace) -> int:
+    """Run the `fcon data` command in `args` against the database the settings name; gives its exit code."""
     settings = load_database_settings(os.environ, Path.cwd())
     data_commands.printable(sys.stdout)
+    if args.data_command == "deliver":
+        return delivering.deliver(settings, args.route, args.project or Path.cwd(), sys.stdout)
+    if _ledger_command(args, settings):
+        return 0
     if args.data_command == "versions":
         data_commands.versions(settings, args.dataset, sys.stdout, with_records=args.records)
-        return
+        return 0
     if args.data_command == "record":
         data_commands.record(settings, args.dataset, args.key, sys.stdout, args.as_of)
-        return
+        return 0
     fields = tuple(name.strip() for name in args.fields.split(",")) if args.fields else None
     options = data_commands.ReadOptions(
         args.dataset, args.file, args.key, args.by, args.time_zone, fields, tuple(args.slice), args.complete,
         args.allow_empty,
     )  # fmt: skip
     data_commands.read(settings, options, sys.stdout)
+    return 0
 
 
 def _users_command(args: argparse.Namespace) -> None:
@@ -221,7 +308,8 @@ def _users_command(args: argparse.Namespace) -> None:
     match args.users_command:
         case "add":
             role = Role.ADMINISTRATOR if args.admin else Role(args.role or Role.VIEWER)
-            user_commands.add(settings, args.name, role, args.display_name, sys.stdin, sys.stdout)
+            new = NewUser(args.name, "", role, args.display_name, args.approver)
+            user_commands.add(settings, new, sys.stdin, sys.stdout)
         case "list":
             user_commands.show_list(settings, sys.stdout)
         case "disable":
@@ -268,10 +356,10 @@ def _database_command(command: str, clock: Clock) -> None:
         show_status(settings, sys.stdout)
 
 
-def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
-    """Runs `fcon db`, `users`, `tokens`, `data`, `catalog`, `settings`, `worker` or `workers`.
+def _operator_command(args: argparse.Namespace, clock: Clock | None) -> int | None:
+    """Runs `fcon db`, `users`, `tokens`, `data`, `catalog`, `settings`, `worker` or `workers`; gives its exit code.
 
-    False for `fcon server`, which `main` starts.
+    None for `fcon server`, which `main` starts.
     """
     match args.command:
         case "db":
@@ -281,7 +369,7 @@ def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
         case "tokens":
             _tokens_command(args)
         case "data":
-            _data_command(args)
+            return _data_command(args)
         case "catalog":
             _catalog_command(args)
         case "settings":
@@ -295,8 +383,8 @@ def _operator_command(args: argparse.Namespace, clock: Clock | None) -> bool:
             settings = load_database_settings(os.environ, Path.cwd())
             worker_commands.show_list(settings, sys.stdout, as_json=args.json)
         case _:
-            return False
-    return True
+            return None
+    return 0
 
 
 def main(
@@ -317,8 +405,8 @@ def main(
             return project_commands.run_command(args, rest, cwd=Path.cwd(), environ=os.environ, out=sys.stdout)
         if args.command in server_commands.COMMANDS:
             return server_commands.run_command(args, cwd=Path.cwd(), environ=os.environ, out=sys.stdout)
-        if _operator_command(args, clock):
-            return 0
+        if (code := _operator_command(args, clock)) is not None:
+            return code
         settings = load_settings(os.environ, Path.cwd(), host=args.host, port=args.port)
         configure_logging(settings.log_format, sys.stderr)
         serve(settings)

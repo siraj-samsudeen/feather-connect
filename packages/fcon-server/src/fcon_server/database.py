@@ -7,7 +7,8 @@ Readiness keeps its own connection (storage-foundation, decision 3): each check
 opens a fresh connection, runs its few queries and closes it, so a problem keeps
 its cause. Beyond the connection it reads the database's encoding, whether the
 ICU collation exists, the upgrades recorded against this version's files, and
-the audit log's monthly partitions and the record blocks' daily ones.
+the audit log's monthly partitions and the daily ones of each table split by day (record
+blocks, delivery answers).
 """
 
 import re
@@ -22,6 +23,7 @@ from psycopg import conninfo
 
 from fcon_server.store.clock import Clock, SystemClock
 from fcon_server.store.migrate import (
+    DAILY_TABLES,
     MIGRATIONS,
     MigrationStatus,
     audit_months,
@@ -81,7 +83,8 @@ class DatabaseCheck:
     `detail` the driver's own first line; `encoding`, `icu` (whether the ICU
     collation exists), `migrations` (the upgrades against this version's files)
     `months_ahead` (the audit months made after the current one) and
-    `days_ahead` (the record blocks' days made after today) once connected:
+    `days_ahead` (the days made after today, the fewest of any table split by
+    day) once connected:
     all for the log, never for a reply.
     """
 
@@ -211,10 +214,19 @@ def _ahead(partitions: set[str], names: list[str]) -> tuple[bool, int]:
     return current in partitions, count
 
 
+def _days_ahead(connection: psycopg.Connection[tuple[object, ...]], clock: Clock) -> tuple[bool, int]:
+    """Whether every table split by day has today's partition, and the fewest days any has made after today."""
+    found = [
+        _ahead(_partitions(connection, f"fcon.{table}"), [f"{table}_{day:%Y%m%d}" for day in record_days(clock.now())])
+        for table in DAILY_TABLES
+    ]
+    return all(has_today for has_today, _ in found), min(ahead for _, ahead in found)
+
+
 def _readiness_problem(encoding: str, status: MigrationStatus, partitions: tuple[bool, bool]) -> Problem | None:
     """The first problem that keeps a connected database from being ready, or None.
 
-    `partitions` says whether this month's audit partition and today's record-block one are there.
+    `partitions` says whether this month's audit partition is there, and today's of every table split by day.
     """
     has_current_month, has_today = partitions
     if encoding != ENCODING:
@@ -242,8 +254,7 @@ def check_database(url: str, *, clock: Clock = _SYSTEM_CLOCK, directory: Path = 
             status = read_status(connection, read_migrations(directory))
             months = [f"audit_{month:%Y_%m}" for month in audit_months(clock.now())]
             has_current_month, months_ahead = _ahead(_partitions(connection, "fcon.audit"), months)
-            days = [f"record_block_{day:%Y%m%d}" for day in record_days(clock.now())]
-            has_today, days_ahead = _ahead(_partitions(connection, "fcon.record_block"), days)
+            has_today, days_ahead = _days_ahead(connection, clock)
     except psycopg.Error as err:  # any driver error: not ready, never a 500
         problem, reason = classify(str(err))
         return DatabaseCheck(address=address, problem=problem, reason=reason, detail=first_line(str(err)))

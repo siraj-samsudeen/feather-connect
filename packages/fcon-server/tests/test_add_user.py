@@ -147,3 +147,17 @@ def test_the_audit_never_shows_the_password_hash(store: Store, tenant: Context, 
 
     [record] = audit_rows(database_url, tenant)
     assert record["after"]["password_hash"] == "(secret changed)"
+
+
+def test_a_user_added_as_an_approver_may_decide_holds(store: Store, tenant: Context, database_url: str):
+    add_user(store, admin(tenant), NewUser("first", PASSWORD))
+
+    add_user(store, admin(tenant), NewUser("olga", PASSWORD, Role.OPERATOR, is_hold_approver=True))
+
+    assert user_row(database_url, tenant, "olga")["is_hold_approver"] is True
+
+
+def test_a_user_is_no_approver_unless_added_as_one(store: Store, tenant: Context, database_url: str):
+    add_user(store, admin(tenant), NewUser("first", PASSWORD))
+
+    assert user_row(database_url, tenant, "first")["is_hold_approver"] is False
