@@ -447,7 +447,19 @@ until an operator skips it (the route's listing shows it); a block row is writte
 destination's outcomes are complete, so "no block row" and `fcon_sdk.core.sending`'s "no full
 outcomes" mean the same.
 
-## The design as it stands after seven rounds
+## Adversarial review of the design, round 8 (owner asked for it, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. Fixed (level 2): a held delivery never supersedes: the seal's automatic
+supersede passes over a version whose delivery is made held, and an operator's supersede by a held
+delivery is refused naming why, so rejecting it can never lose the failed one's content. Level 3,
+decided: a restart whose starting delivery would stand where an open one of the route and slice
+already stands at that commit reuses it, as a catch-up does; a skip of any delivery that has an
+attempt (failed, or held after failing) gets a catch-up; a `released` delivery whose records'
+version was lost fails as a lasting error naming the version. A reversed delivery does not count
+as "applied last", so once D2 is reversed, an earlier D1 cannot be reversed (the operator replays a
+corrected version instead): deliberately not handled.
+
+## The design as it stands after eight rounds
 
 The sections above are kept as the review's record. This summary is what the build follows.
 
@@ -460,7 +472,7 @@ every reverse move, take the route-and-slice lock before they read.
 **Delivery states** (round 3's table, plus the moves marked *new*, for the owner to confirm):
 waiting → applying → applied; applying → failed; failed → waiting (retry); waiting or failed →
 held; held → waiting (approved) or skipped (rejected, or withdrawn by a skip or restart); failed →
-superseded; waiting or failed → skipped; applied → reversing → reversed; *reversing → reversing*
+superseded (never by a held delivery); waiting, held or failed → skipped; applied → reversing → reversed; *reversing → reversing*
 (reversed again, fresh tries); *reversing → applied* (a reverse given up, with a reason); any →
 lost. Done for ordering: applied, skipped, superseded, reversed, lost. **Hold states:** waiting →
 approved, rejected or *withdrawn* (decided by `system:fcon-ledger`).
@@ -488,7 +500,7 @@ approved, rejected or *withdrawn* (decided by `system:fcon-ledger`).
   hold sends only its records still waiting.
 - A restart takes the locks above, withdraws the route's holds, skips its waiting, held and failed
   deliveries ("restarted from the current state"), marks its waiting records replaced, then makes
-  its starting deliveries. A skip of a failed delivery moves it to skipped, then makes its
+  its starting deliveries, reusing an open one already standing at that commit. A skip of a delivery that has an attempt moves it to skipped, then makes its
   catch-up at the slice's last commit, pinned, or reuses the open catch-up already standing there. Any newer answer for a key replaces its open
   set-aside and waiting records.
 - Every stored text is cleaned by the services with the sender's masker; `follow` shows payloads
