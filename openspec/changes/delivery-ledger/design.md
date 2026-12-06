@@ -424,14 +424,25 @@ No level 1 finding. These amend everything above; where they differ, these win.
 **Level 3, stated:** a restart takes the route-and-slice locks before skipping, in the order of
 round 1 (finding 6); a skip moves the failed delivery to skipped before it inserts its catch-up.
 
-## The design as it stands after five rounds
+## Adversarial review of the design, round 6 (owner asked for it, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. Fixed: every reverse move (reverse, reverse again, give up) takes the
+route-and-slice lock before it reads, so it never runs beside the next delivery's start; the
+summary below now states every rule the rounds added, and its columns match the migrations.
+Level 3, decided: a reverse that would clash with an open delivery of the same kind and commit is
+refused naming it; restoring a previous value whose delivery has since been reversed removes the
+row instead; a withdrawn hold is decided by `system:fcon-ledger`, at the move's time; an applying
+delivery is ended only by a deliver run (its tries, or a lost lease's crash), never by an operator.
+
+## The design as it stands after six rounds
 
 The sections above are kept as the review's record. This summary is what the build follows.
 
 **Locks, in this order:** sealing locks (slice id order); slice counters; the dataset's progress
 row; route-and-slice transaction locks (sorted); delivery rows (id order); per-parent-key locks
 (sorted); cross-reference and waiting rows. Every transaction lock's key includes the tenant. A
-route start or restart takes the progress row lock, then the route-and-slice locks.
+route start or restart takes the progress row lock, then the route-and-slice locks. `start`, and
+every reverse move, take the route-and-slice lock before they read.
 
 **Delivery states** (round 3's table, plus the moves marked *new*, for the owner to confirm):
 waiting → applying → applied; applying → failed; failed → waiting (retry); waiting or failed →
@@ -439,16 +450,46 @@ held; held → waiting (approved) or skipped (rejected, or withdrawn by a skip o
 superseded; waiting or failed → skipped; applied → reversing → reversed; *reversing → reversing*
 (reversed again, fresh tries); *reversing → applied* (a reverse given up, with a reason); any →
 lost. Done for ordering: applied, skipped, superseded, reversed, lost. **Hold states:** waiting →
-approved, rejected or *withdrawn*.
+approved, rejected or *withdrawn* (decided by `system:fcon-ledger`).
 
-**Columns added by the review rounds:** on `delivery_attempt`, `lease_ends_at` and
-`block_started`; on `delivery`, `tries_from_attempt`, `applied_at`, `superseded_by_id` and the
-snapshot pin's id; on `cross_reference`, `applied_commit`, `is_deleted` and the previous value
-(`prev_dest_id`, `prev_applied_commit`, `prev_delivery_id`, `prev_is_deleted`); on
-`set_aside_record`, `released_delivery_id`; `hold.state` takes `withdrawn`. The unique backstop on
-route, slice, commit and kind for `starting`, `catch_up` and `moved_out` covers open deliveries
-only. They are in the migrations `20261206T0900Z_delivery_ledger.sql` and
-`20261206T1500Z_delivery_references.sql`.
+**Rules the rounds added:**
+- Sending: an attempt holds a lease from the database's clock, renewed on a timer on a connection
+  of its own, stopping at the route's time limit; `start` refuses while another lease is live and
+  ends an expired one as crashed. An attempt records the block it is sending before the call; a
+  block any earlier attempt started and no block row marks done is maybe sent. Every sender
+  service checks its attempt, its lease and its delivery's state.
+- Tries count from `tries_from_attempt`, set by every move to waiting or reversing.
+- A `state` delivery has a snapshot pin of its own, removed by every move to a final state; its
+  block count, key order and content are fixed at its first attempt and read once per attempt.
+- Cross-references keep the commit applied at, a deleted mark (tombstone) and the value their last
+  delivery replaced. A change whose key the route holds at a higher commit is left out and counted
+  replaced, except in a `state` delivery of a route that replaces whole slices.
+- Reversing is sent like a delivery (attempt, lease, tries; stuck after the last try, with its
+  reason). Only the delivery of a slice applied last (`applied_at`, ties by id) may be reversed,
+  not while a later one is applying or has a block done. A reverse restores the previous value of
+  only the references still its own, or removes those it made; a previous value from a delivery
+  since reversed is removed instead. A destination's `reverse` must be safe to repeat.
+- Holds: under `approval: always` every delivery is held, except one released by a decided hold.
+  A held delivery leaving held other than by a decision withdraws its hold. Approving a records
+  hold sends only its records still waiting.
+- A restart takes the locks above, withdraws the route's holds, skips its waiting, held and failed
+  deliveries ("restarted from the current state"), marks its waiting records replaced, then makes
+  its starting deliveries. A skip of a failed delivery moves it to skipped, then makes its
+  catch-up at the slice's last commit, pinned. Any newer answer for a key replaces its open
+  set-aside and waiting records.
+- Every stored text is cleaned by the services with the sender's masker; `follow` shows payloads
+  only to a caller allowed personal data. `fcon data deliver` removes the database's address from
+  the environment before importing package code.
+
+**Columns added by the rounds:** on `delivery_attempt`, `lease_ends_at` and `block_started`; on
+`delivery`, `block_count` (kept at the first attempt), `tries_from_attempt`, `applied_at`,
+`superseded_by_id` and the snapshot pin's id; on `cross_reference`, `applied_commit`, `is_deleted`
+and the previous value (`prev_dest_id`, `prev_applied_commit`, `prev_delivery_id`,
+`prev_is_deleted`); on `set_aside_record`, `released_delivery_id`; `hold.state` takes `withdrawn`.
+A delivery has no hold column (the hold names its delivery) and no stored `waits_behind` (computed
+when shown). The unique backstop on route, slice, commit and kind for `starting`, `catch_up` and
+`moved_out` covers open deliveries only. They are in the migrations
+`20261206T0900Z_delivery_ledger.sql` and `20261206T1500Z_delivery_references.sql`.
 
 **What each kind stands at:** `live` and `replay`, its version's commit; `starting`, the dataset's
 last commit when the route started; `catch_up`, the slice's last commit when the skip was made;
