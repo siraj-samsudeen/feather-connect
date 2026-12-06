@@ -123,6 +123,8 @@ def _clear_old_work(tx: Transaction, route_id: UUID, delivery_ids: list[UUID]) -
         withdraw(tx, hold.id, hold.row_version, RESTARTED)
     for delivery_id in delivery_ids:
         delivery = ledger.read(tx, delivery_id, held=True)
+        if delivery.state not in {"waiting", "held", "failed"}:  # a sender ended it since it was listed
+            continue
         give_back(tx, delivery.dataset_id, delivery.id, replaced=True)
         ledger.move(tx, delivery, "skipped", {"reason": RESTARTED})
     for record in tx.fetch_all(_Row, _WAITING, {"route_id": route_id}):

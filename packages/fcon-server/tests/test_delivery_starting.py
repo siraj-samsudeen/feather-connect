@@ -305,3 +305,12 @@ def test_a_route_moved_to_another_dataset_starts_from_that_datasets_state(store:
 
     warehouse = Ledger(store, tenant, returns, _entry(store, tenant, f"{package}.warehouse"))
     assert starts(warehouse) == [(0, "added"), (1, "added")]
+
+
+def test_a_restart_leaves_a_delivery_applied_since_it_was_listed(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001))
+    warehouse.apply(delivery_id)
+
+    warehouse.run(lambda tx: starting._clear_old_work(tx, warehouse.route_id, [delivery_id]))  # pyright: ignore[reportPrivateUsage]
+
+    assert warehouse.read(delivery_id).state == "applied"
