@@ -162,6 +162,8 @@ def supersede(tx: Transaction, failed_id: UUID, by_id: UUID) -> None:
         raise OperationRefusedError(f"delivery {by.id} is held: a held delivery supersedes nothing")
     if by.state not in {"waiting", "applying", "applied", "failed"}:
         raise OperationRefusedError(f"delivery {by.id} is {by.state}: it sends nothing, so it supersedes nothing")
+    if by.content == "records":
+        raise OperationRefusedError(f"delivery {by.id} sends only released records: it does not hold the slice")
     version = _version(tx, by)
     if by.content == "changes" and version is not None and version.kind != "complete":
         raise OperationRefusedError(f"version {version.number} holds only changes")
@@ -287,6 +289,8 @@ def _refuse_reverse(tx: Transaction, delivery: Delivery, found: Route) -> None:
 def reverse(tx: Transaction, delivery_id: UUID, reason: str) -> None:
     """Starts undoing an applied delivery at its destination, saying why: applied → reversing.
 
+    A state delivery is pinned again until its reverse ends, so its slice stays readable.
+
     Raises `OperationRefusedError` when the destination cannot reverse, when another delivery of
     the slice was applied or reversed after this one, while a later one is applying or has a
     block done, or when an open delivery of its kind stands at its commit.
@@ -295,7 +299,10 @@ def reverse(tx: Transaction, delivery_id: UUID, reason: str) -> None:
     if delivery.state != "applied":
         raise ledger.StateMoveError(f"a {delivery.state} delivery cannot be reversed")
     _refuse_reverse(tx, delivery, route(tx, delivery.route_id))
-    ledger.move(tx, delivery, "reversing", {"reason": reason})
+    values: dict[str, object] = {"reason": reason}
+    if delivery.content == "state":  # its pin went at applied; the reverse reads the state again
+        values["pin_id"] = pin(tx, delivery.dataset_id, delivery.commit_number, pin_reason(delivery.id))
+    ledger.move(tx, delivery, "reversing", values)
 
 
 @dataclass(frozen=True)

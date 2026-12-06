@@ -10,9 +10,11 @@ import pytest
 from server_kit import Ledger, a_catalog, an_order
 
 from fcon_server.data.versions import check_version_blocks
-from fcon_server.delivery import ledger, operating, order, recording
+from fcon_server.delivery import ledger, operating, order, recording, starting
 from fcon_server.delivery.ledger import StateMoveError
+from fcon_server.delivery.making import NewDelivery, add_delivery
 from fcon_server.delivery.operating import OperationRefusedError
+from fcon_server.delivery.routes import route
 from fcon_server.store.context import Context
 from fcon_server.store.tables import DELIVERY, DELIVERY_ATTEMPT
 from fcon_server.store.transaction import Store, Transaction
@@ -545,3 +547,34 @@ def test_a_delivery_that_will_send_nothing_supersedes_nothing(warehouse: Ledger,
 
     with pytest.raises(OperationRefusedError, match=f"delivery {later} is {state}"):
         warehouse.run(lambda tx: operating.supersede(tx, first, later))
+
+
+def test_a_released_delivery_supersedes_nothing(warehouse: Ledger):
+    first = failed(warehouse, warehouse.seal(an_order(1001)))
+    partition_id = warehouse.read(first).partition_id
+
+    def a_release(tx: Transaction) -> UUID:
+        new = NewDelivery(partition_id, None, 2, "released", "records")
+        made = add_delivery(tx, warehouse.dataset_id, route(tx, warehouse.route_id), new)
+        assert made is not None
+        return made
+
+    released = warehouse.run(a_release)
+
+    with pytest.raises(OperationRefusedError, match=f"delivery {released} sends only released records"):
+        warehouse.run(lambda tx: operating.supersede(tx, first, released))
+
+
+def test_a_reversed_state_is_pinned_until_the_reverse_ends(reversible: Ledger):
+    reversible.read_in(an_order(1001))
+    reversible.run(lambda tx: starting.start_route(tx, reversible.route_id, "restarted"))
+    start = next(each for each in reversible.deliveries() if reversible.read(each).kind == "starting")
+    reversible.apply(start)
+    assert reversible.read(start).pin_id is None
+
+    reversible.run(lambda tx: operating.reverse(tx, start, "wrong warehouse"))
+
+    assert reversible.read(start).pin_id is not None
+    attempt = reversible.started(start)
+    reversible.run(lambda tx: operating.end_reverse(tx, attempt))
+    assert (reversible.read(start).state, reversible.read(start).pin_id) == ("reversed", None)
