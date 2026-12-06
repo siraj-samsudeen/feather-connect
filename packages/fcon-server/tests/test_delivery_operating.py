@@ -534,3 +534,14 @@ def test_skipping_a_delivery_never_tried_that_superseded_another_makes_a_catch_u
 
     assert catch_up is not None
     assert one(warehouse, catch_up).kind == "catch_up"
+
+
+@pytest.mark.parametrize("state", ["skipped", "superseded", "lost"])
+def test_a_delivery_that_will_send_nothing_supersedes_nothing(warehouse: Ledger, database_url: str, state: str):
+    first = failed(warehouse, warehouse.seal(an_order(1001)))
+    later = warehouse.seal(an_order(1001, amount="12.00"), slices=[{"day": "2026-10-18"}])
+    with psycopg.connect(database_url) as connection:
+        connection.execute("UPDATE fcon.delivery SET state = %s WHERE id = %s", [state, later])
+
+    with pytest.raises(OperationRefusedError, match=f"delivery {later} is {state}"):
+        warehouse.run(lambda tx: operating.supersede(tx, first, later))

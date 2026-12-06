@@ -148,8 +148,9 @@ def _has_attempt(tx: Transaction, delivery_id: UUID) -> bool:
 def supersede(tx: Transaction, failed_id: UUID, by_id: UUID) -> None:
     """Supersedes a failed delivery by a later one of its slice that holds everything.
 
-    Raises `OperationRefusedError` for one of another route or slice, one not later, or one whose
-    version holds only changes ("version N holds only changes").
+    Raises `OperationRefusedError` for one of another route or slice, one not later, one held or
+    that will send nothing (skipped, superseded, reversed, lost), or one whose version holds only
+    changes ("version N holds only changes").
     """
     failed = _locked(tx, failed_id)
     by = ledger.read(tx, by_id, held=True)
@@ -159,6 +160,8 @@ def supersede(tx: Transaction, failed_id: UUID, by_id: UUID) -> None:
         raise OperationRefusedError("a delivery is superseded only by a later one")
     if by.state == "held":
         raise OperationRefusedError(f"delivery {by.id} is held: a held delivery supersedes nothing")
+    if by.state not in {"waiting", "applying", "applied", "failed"}:
+        raise OperationRefusedError(f"delivery {by.id} is {by.state}: it sends nothing, so it supersedes nothing")
     version = _version(tx, by)
     if by.content == "changes" and version is not None and version.kind != "complete":
         raise OperationRefusedError(f"version {version.number} holds only changes")
