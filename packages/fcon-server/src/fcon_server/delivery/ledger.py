@@ -3,7 +3,12 @@
 `move` checks every move against the table and writes it through `tx.update` at the row version
 read, so a racing move gets "changed by someone else" (convention 13). Retry, skip, supersede,
 hold, approve, reverse and loss are each one move of this table; the services that decide them
-live beside it.
+live beside it. With every move, as the design's reviews (rounds 2 to 4) say:
+
+- to waiting or reversing: the tries count from the next attempt (`tries_from_attempt`);
+- from applying to applied: the delivery says when it was applied, which decides what may be reversed;
+- out of held other than by a decision: its waiting hold is withdrawn (a decision closes it first);
+- to a final state: a state delivery's own snapshot pin is let go.
 """
 
 from collections.abc import Mapping
@@ -11,7 +16,8 @@ from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
 
-from fcon_server.store.tables import DELIVERY
+from fcon_server.data.snapshot import unpin
+from fcon_server.store.tables import DELIVERY, HOLD
 from fcon_server.store.transaction import Transaction
 
 type DeliveryKind = Literal["live", "starting", "catch_up", "moved_out", "replay", "released"]
@@ -20,15 +26,17 @@ type DeliveryState = Literal[
     "waiting", "applying", "applied", "failed", "held", "skipped", "superseded", "reversing", "reversed", "lost"
 ]
 
-# Round 3's table: any state but lost may also move to lost (its version is lost).
+# Round 3's table, and round 4's two moves out of reversing (again, or given up); any state but
+# lost may also move to lost (its version is lost).
 _MOVES: dict[str, frozenset[str]] = {
     "waiting": frozenset({"applying", "held", "skipped"}),
     "applying": frozenset({"applied", "failed"}),
     "failed": frozenset({"waiting", "held", "superseded", "skipped"}),
     "held": frozenset({"waiting", "skipped"}),
     "applied": frozenset({"reversing"}),
-    "reversing": frozenset({"reversed"}),
+    "reversing": frozenset({"reversed", "reversing", "applied"}),
 }
+FINAL = frozenset({"applied", "skipped", "superseded", "reversed", "lost"})
 
 
 @dataclass(frozen=True)
@@ -36,7 +44,8 @@ class Delivery:
     """The columns of a delivery's row the ledger's services use.
 
     `version_id` is None for a delivery that sends a slice's state, read as of `commit_number`;
-    `block_size` is None until its first attempt fixes it.
+    `block_size`, and a state's `block_count`, are None until its first attempt fixes them; its
+    tries count from `tries_from_attempt`; `pin_id` is a state delivery's snapshot pin.
     """
 
     id: UUID
@@ -50,6 +59,9 @@ class Delivery:
     state: DeliveryState
     reason: str | None
     block_size: int | None
+    block_count: int | None
+    tries_from_attempt: int
+    pin_id: UUID | None
     row_version: int
 
 
@@ -64,7 +76,7 @@ def can_move(from_state: DeliveryState, to: DeliveryState) -> bool:
 
 DELIVERY_COLUMNS = """
     id, route_id, dataset_id, partition_id, version_id, commit_number, kind, content, state, reason, block_size,
-    row_version
+    block_count, tries_from_attempt, pin_id, row_version
 """
 _READ = "SELECT" + DELIVERY_COLUMNS + "FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
 _READ_HELD = _READ + " FOR UPDATE"
@@ -89,4 +101,62 @@ def move(tx: Transaction, delivery: Delivery, to: DeliveryState, values: Mapping
     """
     if not can_move(delivery.state, to):
         raise StateMoveError(f"a delivery cannot move from {delivery.state} to {to}")
-    return tx.update(DELIVERY, {"id": delivery.id}, {"state": to, **(values or {})}, delivery.row_version)
+    moved: dict[str, object] = {"state": to, **(values or {})}
+    if to in {"waiting", "reversing"}:
+        moved["tries_from_attempt"] = _next_attempt(tx, delivery.id)
+    if delivery.state == "applying" and to == "applied":
+        moved["applied_at"] = tx.now()
+    if delivery.state == "held":
+        _withdraw_holds(tx, delivery.id)
+    pin_id = delivery.pin_id if to in FINAL else None
+    if pin_id is not None:
+        moved["pin_id"] = None
+    row_version = tx.update(DELIVERY, {"id": delivery.id}, moved, delivery.row_version)
+    if pin_id is not None:
+        unpin(tx, delivery.dataset_id, pin_id)
+    return row_version
+
+
+@dataclass(frozen=True)
+class _Number:
+    """A number a query gives."""
+
+    number: int
+
+
+_LAST_ATTEMPT = """
+    SELECT coalesce(max(number), 0) AS number FROM fcon.delivery_attempt
+    WHERE tenant_id = %(tenant_id)s AND delivery_id = %(delivery_id)s
+"""
+
+
+def _next_attempt(tx: Transaction, delivery_id: UUID) -> int:
+    """The number the delivery's next attempt will have."""
+    last = tx.fetch_one(_Number, _LAST_ATTEMPT, {"delivery_id": delivery_id})
+    return (last.number if last is not None else 0) + 1
+
+
+@dataclass(frozen=True)
+class _Hold:
+    """A waiting hold of a delivery, locked."""
+
+    id: UUID
+    row_version: int
+
+
+_WAITING_HOLDS = """
+    SELECT id, row_version FROM fcon.hold
+    WHERE tenant_id = %(tenant_id)s AND delivery_id = %(delivery_id)s AND kind = 'delivery' AND state = 'waiting'
+    ORDER BY id FOR UPDATE
+"""
+
+
+def withdraw(tx: Transaction, hold_id: UUID, row_version: int, why: str) -> None:
+    """Closes a waiting hold as withdrawn: what it held left it other than by a decision."""
+    tx.update(HOLD, {"id": hold_id}, {"state": "withdrawn", "decided_at": tx.now(), "reason": why}, row_version)
+
+
+def _withdraw_holds(tx: Transaction, delivery_id: UUID) -> None:
+    """Withdraws the delivery's waiting hold: it left held other than by a decision, which closes it first."""
+    for hold in tx.fetch_all(_Hold, _WAITING_HOLDS, {"delivery_id": delivery_id}):
+        withdraw(tx, hold.id, hold.row_version, "the delivery is no longer held")

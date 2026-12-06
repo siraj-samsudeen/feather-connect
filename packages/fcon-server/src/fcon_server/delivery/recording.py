@@ -10,8 +10,7 @@ answer gives none), set-based and never over one applied at a higher commit (adv
 delivery's counts; and an open set-aside record of the route and key a newer version applied,
 replaced (HC-10). Every text stored is cleaned by the sender's masker first (adversarial review 5).
 
-`finish` applies the delivery once every block is done, and lets a state delivery's pinned
-commit go; `fail` ends the attempt: a lasting error, or a passing one at the route's last try,
+`finish` applies the delivery once every block is done (the move lets a state delivery's pin go); `fail` ends the attempt: a lasting error, or a passing one at the route's last try,
 fails the delivery; another passing one leaves it applying for the next run.
 """
 
@@ -23,10 +22,8 @@ from uuid import UUID
 
 from fcon_sdk.core.keys import block_key
 from fcon_server.data.blocks import BlockRecord, encode_records
-from fcon_server.data.snapshot import unpin
 from fcon_server.delivery import ledger
 from fcon_server.delivery.ledger import Delivery, DeliveryState
-from fcon_server.delivery.making import pin_reason
 from fcon_server.delivery.order import Started
 from fcon_server.delivery.routes import route
 from fcon_server.delivery.sending import Change, Operation, blocks_to_send, check_running, held_newer, running_delivery
@@ -330,8 +327,6 @@ def finish(tx: Transaction, attempt: Started) -> None:
     running = check_running(tx, attempt)
     tx.update(DELIVERY_ATTEMPT, {"id": running.id}, {"state": "succeeded", "ended_at": tx.now()}, running.row_version)
     ledger.move(tx, delivery, "applied")
-    if delivery.content == "state":
-        unpin(tx, delivery.dataset_id, pin_reason(delivery.id))
 
 
 def fail(tx: Transaction, attempt: Started, kind: ErrorKind, message: str, *, mask: Masker = unmasked) -> DeliveryState:

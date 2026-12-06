@@ -4,7 +4,7 @@
 name now that a task's delivery is a foreign key (delivery-ledger).
 `a_catalog`: a dataset by day of its own and its routes, recorded in a package version of their own.
 `Ledger`: one route of such a dataset, with what the ledger's tests do to it: seal records, start
-a delivery, move it, read it.
+a delivery, apply it whole, move it, read it.
 """
 
 import secrets
@@ -17,7 +17,7 @@ from psycopg.types.json import Jsonb
 from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data.reading import ReadSettings, start_read
 from fcon_server.data.versions import Dataset
-from fcon_server.delivery import ledger, order
+from fcon_server.delivery import ledger, order, recording, sending
 from fcon_server.delivery.order import BeingDelivered, Paused, Started, WaitingBehind
 from fcon_server.store.context import Context
 from fcon_server.store.tables import CATALOG_DEFINITION, CATALOG_ENTRY, DELIVERY, PACKAGE_VERSION, PARTITION
@@ -161,6 +161,20 @@ class Ledger:
         """The delivery's row as it is now."""
         with self.store.transaction(self.tenant) as tx:
             return ledger.read(tx, delivery_id)
+
+    def apply(self, delivery_id: UUID) -> Started:
+        """Starts the delivery, sends every block as applied, and finishes it; gives its attempt."""
+        attempt = self.started(delivery_id)
+
+        def send(tx: Transaction) -> None:
+            for block in sending.blocks_to_send(tx, attempt):
+                changes = sending.block_changes(tx, attempt, block.number).changes
+                answers = [recording.Answer.to(change, "applied", dest_id=f"W-{change.key}") for change in changes]
+                recording.block_done(tx, attempt, block.number, answers)
+            recording.finish(tx, attempt)
+
+        self.run(send)
+        return attempt
 
     def run[T](self, work: Callable[[Transaction], T]) -> T:
         """Runs `work` in a transaction of the tenant's own and gives what it gives."""

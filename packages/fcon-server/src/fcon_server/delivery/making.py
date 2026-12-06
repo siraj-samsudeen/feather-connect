@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
-from fcon_server.data.snapshot import pin
+from fcon_server.data.snapshot import pin, unpin
 from fcon_server.data.versions import VersionKind
 from fcon_server.delivery import ledger
 from fcon_server.delivery.ledger import Content, Delivery, DeliveryKind
@@ -44,14 +44,19 @@ class Sealed:
 
 
 @dataclass(frozen=True)
-class _New:
-    """A delivery to make for a route: its slice, its version (None for a state), commit, kind and content."""
+class NewDelivery:
+    """A delivery to make for a route: its slice, its version (None for a state), commit, kind and content.
+
+    `reason` says why an operator made it; `replay_of_id` names the delivery a replay repeats.
+    """
 
     partition_id: UUID
     version_id: UUID | None
     commit_number: int
     kind: DeliveryKind
     content: Content
+    reason: str | None = None
+    replay_of_id: UUID | None = None
 
 
 def add_deliveries(tx: Transaction, dataset_id: UUID, sealed: Sequence[Sealed]) -> None:
@@ -65,7 +70,9 @@ def add_deliveries(tx: Transaction, dataset_id: UUID, sealed: Sequence[Sealed]) 
             _live(tx, dataset_id, route, version)
             if route.replaces_slices:
                 for old in version.moved_from:
-                    _add(tx, dataset_id, route, _New(old, None, version.commit_number, "moved_out", "state"))
+                    add_delivery(
+                        tx, dataset_id, route, NewDelivery(old, None, version.commit_number, "moved_out", "state")
+                    )
 
 
 def _slices(route: Route, sealed: Sequence[Sealed]) -> list[UUID]:
@@ -89,8 +96,8 @@ def _live(tx: Transaction, dataset_id: UUID, route: Route, version: Sealed) -> N
     )
     if failed:
         content = "state"
-    new = _New(version.partition_id, version.version_id, version.commit_number, "live", content)
-    delivery_id = _add(tx, dataset_id, route, new)
+    new = NewDelivery(version.partition_id, version.version_id, version.commit_number, "live", content)
+    delivery_id = add_delivery(tx, dataset_id, route, new)
     if delivery_id is None:  # pragma: no cover - a version is sealed once; the unique index is the backstop
         return
     for delivery in failed:
@@ -122,13 +129,17 @@ def pin_reason(delivery_id: UUID) -> str:
     return f"delivery {delivery_id}"
 
 
-def _add(tx: Transaction, dataset_id: UUID, route: Route, new: _New) -> UUID | None:
-    """Adds the delivery unless it is there already, and gives its id, or None.
+def add_delivery(
+    tx: Transaction, dataset_id: UUID, route: Route, new: NewDelivery, *, may_hold: bool = True
+) -> UUID | None:
+    """Adds the delivery unless a unique rule finds it there already; gives its id, or None.
 
-    Held, with its hold, when the route needs approval; a state pins its commit.
+    Held, with its hold, when the route needs approval and `may_hold` (not one a decided hold
+    released); a state holds a snapshot pin of its own on its commit.
     """
-    held = route.setting("approval") == "always"
+    held = may_hold and route.setting("approval") == "always"
     delivery_id = new_id()
+    pin_id = pin(tx, dataset_id, new.commit_number, pin_reason(delivery_id)) if new.content == "state" else None
     key = tx.insert_if_absent(
         DELIVERY,
         {
@@ -141,10 +152,15 @@ def _add(tx: Transaction, dataset_id: UUID, route: Route, new: _New) -> UUID | N
             "kind": new.kind,
             "content": new.content,
             "state": "held" if held else "waiting",
+            "reason": new.reason,
+            "replay_of_id": new.replay_of_id,
             "package_version_id": route.package_version_id,
+            "pin_id": pin_id,
         },
     )
     if key is None:
+        if pin_id is not None:
+            unpin(tx, dataset_id, pin_id)
         return None
     if held:
         tx.insert(
@@ -157,6 +173,4 @@ def _add(tx: Transaction, dataset_id: UUID, route: Route, new: _New) -> UUID | N
                 "state": "waiting",
             },
         )
-    if new.content == "state":
-        pin(tx, dataset_id, new.commit_number, pin_reason(delivery_id))
     return delivery_id

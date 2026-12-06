@@ -412,12 +412,11 @@ def pin(tx: Transaction, dataset_id: UUID, commit_number: int, reason: str) -> U
     return cast(UUID, row["id"])
 
 
-def unpin(tx: Transaction, dataset_id: UUID, reason: str) -> None:
-    """Removes the dataset's pins given for `reason`, then expires the replaced bases no pin needs any more."""
+def unpin(tx: Transaction, dataset_id: UUID, pin_id: UUID) -> None:
+    """Removes the dataset's pin `pin_id`, then expires the replaced bases no pin needs any more."""
     tx.execute(
-        "DELETE FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s"
-        " AND reason = %(reason)s",
-        {"dataset_id": dataset_id, "reason": reason},
+        "DELETE FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s AND id = %(id)s",
+        {"dataset_id": dataset_id, "id": pin_id},
     )
     _expire_unneeded_bases(tx, dataset_id)
 
