@@ -224,7 +224,9 @@ def test_a_route_needing_approval_gets_its_delivery_held(
             " WHERE h.tenant_id = %(tenant_id)s AND d.tenant_id = %(tenant_id)s AND h.dataset_id = %(dataset_id)s",
             {"dataset_id": dataset_id},
         )
-    assert holds == [HoldRow("delivery", routes["warehouse"], "held", "waiting")]
+    assert [(hold.kind, hold.route_id, hold.delivery_state, hold.state) for hold in holds] == [
+        ("delivery", routes["warehouse"], "held", "waiting")
+    ]
 
 
 def test_a_moved_out_delivery_needing_approval_is_held_too(

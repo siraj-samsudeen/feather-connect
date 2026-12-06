@@ -24,8 +24,8 @@
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
-- [ ] 3.1 The migration `20261206T0900Z_delivery_ledger.sql` (design § Tables), the task's delivery foreign key, the token's `is_hold_approver`; the store's table descriptions; the answers' days made by the upgrade beside the record blocks', and readiness's check of them
-- [ ] 3.2 The state machine: every move of round 3's table allowed, every other refused; moves at the row version read
+- [x] 3.1 The migration `20261206T0900Z_delivery_ledger.sql` (design § Tables), the task's delivery foreign key, the token's `is_hold_approver`; the store's table descriptions; the answers' days made by the upgrade beside the record blocks', and readiness's check of them
+- [x] 3.2 The state machine: every move of round 3's table allowed, every other refused; moves at the row version read
 - [ ] 3.3 Concurrency: two starts of one route and slice; a route start racing a seal (neither misses a commit); a block marked done twice writes once
 - [ ] 3.4 Crash safety: a `running` attempt found by the next start is ended `crashed` and its first block not done is maybe sent
 - [ ] 3.5 Holds for records (approval per record): taken out, the rest delivered; approved → a released delivery; rejected → set aside "rejected"; a released record replaced when a newer version reached the route
