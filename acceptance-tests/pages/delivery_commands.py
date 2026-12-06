@@ -1,0 +1,365 @@
+"""The developer's and the operator's terminal for deliveries: `fcon data
+deliver` and the ledger's commands beside it (`deliveries`, `follow`, `retry`,
+`skip`, `supersede`, `replay`, `reverse`, `xref`, `set-aside`, `resend`,
+`dismiss`, `waiting`), a route's settings with `fcon settings set|clear`, and
+the approver's `fcon holds`. The deliveries scenarios, and the holds scenarios
+of the server commands.
+
+Every `fcon data` command runs against the database of the product the
+scenario talks to (its own, made when the project was recorded), with only
+that address as its setting; `fcon data deliver` is given the project's folder
+(pages/delivery_project.py). The steps read each listing's JSON (`--json`);
+each command's exit code and output are kept, so a refusal is read from them.
+
+`fcon holds` is a server command: it calls an environment, a server of the
+scenario's own on the same database (pages/server_commands.py), with an API
+token. Which hold a step means is looked up with a token of this page's own,
+one that may decide holds (`hold-checker`), so a token refused the listing
+still acts on the right hold.
+
+The commands, their flags, the JSON keys, the states and every text the steps
+rely on live here; the steps only ask questions.
+"""
+
+import json
+import time
+from datetime import UTC, datetime, timedelta
+
+from pages.database_commands import TRACEBACK, Result
+from pages.delivery_project import KILLED_EXIT, WAREHOUSE, WAREHOUSE_LINES
+from support import stack
+
+DATA = "data"
+DELIVER, DELIVERIES, FOLLOW, XREF = "deliver", "deliveries", "follow", "xref"
+RETRY, SKIP, SUPERSEDE, REPLAY, REVERSE = "retry", "skip", "supersede", "replay", "reverse"
+SET_ASIDE, RESEND, DISMISS, WAITING = "set-aside", "resend", "dismiss", "waiting"
+SETTINGS, SET, CLEAR = "settings", "set", "clear"
+HOLDS, APPROVE, REJECT = "holds", "approve", "reject"
+PROJECT_FLAG = "--project"
+ROUTE_FLAG = "--route"
+REASON_FLAG = "--reason"
+BY_FLAG = "--by"
+SET_FLAG = "--set"
+JSON_FLAG = "--json"
+ENV_FLAG = "--env"
+DATABASE_SETTING = "FCON_DATABASE_URL"
+PIPE_ENCODING = {"PYTHONIOENCODING": "utf-8"}
+DELIVERED, SOME_FAILED = 0, 1  # `fcon data deliver`: nothing failed, a delivery failed
+
+# A route's settings, as `fcon settings` names them.
+ON = "on"
+SWITCHED_ON, SWITCHED_OFF = "on", "off"
+PAUSED_UNTIL = "paused-until"
+APPROVAL, ALWAYS = "approval", "always"
+BATCH_SIZE = "batch-size"
+PARENT_WAIT_LIMIT = "parent-wait-limit"
+PAUSE_HOURS = 12  # "paused for the night"
+
+# `fcon data deliveries --json`.
+ROUTE_STARTS = "starts"
+DELIVERY_LIST = "deliveries"
+LIVE, STARTING = "live", "starting"  # a delivery's kind: of a version, or a route's starting point
+WAITING_STATE, APPLIED, FAILED, SKIPPED, SUPERSEDED, REVERSED = (
+    "waiting", "applied", "failed", "skipped", "superseded", "reversed")  # fmt: skip
+ADDED, RESTARTED = "added", "restarted"  # why a route started from the current state
+COUNTS = ("applied", "already_current", "refused", "set_aside", "waiting_approval", "waiting_parent", "replaced")
+
+# Set-aside and waiting records.
+OPEN, RESOLVED, DISMISSED, REPLACED = "open", "resolved", "dismissed", "replaced"
+PARENT_MISSING = "parent missing"
+WAITS_FOR_PARENT = "parent"
+STILL_WAITING = "waiting"
+APPROVED, REJECTED = "approved", "rejected"
+
+# What a refusal says.
+ONLY_CHANGES = "version %d holds only changes"
+NEWER_VERSION = "version %d"  # a refused replay names the newer version, and its state on the route
+NEEDS_THE_RIGHT = "deciding holds needs the right to decide holds"
+
+# The token this page decides which hold a step means with, and the environment for the deliveries scenarios.
+CHECKER = "hold-checker"
+OPERATOR = "operator"
+APPROVALS_ENVIRONMENT = "staging"
+APPROVER = "approver"  # the approver of the deliveries scenarios
+
+
+class DeliveryCommands:
+    """The scenario's deliveries, seen and acted on from the command line, and its holds."""
+
+    def __init__(self, world, project, data, server):
+        self.world = world
+        self.project = project  # pages/delivery_project.py
+        self.data = data  # pages/data_commands.py: the slice the scenario means
+        self.server = server  # pages/server_commands.py: the environment `fcon holds` calls
+        self.result = None
+        self.results = []
+        self.scenario_token = None  # the token the scenario's holds commands send
+
+    # -- running a command ------------------------------------------------------
+
+    def _fcon(self, arguments):
+        settings = {DATABASE_SETTING: self.world.product_database_url(), **PIPE_ENCODING}
+        code, out, err, timed_out = stack.finish_fcon(stack.start_fcon(arguments, settings))
+        result = Result(" ".join(arguments), code, out, err, timed_out)
+        self.world.screen.command("fcon " + result.command, out + err, code)
+        self.results.append(result)
+        self.result = result
+        return result
+
+    def _data(self, *arguments):
+        return self._fcon([DATA, *arguments])
+
+    @staticmethod
+    def _json(result):
+        if not result.ended_well():
+            raise AssertionError("`fcon %s` did not end well; %r" % (result.command, result))
+        try:
+            return json.loads(result.output)
+        except ValueError:
+            raise AssertionError("`fcon %s` did not print JSON; %r" % (result.command, result)) from None
+
+    def _route(self, local):
+        return self.project.full_name(local)
+
+    # -- a route's settings ---------------------------------------------------------
+
+    def _set(self, route, setting, value):
+        result = self._fcon([SETTINGS, SET, self._route(route), setting, value])
+        if not result.ended_well():
+            raise AssertionError("the %s of %s was not set; %r" % (setting, route, result))
+
+    def _clear(self, route, setting):
+        result = self._fcon([SETTINGS, CLEAR, self._route(route), setting])
+        if not result.ended_well():
+            raise AssertionError("the %s of %s was not cleared; %r" % (setting, route, result))
+
+    def switch_off(self, route):
+        self._set(route, ON, SWITCHED_OFF)
+
+    def switch_on(self, route):
+        self._set(route, ON, SWITCHED_ON)
+
+    def pause(self, route):
+        until = datetime.now(UTC) + timedelta(hours=PAUSE_HOURS)
+        self._set(route, PAUSED_UNTIL, until.replace(microsecond=0).isoformat())
+
+    def end_pause(self, route):
+        self._clear(route, PAUSED_UNTIL)
+
+    def needs_approval(self, route):
+        self._set(route, APPROVAL, ALWAYS)
+
+    def in_blocks_of(self, route, size):
+        self._set(route, BATCH_SIZE, str(size))
+
+    def wait_limit(self, route, seconds):
+        self._set(route, PARENT_WAIT_LIMIT, "%ds" % seconds)
+
+    # -- delivering ---------------------------------------------------------------------
+
+    def deliver(self, route=WAREHOUSE):
+        """`fcon data deliver <route> --project <folder>`: the route's waiting deliveries worked."""
+        return self._data(DELIVER, self._route(route), PROJECT_FLAG, str(self.project.folder))
+
+    def deliver_to_warehouse(self):
+        """Every route to the warehouse delivered: the orders', then the order lines' when the project has them."""
+        result = self.deliver(WAREHOUSE)
+        if self.project.with_lines:
+            result = self.deliver(WAREHOUSE_LINES)
+        return result
+
+    def delivered_as_setup(self, route=WAREHOUSE):
+        """As setup: delivered, a failed delivery allowed (the warehouse may be down), nothing else."""
+        result = self.deliver_to_warehouse() if route == WAREHOUSE else self.deliver(route)
+        if result.timed_out or result.exit_code not in (DELIVERED, SOME_FAILED) or TRACEBACK in result.errors:
+            raise AssertionError("delivering did not end as it should; %r" % result)
+        return result
+
+    def killed_part_way(self, route=WAREHOUSE):
+        """As setup: delivering ended by the warehouse ending its own process, as a crash would."""
+        result = self.deliver(route)
+        if result.exit_code != KILLED_EXIT:
+            raise AssertionError("delivering was not killed by the warehouse; %r" % result)
+        self.world.screen.note("the delivering process was killed part-way")
+        return result
+
+    # -- the ledger ----------------------------------------------------------------------
+
+    def ledger(self, route=WAREHOUSE):
+        """`fcon data deliveries <route> --json`: the route's starts and deliveries."""
+        return self._json(self._data(DELIVERIES, self._route(route), JSON_FLAG))
+
+    def deliveries(self, route=WAREHOUSE):
+        return self.ledger(route)[DELIVERY_LIST]
+
+    def _slice(self, name):
+        return name or self.data.current_slice()
+
+    def delivery(self, version, slice_name=None, route=WAREHOUSE):
+        """(the delivery of that version of the slice on the route, the whole ledger shown)."""
+        name = self._slice(slice_name)
+        listed = self.deliveries(route)
+        found = [each for each in listed
+                 if each.get("version") == version and each.get("slice") == name and each.get("kind") == LIVE]  # fmt: skip
+        if len(found) != 1:
+            raise AssertionError("expected one delivery of version %d of %r on %s, found %d; %s"
+                                 % (version, name, route, len(found), json.dumps(listed, indent=1)))  # fmt: skip
+        return found[0], json.dumps(listed, indent=1)
+
+    def delivery_id(self, version, slice_name=None, route=WAREHOUSE):
+        return self.delivery(version, slice_name, route)[0]["id"]
+
+    # -- the operator's moves ------------------------------------------------------------
+
+    def retry(self, version):
+        return self._data(RETRY, self.delivery_id(version))
+
+    def skip(self, version, reason):
+        return self._data(SKIP, self.delivery_id(version), REASON_FLAG, reason)
+
+    def supersede(self, version, by):
+        return self._data(SUPERSEDE, self.delivery_id(version), BY_FLAG, self.delivery_id(by))
+
+    def replay(self, version, reason):
+        return self._data(REPLAY, self.delivery_id(version), REASON_FLAG, reason)
+
+    def reverse(self, version, reason):
+        return self._data(REVERSE, self.delivery_id(version), REASON_FLAG, reason)
+
+    @staticmethod
+    def ended_well(result):
+        """Fails with what the command said, when it did not end well."""
+        if not result.ended_well():
+            raise AssertionError("`fcon %s` did not end well; %r" % (result.command, result))
+
+    # -- following a record and its id at the destination ----------------------------------
+
+    def follow(self, key, route=WAREHOUSE):
+        """`fcon data follow <key> --route <route> --json`: received, sent and answered."""
+        return self._json(self._data(FOLLOW, str(key), ROUTE_FLAG, self._route(route), JSON_FLAG))
+
+    def xref(self, key, route=WAREHOUSE):
+        """The destination's id of the record, as `fcon data xref --json` shows it."""
+        return self._json(self._data(XREF, self._route(route), str(key), JSON_FLAG)).get("dest_id")
+
+    def correct_xref(self, key, dest_id, reason, route=WAREHOUSE):
+        return self._data(XREF, self._route(route), str(key), SET_FLAG, dest_id, REASON_FLAG, reason)
+
+    # -- set-aside and waiting records ------------------------------------------------------
+
+    def set_aside(self, route=WAREHOUSE):
+        return self._json(self._data(SET_ASIDE, self._route(route), JSON_FLAG))
+
+    def set_aside_of(self, key, route=WAREHOUSE):
+        """(the set-aside record of that key on the route, all of them shown)."""
+        listed = self.set_aside(route)
+        found = [each for each in listed if str(each.get("key")) == str(key)]
+        if len(found) != 1:
+            raise AssertionError("expected one set-aside record of %s on %s; %r" % (key, route, listed))
+        return found[0], repr(listed)
+
+    def resend(self, key, route=WAREHOUSE):
+        return self._data(RESEND, self.set_aside_of(key, route)[0]["id"])
+
+    def dismiss(self, key, reason, route=WAREHOUSE):
+        return self._data(DISMISS, self.set_aside_of(key, route)[0]["id"], REASON_FLAG, reason)
+
+    def waiting(self, route):
+        return self._json(self._data(WAITING, self._route(route), JSON_FLAG))
+
+    def wait_past_limit(self, seconds):
+        time.sleep(seconds + 0.5)
+        self.world.screen.note("%d second(s) and a half passed" % seconds)
+
+    # -- holds -------------------------------------------------------------------------------
+
+    def _environment(self):
+        """The environment `fcon holds` calls: the scenario's, or one started now on the scenario's database."""
+        if self.server.environment is None:
+            self.server.start(APPROVALS_ENVIRONMENT)
+        return self.server.environment
+
+    def _checker(self):
+        """This page's own token that may decide holds, made once."""
+        if CHECKER not in self.server.tokens:
+            self.server.add_token(CHECKER, OPERATOR, CHECKER, approver=True, user_is_approver=True)
+        return self.server.tokens[CHECKER]
+
+    def make_token(self, token, user, role, approver_user, right):
+        """An administrator makes the token `token` for `user` (an approver, or not), with the right to decide holds or not."""
+        self._environment()
+        self.server.add_token(token, role, user, approver=right, user_is_approver=approver_user)
+        self.scenario_token = token
+
+    def _holds_command(self, arguments, token):
+        """`fcon holds ...` against the environment, sending the token named."""
+        environment = self._environment()
+        settings = dict(self.server.settings)
+        variable = "FCON_ENV_%s_TOKEN" % environment.upper().replace("-", "_")
+        settings[variable] = self.server.tokens[token]
+        self.world.screen.note("%s set to the token %s" % (variable, token))
+        answer = self.server.project.fcon(*arguments, settings=settings)
+        self.server.answer = answer
+        return answer
+
+    def holds(self, token=None):
+        """`fcon holds --env <environment> --json`, with the token named (this page's own, when none)."""
+        if token is None:
+            self._checker()
+            token = CHECKER
+        answer = self._holds_command([HOLDS, ENV_FLAG, self._environment(), JSON_FLAG], token)
+        if answer.exit_code != 0:
+            raise AssertionError("the holds could not be listed; %r" % answer)
+        return answer.json()
+
+    def hold(self, version, token=None):
+        """(the hold on that version of the scenario's slice on the warehouse, all holds shown)."""
+        name = self.data.current_slice()
+        listed = self.holds(token)
+        found = [each for each in listed if each.get("version") == version and each.get("slice") == name]
+        if len(found) != 1:
+            raise AssertionError("expected one hold on version %d of %r; %r" % (version, name, listed))
+        return found[0], repr(listed)
+
+    def decide(self, decision, version, reason, token=None, listed_with_token=False):
+        """`fcon holds approve|reject <hold id> --env <environment> --reason <reason>`, with the token named
+        (the scenario's, when none); the hold found with that token's own listing, when asked."""
+        token = token or self.scenario_token or self._approver()
+        hold_id = self.hold(version, token if listed_with_token else None)[0]["id"]
+        return self._holds_command([HOLDS, decision, hold_id, ENV_FLAG, self._environment(), REASON_FLAG, reason],
+                                   token)  # fmt: skip
+
+    def _approver(self):
+        """The deliveries scenarios' approver: a token that may decide holds, of a user who may."""
+        if APPROVER not in self.server.tokens:
+            self._environment()
+            self.server.add_token(APPROVER, OPERATOR, APPROVER, approver=True, user_is_approver=True)
+        return APPROVER
+
+    # -- what came back -----------------------------------------------------------------------
+
+    def refused(self, *phrases):
+        """Why the latest command did not fail, saying each phrase, with no stack trace, if it did not."""
+        result = self.result
+        text = result.output + result.errors
+        missing = [phrase for phrase in phrases if phrase not in text]
+        if result.timed_out or result.exit_code == 0 or missing or TRACEBACK in text:
+            return "expected a refusal saying %r; %r" % (missing, result)
+        return None
+
+    def holds_refused(self, *phrases):
+        """Why the latest `fcon holds` did not fail, saying each phrase, if it did not."""
+        answer = self.server.answer
+        missing = [phrase for phrase in phrases if phrase not in answer.output]
+        if answer.exit_code == 0 or missing or "Traceback" in answer.output:
+            return "expected a refusal saying %r: %r" % (missing, answer)
+        return None
+
+
+def restarted_today(start):
+    """Whether a route's start says it restarted, at a time of today (UTC)."""
+    try:
+        at = datetime.fromisoformat(start.get("at", ""))
+    except (TypeError, ValueError):
+        return False
+    return start.get("reason") == RESTARTED and at.astimezone(UTC).date() == datetime.now(UTC).date()

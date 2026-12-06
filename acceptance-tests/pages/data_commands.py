@@ -40,6 +40,7 @@ PIPE_ENCODING = {"PYTHONIOENCODING": "utf-8"}
 KEY = "order_id"
 SCHEME = "shop,day:ordered_at"
 TIME_ZONE = "UTC"
+LINE_KEY = "line_id"  # an order line's key (the deliveries scenarios)
 DEFAULT_AMOUNT = "10.00"
 CHANGED_AMOUNT = "11.00"  # an amount that differs from the default
 ORDER_TIME = "09:%02d:00Z"  # an order's time of day; the minute keeps orders apart
@@ -150,6 +151,10 @@ class DataCommands:
         self.allows_empty = allows_empty
         self.world.screen.note("a dataset %s in the catalog (as setup)" % self.dataset)
 
+    def use_dataset(self, name):
+        """The scenario's dataset is one its project declares, recorded in the catalog (the deliveries scenarios)."""
+        self.dataset = name
+
     def _dataset(self):
         if self.dataset is None:
             raise AssertionError("the scenario has no dataset yet")
@@ -216,6 +221,32 @@ class DataCommands:
         result = self._read_file([order.copy(**changes)])
         return self._as_setup(result) if setup else result
 
+    def read_again_of_day(self, day_of_month, month, changed, amount=CHANGED_AMOUNT, setup=False):
+        """Every order read so far of that day ('18', 'Oct'), again; the one `changed` with another amount."""
+        orders = [
+            order.copy(amount=amount) if order.order_id == changed else order
+            for order in sorted(self.orders.values(), key=lambda order: order.order_id)
+            if order.day.day == day_of_month and order.day.strftime("%b") == month
+        ]  # fmt: skip
+        if not orders:
+            raise AssertionError("the scenario has read no orders of %d %s" % (day_of_month, month))
+        self.read_slice = (orders[0].shop, orders[0].day)
+        result = self._read_file(orders)
+        return self._as_setup(result) if setup else result
+
+    def read_order_line(self, dataset, line_id, order_id, setup=False):
+        """`fcon data read` of one order line, naming its order, into the order lines' dataset (not split)."""
+        handle, path = tempfile.mkstemp(prefix="fcon-order-lines-", suffix=".jsonl")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="
+") as file:
+                file.write('{"%s": %d, "order_id": %d, "quantity": 1}
+' % (LINE_KEY, line_id, order_id))
+            result = self._run([READ, dataset, path, KEY_FLAG, LINE_KEY])
+        finally:
+            os.remove(path)
+        return self._as_setup(result) if setup else result
+
     def read_twice_in_one_read(self, order_id, shop, day, first, second):
         """One read holding the same order twice, with two amounts."""
         self.read_slice = (shop, day)
@@ -235,6 +266,10 @@ class DataCommands:
     def name_slice(self, name):
         """The slice later steps mean by 'its' and 'version N'."""
         self.named_slice = name
+
+    def current_slice(self):
+        """The business name of the slice the scenario means now: named last, else read last."""
+        return self._slice()
 
     def _slice(self):
         if self.named_slice is not None:
