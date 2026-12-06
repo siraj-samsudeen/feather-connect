@@ -95,7 +95,10 @@ def test_a_block_started_is_recorded_on_the_attempt(warehouse: Ledger):
     assert lease_of(warehouse, attempt).block_started == 0
 
 
-def test_a_version_of_changes_is_sent_one_block_to_each_of_its_blocks(warehouse: Ledger):
+def test_a_version_of_changes_is_sent_in_blocks_of_the_routes_batch_size(
+    warehouse: Ledger, set_setting: Callable[[Context, UUID, str, str], None]
+):
+    set_setting(warehouse.tenant, warehouse.route_id, "batch-size", "2")
     attempt = warehouse.started(warehouse.seal(an_order(1001), an_order(1002), an_order(1003), block_size=2))
 
     assert warehouse.run(lambda tx: sending.blocks_to_send(tx, attempt)) == [
@@ -104,7 +107,10 @@ def test_a_version_of_changes_is_sent_one_block_to_each_of_its_blocks(warehouse:
     ]
 
 
-def test_a_blocks_changes_are_its_records_in_order(warehouse: Ledger):
+def test_a_blocks_changes_are_its_records_in_order(
+    warehouse: Ledger, set_setting: Callable[[Context, UUID, str, str], None]
+):
+    set_setting(warehouse.tenant, warehouse.route_id, "batch-size", "2")
     attempt = warehouse.started(warehouse.seal(an_order(1001), an_order(1002), an_order(1003), block_size=2))
 
     block = warehouse.run(lambda tx: sending.block_changes(tx, attempt, 1))
@@ -134,7 +140,10 @@ def test_a_deleted_record_is_sent_as_a_delete_of_its_key(warehouse: Ledger):
     ]
 
 
-def test_a_crash_after_a_block_resumes_at_the_next_maybe_sent(warehouse: Ledger, database_url: str):
+def test_a_crash_after_a_block_resumes_at_the_next_maybe_sent(
+    warehouse: Ledger, database_url: str, set_setting: Callable[[Context, UUID, str, str], None]
+):
+    set_setting(warehouse.tenant, warehouse.route_id, "batch-size", "1")
     delivery_id = warehouse.seal(an_order(1001), an_order(1002), block_size=1)
     first = warehouse.started(delivery_id)
 

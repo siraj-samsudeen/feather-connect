@@ -14,6 +14,7 @@ import pytest
 from psycopg.types.json import Jsonb
 from server_kit import Ledger, a_catalog, an_order
 
+from fcon_server.data.snapshot import SnapshotError
 from fcon_server.delivery import listing, parents, recording, sending
 from fcon_server.delivery.order import Started
 from fcon_server.delivery.sending import Change
@@ -30,10 +31,9 @@ class Family:
     child: Ledger
 
 
-@pytest.fixture
-def family(store: Store, tenant: Context) -> Family:
-    """A route `warehouse` and its child route `lines`, of one dataset of orders."""
-    dataset_id, routes = a_catalog(store, tenant, {"warehouse": {}, "lines": {}})
+def a_family(store: Store, tenant: Context, child_items: dict[str, object]) -> Family:
+    """A route `warehouse` and its child route `lines`, of one dataset of orders; the child's own items given."""
+    dataset_id, routes = a_catalog(store, tenant, {"warehouse": {}, "lines": child_items})
     parent = Ledger(store, tenant, dataset_id, routes["warehouse"])
     child = Ledger(store, tenant, dataset_id, routes["lines"])
     parent_name = parent.run(lambda tx: listing.route_name(tx, parent.route_id))
@@ -46,6 +46,18 @@ def family(store: Store, tenant: Context) -> Family:
         )
     )
     return Family(parent, child)
+
+
+@pytest.fixture
+def family(store: Store, tenant: Context) -> Family:
+    """A route `warehouse` and its child route `lines`, of one dataset of orders."""
+    return a_family(store, tenant, {})
+
+
+@pytest.fixture
+def state_family(store: Store, tenant: Context) -> Family:
+    """As `family`, its child replacing whole slices: every delivery of it sends a slice's state."""
+    return a_family(store, tenant, {"write_mode": "replace_slice"})
 
 
 def changes_of(route: Ledger, attempt: Started) -> list[Change]:
@@ -258,3 +270,52 @@ def test_another_tenants_cross_references_are_not_read(warehouse: Ledger, new_te
 
     with pytest.raises(LookupError), warehouse.store.transaction(new_tenant()) as tx:
         listing.cross_references(tx, name, "1001")
+
+
+def released_from_state(family: Family) -> UUID:
+    """A child of a state delivery, waited and released by its parent; gives the released delivery."""
+    first = child_waiting(family)
+    family.child.run(lambda tx: recording.block_done(tx, first, 0, []))
+    family.child.run(lambda tx: recording.finish(tx, first))
+    family.parent.apply(family.parent.deliveries()[0])
+    return next(row.id for row in made(family.child) if row.kind == "released")
+
+
+def test_a_released_child_of_a_slices_state_is_sent_from_that_state(state_family: Family):
+    released = released_from_state(state_family)
+
+    attempt = state_family.child.started(released)
+
+    assert [change.key for change in changes_of(state_family.child, attempt)] == ["1001"]
+
+
+def test_a_released_child_no_longer_in_its_state_cannot_be_sent(state_family: Family, monkeypatch: pytest.MonkeyPatch):
+    released = released_from_state(state_family)
+    attempt = state_family.child.started(released)
+    monkeypatch.setattr("fcon_server.delivery.sending.state_of", lambda *_: [])
+
+    with pytest.raises(sending.RecordsGoneError, match="no longer in its slice"):
+        changes_of(state_family.child, attempt)
+
+
+def test_a_released_child_whose_state_cannot_be_read_cannot_be_sent(
+    state_family: Family, monkeypatch: pytest.MonkeyPatch
+):
+    released = released_from_state(state_family)
+    attempt = state_family.child.started(released)
+
+    def unreadable(*_: object) -> None:
+        raise SnapshotError("version 1 expired")
+
+    monkeypatch.setattr("fcon_server.delivery.sending.state_of", unreadable)
+
+    with pytest.raises(sending.RecordsGoneError, match="cannot be read"):
+        changes_of(state_family.child, attempt)
+
+
+def test_a_child_taken_out_once_is_not_taken_out_again(family: Family):
+    attempt = child_waiting(family)
+
+    assert split(family.child, attempt) == []
+
+    assert waiting_rows(family.child) == [WaitingRow("1001", "1001", "waiting", None)]

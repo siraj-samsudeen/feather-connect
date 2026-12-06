@@ -268,7 +268,10 @@ def hold_waiting(tx: Transaction, route_id: UUID) -> int:
 
 @dataclass(frozen=True)
 class HoldShown:
-    """A hold as `fcon holds` lists it: its route, slice and version, state, who decided and why."""
+    """A hold as `fcon holds` lists it: its route, slice and version, state, who decided and why.
+
+    Who decided is by name: a user's, or a token's and its user's ("ci of alice").
+    """
 
     id: UUID
     kind: str
@@ -298,8 +301,12 @@ class _Listed:
 
 _LIST = """
     SELECT h.id, h.kind, e.name AS route, h.dataset_id, p."values", p.labels, v.number AS version, h.state,
-        h.decided_by, h.reason
+        CASE WHEN u.name IS NULL THEN h.decided_by
+            WHEN t.name IS NULL THEN u.name ELSE t.name || ' of ' || u.name END AS decided_by, h.reason
     FROM fcon.hold h
+    LEFT JOIN fcon.api_token t ON t.tenant_id = %(tenant_id)s AND h.decided_by = 'token:' || t.id::text
+    LEFT JOIN fcon.user u ON u.tenant_id = %(tenant_id)s
+        AND (u.id = t.user_id OR h.decided_by = 'user:' || u.id::text)
     LEFT JOIN fcon.catalog_entry e ON e.tenant_id = %(tenant_id)s AND e.id = h.route_id
     LEFT JOIN fcon.delivery d ON d.tenant_id = %(tenant_id)s AND d.id = h.delivery_id
     LEFT JOIN fcon.partition p ON p.tenant_id = %(tenant_id)s AND p.id = d.partition_id

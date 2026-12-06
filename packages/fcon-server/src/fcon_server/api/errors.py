@@ -15,9 +15,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from fcon_server.api.environment import NeedsAReasonError
+from fcon_server.delivery.holds import HoldDecidedError, NoSuchHoldError
 from fcon_server.engine.errors import StateMoveError
 from fcon_server.store.errors import ChangedBySomeoneElseError, NotFoundError, StoreError
-from fcon_server.users.rights import NotAllowedError
+from fcon_server.users.rights import GrantMissingError, NotAllowedError
 
 
 class ApiError(Exception):
@@ -48,6 +49,17 @@ def _parameter_refused(err: RequestValidationError) -> ApiError:
     return bad_request(f"{where}: {first['msg']}", "See docs/server-commands.md for the API's parameters.")
 
 
+def _hold_error(err: GrantMissingError | NoSuchHoldError | HoldDecidedError) -> ApiError:
+    """The API's refusal of a hold's decision: no right to decide, no such hold, or decided already."""
+    if isinstance(err, GrantMissingError):
+        return ApiError(
+            403, "not-allowed", str(err), "Ask an administrator for a token with the right to decide holds."
+        )
+    if isinstance(err, NoSuchHoldError):
+        return ApiError(404, "not-found", str(err), "Check the id: fcon holds lists them.")
+    return ApiError(409, "hold-decided", str(err), "See the holds: fcon holds.")
+
+
 def as_api_error(err: Exception) -> ApiError | None:
     """The API's refusal for an error a service or FastAPI raised; None for anything else, a bug."""
     if isinstance(err, ApiError):
@@ -56,6 +68,8 @@ def as_api_error(err: Exception) -> ApiError | None:
         return _parameter_refused(err)
     if isinstance(err, NotAllowedError):
         return ApiError(403, "not-allowed", err.needs, "Ask an administrator for a token with that role.")
+    if isinstance(err, (GrantMissingError, NoSuchHoldError, HoldDecidedError)):
+        return _hold_error(err)
     if isinstance(err, NeedsAReasonError):
         return ApiError(422, "needs-a-reason", str(err), "Say why with --reason.")
     if isinstance(err, NotFoundError):

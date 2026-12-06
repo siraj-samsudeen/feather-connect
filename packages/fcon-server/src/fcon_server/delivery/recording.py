@@ -23,7 +23,7 @@ from uuid import UUID
 
 from fcon_sdk.core.keys import block_key
 from fcon_server.data.blocks import BlockRecord, encode_records
-from fcon_server.delivery import ledger, parents
+from fcon_server.delivery import ledger, parents, resending
 from fcon_server.delivery.ledger import Delivery, DeliveryState
 from fcon_server.delivery.order import Started
 from fcon_server.delivery.routes import route
@@ -42,6 +42,7 @@ from fcon_server.store.tables import DELIVERY, DELIVERY_ATTEMPT, DELIVERY_BLOCK,
 from fcon_server.store.transaction import Transaction
 
 type Outcome = Literal["applied", "already_current", "refused", "skipped", "unanswered"]
+REFUSED = "refused by the destination"  # a refusal's reason when the destination gives none
 type Masker = Callable[[str], str]
 type ErrorKind = Literal["passing", "lasting"]
 
@@ -110,7 +111,8 @@ def block_done(  # noqa: PLR0913  # the count left out and the masker are option
     """Marks the block done with its answers; gives False, writing nothing, when it was done already.
 
     `replaced_before` counts the changes `block_changes` left out because the route holds them newer.
-    On a parent route, the children waiting for the keys it took are released (`parents`).
+    On a parent route, the children waiting for the keys it took are released (`parents`); a released
+    delivery settles the set-aside records it retried (`resending`).
     """
     delivery = running_delivery(tx, attempt)
     running = check_running(tx, attempt)
@@ -136,6 +138,10 @@ def block_done(  # noqa: PLR0913  # the count left out and the masker are option
     parent_keys = parents.children_to_release(tx, delivery.route_id, [a.key for a in taken if a.op != "delete"])
     _write_cross_references(tx, delivery, taken)
     refused = [answer for answer in cleaned if answer.outcome == "refused"]
+    if delivery.kind == "released":
+        pairs = [(answer.key, answer.reason or REFUSED) for answer in refused]
+        reopened = resending.settle_retried(tx, delivery.id, [answer.key for answer in taken], pairs)
+        refused = [answer for answer in refused if answer.key not in reopened]
     not_kept = sum(not _set_aside(tx, delivery, answer) for answer in refused)
     counted = [answer for answer in cleaned if answer.change_id not in newer]
     _add_counts(tx, delivery, counted, len(newer) + replaced_before, not_kept)
@@ -252,7 +258,7 @@ def _write_cross_references(tx: Transaction, delivery: Delivery, taken: list[Ans
 def _set_aside(tx: Transaction, delivery: Delivery, answer: Answer) -> bool:
     """Sets the refused change's record aside on the route, with the reason; False when the route holds it newer."""
     where = (delivery.version_id, answer.block_number, answer.row_index, answer.key)
-    reason = answer.reason or "refused by the destination"
+    reason = answer.reason or REFUSED
     commit = _commit(delivery, answer)
     return set_aside(tx, Record(delivery.dataset_id, delivery.route_id, *where, "refused", reason, delivery.id, commit))
 

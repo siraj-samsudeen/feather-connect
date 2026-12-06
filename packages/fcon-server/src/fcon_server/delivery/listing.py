@@ -51,6 +51,11 @@ def _route(tx: Transaction, name: str) -> _Route:
     return found
 
 
+def route_id(tx: Transaction, name: str) -> UUID:
+    """The id of the route named `name` in full; raises `LookupError` when the catalog has none."""
+    return _route(tx, name).id
+
+
 @dataclass(frozen=True)
 class _Name:
     """An entry's name."""

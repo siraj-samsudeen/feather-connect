@@ -88,10 +88,30 @@ class _Count:
     row_version: int
 
 
+@dataclass(frozen=True)
+class _Where:
+    """Where a waiting record points: its block and row."""
+
+    block_number: int
+    row_index: int
+
+
+_TAKEN_OUT = """
+    SELECT block_number, row_index FROM fcon.waiting_record
+    WHERE tenant_id = %(tenant_id)s AND delivery_id = %(delivery_id)s AND waits_for = 'parent'
+"""
+
+
+def _taken_out(tx: Transaction, delivery_id: UUID) -> set[tuple[int, int]]:
+    """The records an earlier attempt of the delivery took out to wait for a parent, by block and row."""
+    return {(row.block_number, row.row_index) for row in tx.fetch_all(_Where, _TAKEN_OUT, {"delivery_id": delivery_id})}
+
+
 def split_children(tx: Transaction, attempt: Started, changes: Sequence[Change]) -> list[Change]:
     """The changes of a child block whose parent reached the parent route; the rest wait for it.
 
-    For a route with no parent every change goes. Checked as every sender's service is.
+    For a route with no parent every change goes. A record an earlier attempt took out is not taken
+    out twice. Checked as every sender's service is.
     """
     delivery = running_delivery(tx, attempt)
     found = route(tx, delivery.route_id)
@@ -103,7 +123,10 @@ def split_children(tx: Transaction, attempt: Started, changes: Sequence[Change])
     present = _present(tx, parent.id, keys)
     going = [change for change, key in linked if key is None or key in present]
     waiting = [(change, key) for change, key in linked if key is not None and key not in present]
-    for change, key in waiting:
+    taken_out = _taken_out(tx, delivery.id)
+    for change, key in [
+        (change, key) for change, key in waiting if (change.block_number, change.row_index) not in taken_out
+    ]:
         tx.insert(
             WAITING_RECORD,
             {

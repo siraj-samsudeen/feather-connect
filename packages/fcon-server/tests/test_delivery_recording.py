@@ -441,8 +441,11 @@ def test_an_error_message_is_kept_as_the_masker_cleans_it(warehouse: Ledger):
     assert attempt_rows(warehouse, delivery_id)[0][2] == "key *** refused"
 
 
-def test_a_crash_between_two_blocks_resumes_at_the_second_maybe_sent(warehouse: Ledger, database_url: str):
-    delivery_id = warehouse.seal(an_order(1001), an_order(1002), block_size=1)
+def test_a_crash_between_two_blocks_resumes_at_the_second_maybe_sent(
+    warehouse: Ledger, database_url: str, set_setting: Callable[[Context, UUID, str, str], None]
+):
+    set_setting(warehouse.tenant, warehouse.route_id, "batch-size", "1")
+    delivery_id = warehouse.seal(an_order(1001), an_order(1002))
     first = warehouse.started(delivery_id)
     warehouse.run(lambda tx: sending.mark_block_started(tx, first, 0))
     done(warehouse, first, [applied(change) for change in changes_of(warehouse, first, 0)], block=0)

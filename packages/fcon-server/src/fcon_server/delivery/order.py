@@ -190,3 +190,22 @@ def _new_attempt(tx: Transaction, delivery_id: UUID, lease: timedelta) -> int:
     )
     tx.execute(_LEASE, {"id": key["id"], "lease": lease})
     return number
+
+
+@dataclass(frozen=True)
+class _Id:
+    """A row's id."""
+
+    id: UUID
+
+
+_STARTABLE = """
+    SELECT id FROM fcon.delivery
+    WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s AND state IN ('waiting', 'applying', 'reversing')
+    ORDER BY commit_number, id
+"""
+
+
+def startable(tx: Transaction, route_id: UUID) -> list[UUID]:
+    """The route's deliveries a sender may start, oldest first: waiting, or applying or reversing to resume."""
+    return [row.id for row in tx.fetch_all(_Id, _STARTABLE, {"route_id": route_id})]
