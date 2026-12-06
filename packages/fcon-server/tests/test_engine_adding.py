@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.errors import StateMoveError
 from fcon_server.engine.runs import NewRun, add_run
@@ -32,16 +33,16 @@ OPEN = {
 }
 
 
-def deliver_task(flow_id: UUID) -> NewTask:
-    return NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
+def deliver_task(flow_id: UUID, delivery_id: UUID) -> NewTask:
+    return NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=delivery_id)
 
 
 @pytest.mark.parametrize("state", OPEN)
 def test_a_second_open_task_for_a_delivery_goes_in_no_more(
     store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, state: str
 ):
-    task = deliver_task(flow_id)
     with store.transaction(tenant) as tx:
+        task = deliver_task(flow_id, a_delivery(tx))
         first = add_task(tx, task)
     assert first is not None
     force_task(tenant, first, state=state, **OPEN[state])
@@ -56,8 +57,8 @@ def test_a_second_open_task_for_a_delivery_goes_in_no_more(
 def test_a_task_for_a_delivery_whose_task_ended_goes_in(
     store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask, state: str
 ):
-    task = deliver_task(flow_id)
     with store.transaction(tenant) as tx:
+        task = deliver_task(flow_id, a_delivery(tx))
         first = add_task(tx, task)
     assert first is not None
     force_task(tenant, first, state=state)
@@ -200,9 +201,11 @@ def test_a_deliver_task_of_a_run_that_has_ended_goes_in(
 ):
     """Deliveries don't hold a run open (#42 round 1 fix 3), so they go on after it ends."""
     force_run(tenant, run_id, state="succeeded")
-    deliver = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=new_id())
-
     with store.transaction(tenant) as tx:
+        deliver = NewTask(
+            kind="deliver", flow_id=flow_id, package_version="1.0.0", run_id=run_id, delivery_id=a_delivery(tx)
+        )
+
         assert add_task(tx, deliver) is not None
 
 
@@ -226,7 +229,7 @@ def audits(store: Store, tenant: Context, table: str) -> int:
 
 def test_adding_a_task_writes_no_audit_record(store: Store, tenant: Context, flow_id: UUID):
     with store.transaction(tenant) as tx:
-        add_task(tx, deliver_task(flow_id))
+        add_task(tx, deliver_task(flow_id, a_delivery(tx)))
 
     assert audits(store, tenant, "fcon.task") == 0
 
@@ -278,7 +281,7 @@ def test_a_task_the_engine_adds_is_created_by_the_contexts_actor_at_the_stores_t
     at = datetime.now(UTC).replace(microsecond=0)
     fixed = Store(store_source, FixedClock(at), new_id)
     with fixed.transaction(tenant) as tx:
-        task_id = add_task(tx, deliver_task(flow_id))
+        task_id = add_task(tx, deliver_task(flow_id, a_delivery(tx)))
 
     with fixed.transaction(tenant) as tx:
         stamps = tx.fetch_one(Stamps, STAMPS, {"id": task_id})

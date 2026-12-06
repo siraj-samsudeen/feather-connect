@@ -2,7 +2,7 @@
 
 `fcon.run`, `fcon.task` and `fcon.task_attempt`: kinds and states as text with a `CHECK`, a
 `CHECK` per kind on which references are set, and references to flows, partitions and deliveries
-indexed; flows and partitions have their foreign key (task 1.5), deliveries none yet (#36). Each
+indexed, each with its foreign key (flows and partitions: task 1.5; deliveries: #36). Each
 test writes raw rows in a transaction it rolls back, naming a flow and partitions made for it.
 """
 
@@ -13,9 +13,11 @@ from uuid import UUID
 import psycopg
 import pytest
 from psycopg import sql
+from server_kit import a_delivery
 
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import Store
 
 pytestmark = pytest.mark.database
 
@@ -26,6 +28,7 @@ AT = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 WHO = {"created_at": AT, "created_by": "system:test"}
 CHANGES = {**WHO, "updated_at": AT, "updated_by": "system:test", "row_version": 1}
 A_PARTITION = "a partition of the test's tenant"  # `add_task` puts a real partition's id in its place
+A_DELIVERY = "a delivery of the test's tenant"  # and a real delivery's id in this one's
 
 
 @pytest.fixture
@@ -72,10 +75,14 @@ def add_task(
     add_run: Insert,
     flow_id: UUID,
     new_partition: Callable[[Context], UUID],
+    store: Store,
 ) -> Insert:
     def add(**values: object) -> UUID:
         if values.get("partition_id") == A_PARTITION:
             values["partition_id"] = new_partition(tenant)
+        if values.get("delivery_id") == A_DELIVERY:
+            with store.transaction(tenant) as tx:
+                values["delivery_id"] = a_delivery(tx)
         row: dict[str, object] = {
             "tenant_id": tenant.tenant_id,
             "id": new_id(),
@@ -117,8 +124,8 @@ def test_a_task_of_an_unknown_priority_is_refused(add_task: Insert):
         {"kind": "read"},
         {"kind": "read", "partition_id": A_PARTITION, "interval_at": AT},
         {"kind": "seal", "partition_id": A_PARTITION},
-        {"kind": "deliver", "delivery_id": new_id()},
-        {"kind": "deliver", "delivery_id": new_id(), "partition_id": A_PARTITION, "run_id": None},
+        {"kind": "deliver", "delivery_id": A_DELIVERY},
+        {"kind": "deliver", "delivery_id": A_DELIVERY, "partition_id": A_PARTITION, "run_id": None},
     ],
     ids=repr,
 )
@@ -131,11 +138,11 @@ def test_a_task_with_the_references_its_kind_takes_goes_in(add_task: Insert, ref
     [
         {"kind": "plan", "partition_id": A_PARTITION},
         {"kind": "plan", "run_id": None},
-        {"kind": "read", "delivery_id": new_id()},
+        {"kind": "read", "delivery_id": A_DELIVERY},
         {"kind": "seal"},
         {"kind": "seal", "partition_id": A_PARTITION, "interval_at": AT},
         {"kind": "deliver"},
-        {"kind": "deliver", "delivery_id": new_id(), "interval_at": AT},
+        {"kind": "deliver", "delivery_id": A_DELIVERY, "interval_at": AT},
     ],
     ids=repr,
 )

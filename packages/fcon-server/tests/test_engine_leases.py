@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.attempts import finish
 from fcon_server.engine.claims import ClaimedTask, claim
@@ -46,7 +47,7 @@ LEASE = """
 
 def claimed_task(store: Store, tenant: Context, flow_id: UUID) -> ClaimedTask:
     with store.transaction(tenant) as tx:
-        add_task(tx, deliver_task(flow_id))
+        add_task(tx, deliver_task(flow_id, a_delivery(tx)))
     with store.transaction(tenant) as tx:
         claimed = claim(tx, SETTINGS)
     assert claimed is not None
@@ -154,8 +155,8 @@ def state(store: Store, tenant: Context, task_id: UUID) -> str | None:
     return None if row is None else row.state
 
 
-def deliver_task(flow_id: UUID) -> NewTask:
-    return NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
+def deliver_task(flow_id: UUID, delivery_id: UUID) -> NewTask:
+    return NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=delivery_id)
 
 
 def test_a_finish_with_the_current_token_marks_the_task_done(store: Store, tenant: Context, flow_id: UUID):
@@ -175,7 +176,7 @@ def test_a_zombies_finish_after_its_task_was_claimed_again_rolls_its_effect_back
     effect: UUID | None = None
 
     with pytest.raises(LeaseLostError), store.transaction(tenant) as late:
-        effect = add_task(late, deliver_task(flow_id))
+        effect = add_task(late, deliver_task(flow_id, a_delivery(late)))
         force_task(tenant, zombie.id, state="queued")  # the sweeper's reclaim (task 8.1)
         with store.transaction(tenant) as other:
             assert claim(other, SETTINGS) is not None

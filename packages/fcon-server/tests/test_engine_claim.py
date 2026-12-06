@@ -13,6 +13,7 @@ from uuid import UUID
 
 import psycopg
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import Settings, default_settings
@@ -53,8 +54,11 @@ class DatabaseTime:
 
 def add(store: Store, tenant: Context, flow_id: UUID, **values: object) -> UUID:
     """Adds a deliver task of the flow `flow_id`, changed by `values`, and gives its id."""
-    task = replace(NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()), **values)
     with store.transaction(tenant) as tx:
+        delivery_id = a_delivery(tx)
+        task = replace(
+            NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=delivery_id), **values
+        )
         task_id = add_task(tx, task)
     assert task_id is not None
     return task_id

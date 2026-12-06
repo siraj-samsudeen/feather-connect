@@ -33,8 +33,8 @@ dev = [
 [tool.pytest.ini_options]
 minversion = "9.0"
 testpaths = ["packages/fcon-sdk/tests", "packages/fcon-server/tests", "packages/fcon-cli/tests", "tests"]
-# The repo's own scripts (scripts/worktree_env.py) are imported by name.
-pythonpath = ["scripts"]
+# The repo's own scripts (scripts/worktree_env.py) and the server tests' kit (server_kit.py) are imported by name.
+pythonpath = ["scripts", "packages/fcon-server/tests"]
 addopts = [
     "--import-mode=importlib",
     "--strict-markers",
@@ -97,7 +97,7 @@ pythonVersion = "3.14"
 venvPath = "."
 venv = ".venv"
 include = ["packages", "tests", "scripts", "conftest.py"]
-extraPaths = ["scripts"]
+extraPaths = ["scripts", "packages/fcon-server/tests"]
 
 [tool.vulture]
 paths = ["packages", "scripts"]

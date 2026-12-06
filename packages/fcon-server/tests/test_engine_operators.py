@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime
 from uuid import UUID
 
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.attempts import finish_cancelled
 from fcon_server.engine.claims import ClaimedTask, claim
@@ -70,7 +71,9 @@ OUTCOMES = "SELECT outcome FROM fcon.task_attempt WHERE tenant_id = %(tenant_id)
 def deliver_task(store: Store, tenant: Context, flow_id: UUID) -> UUID:
     """Adds a queued deliver task of the flow and gives its id."""
     with store.transaction(tenant) as tx:
-        task_id = add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()))
+        task_id = add_task(
+            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=a_delivery(tx))
+        )
     assert task_id is not None
     return task_id
 
@@ -200,7 +203,9 @@ def retry_by_hand(store: Store, tenant: Context, task_id: UUID) -> None:
 
 
 def failed_deliver_task(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask) -> UUID:
-    task = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
+    with store.transaction(tenant) as tx:
+        delivery_id = a_delivery(tx)
+    task = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=delivery_id)
     return failed_task(store, tenant, force_task, task)
 
 

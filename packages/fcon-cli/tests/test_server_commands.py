@@ -13,11 +13,11 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.context import Context
-from fcon_server.store.ids import new_id
 from fcon_server.store.tables import CATALOG_ENTRY, PACKAGE_VERSION
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Role
@@ -74,7 +74,7 @@ def failed_task(store: Store, database_url: str, flow: str, kind: TaskKind = "re
     with store.transaction(DEFAULT) as tx:
         run_id = add_run(tx, NewRun(the_flow, "hand", start_key=secrets.token_hex(4)))
         task_id = add_task(
-            tx, NewTask(kind, the_flow, "1.0", run_id=run_id, delivery_id=new_id() if kind == "deliver" else None)
+            tx, NewTask(kind, the_flow, "1.0", run_id=run_id, delivery_id=a_delivery(tx) if kind == "deliver" else None)
         )
     with psycopg.connect(database_url) as connection:
         connection.execute("UPDATE fcon.run SET state = 'failed' WHERE id = %s", [run_id])
