@@ -35,7 +35,7 @@
 - [x] 3.9 `Destination.reverse` (optional) in the SDK, `implements` knows it; the catalog records whether a destination can reverse
 - [x] 3.10 The approver grant on tokens: `fcon tokens add --approver`, listed, effective only with the user's grant; `Action.DECIDE_HOLDS`
 - [x] 3.11 The commands' parsing, output and the error helper's messages
-- [ ] 3.12 Docs: `docs/architecture.md` (the ledger), `docs/runbook.md` (a route stuck behind a failed delivery), `docs/requirements.md` § 7 (convention 18), `AGENTS.md` if a convention gains an exception
+- [x] 3.12 Docs: `docs/architecture.md` (the ledger), `docs/runbook.md` (a route stuck behind a failed delivery), `docs/requirements.md` § 7 (convention 18), `AGENTS.md` if a convention gains an exception
 
 ## 4. Completion
 
