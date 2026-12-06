@@ -181,7 +181,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R3.11 | Any version still kept can be replayed to a route. Replaying an older version while a newer one exists is refused, naming the newer one. A route added to a live flow first receives the latest state of each slice, then follows live. | M1 | #36 | Planned |
 | R3.12 | A route writes by updating by key, by appending with history, by replacing a whole slice at once, or as a business operation (R6.6). | M1 | #50, #36, #82 | Partial: declared and run in memory; no real delivery |
 | R3.13 | Readiness is tracked per dataset and per group of datasets. It can start a flow or make it wait, once per period, and never holds up routes that didn't ask. Data arriving after a period closed is run again, warned about or ignored, as the flow says. | M1 | #37, #44 | Planned |
-| R3.14 | When a dataset's shape changes, added fields pass; dropped fields and changed types wait for a person. The rule can be stricter or looser per dataset or route. | M1 | #36 | Planned |
+| R3.14 | When a dataset's shape changes, added fields pass; dropped fields and changed types wait for a person. The rule can be stricter or looser per dataset or route. | M1 | #37 | Planned: moved from #36 (owner, 6-Dec-2026); #36 leaves room for its hold |
 | R3.15 | Changes committed to a database are followed as events. M1's event model is designed to take them (D-04). | M2 | — | None |
 | R3.16 | Very large reads and long archives can be spooled to object storage instead of the database. | M2 | — | None |
 | R3.17 | A sink that accepts work and confirms each record later is supported; records it turns down then are set aside like any other. | M2 | — | None |
