@@ -94,6 +94,7 @@ class DeliveryCommands:
         self.result = None
         self.results = []
         self.scenario_token = None  # the token the scenario's holds commands send
+        self.parent_wait_s = None  # the order lines' route's wait limit, in seconds
 
     # -- running a command ------------------------------------------------------
 
@@ -153,6 +154,7 @@ class DeliveryCommands:
         self._set(route, BATCH_SIZE, str(size))
 
     def wait_limit(self, route, seconds):
+        self.parent_wait_s = seconds
         self._set(route, PARENT_WAIT_LIMIT, "%ds" % seconds)
 
     # -- delivering ---------------------------------------------------------------------
@@ -267,9 +269,10 @@ class DeliveryCommands:
     def waiting(self, route):
         return self._json(self._data(WAITING, self._route(route), JSON_FLAG))
 
-    def wait_past_limit(self, seconds):
-        time.sleep(seconds + 0.5)
-        self.world.screen.note("%d second(s) and a half passed" % seconds)
+    def wait_past_limit(self):
+        """The route's wait limit passes (and half a second more)."""
+        time.sleep(self.parent_wait_s + 0.5)
+        self.world.screen.note("%d second(s) and a half passed" % self.parent_wait_s)
 
     # -- holds -------------------------------------------------------------------------------
 

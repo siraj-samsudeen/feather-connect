@@ -33,7 +33,7 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
-from pages.data_commands import slice_name
+from pages.data_commands import day_of, slice_name
 from support import stack
 
 PACKAGE = "shop-orders"
@@ -236,6 +236,12 @@ lines_flow = fc.Flow(
 '''
 
 
+def shop_and_day(name):
+    """(shop, day) of a slice's business name: 'Shop 12 · 18 Oct 2026' -> (12, date(2026, 10, 18))."""
+    shop, day = name.removeprefix("Shop ").split(" · ")
+    return int(shop), day_of(day)
+
+
 def _route_code(name, replaces_slices=False):
     """The code of one route of the orders: to a warehouse of that name."""
     return _ROUTE % {
@@ -275,7 +281,7 @@ class DeliveryProject:
         self.routes = [WAREHOUSE]  # the routes of the orders, in order
         self.replaces_slices = False
         self.with_lines = False
-        self.build_answer = None
+        self.failed_slice = None  # (shop, day) the warehouse fails every delivery of
 
     # -- the folders -----------------------------------------------------------
 
@@ -417,12 +423,14 @@ class DeliveryProject:
         return FAIL_SLICE % ("%d-%s" % (shop, day.isoformat()))
 
     def fail_slice(self, shop, day):
+        self.failed_slice = (shop, day)
         self._put(self._slice_marker(shop, day))
         self.world.screen.note("the warehouse fails every delivery of %s" % slice_name(shop, day))
 
-    def take_slice(self, shop, day):
-        self._take(self._slice_marker(shop, day))
-        self.world.screen.note("the warehouse takes %s again" % slice_name(shop, day))
+    def take_failed_slice(self):
+        """The warehouse takes the slice it failed again."""
+        self._take(self._slice_marker(*self.failed_slice))
+        self.world.screen.note("the warehouse takes %s again" % slice_name(*self.failed_slice))
 
     def holds_already(self, key):
         self._put(CURRENT % key)
