@@ -505,7 +505,18 @@ stated: a delivery held under `approval: always` stays held when approval is swi
 route's listing says approval is no longer required; a set-aside record retried on a route needing
 approval makes a held released delivery, so it takes a second decision.
 
-## The design as it stands after eleven rounds
+## Adversarial review of the design, round 12 (owner asked for it, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. Fixed (level 2): one open set-aside record per tenant, route (none for a record
+set aside at read) and key is a partial unique index over open rows, written with
+`ON CONFLICT DO UPDATE` (convention 13), so two set-asides racing make one row; the row keeps the
+record of the higher commit: an older record set aside again is counted replaced and leaves the row
+as it is. Level 3, stated: a set-aside record returned to open by a skipped released delivery has
+its released delivery cleared; a held delivery keeps its slice waiting until an approver decides or
+an operator skips it, and a held `state` delivery keeps its pin meanwhile; a delivery's tries count
+from `tries_from_attempt`, not from its first attempt.
+
+## The design as it stands after twelve rounds
 
 The sections above are kept as the review's record. This summary is what the build follows.
 
@@ -574,7 +585,9 @@ records a decided hold, a retried set-aside record or an applied parent released
 `released_delivery_id` on their rows). Ending without being applied (skipped, superseded, lost)
 gives its records back: set-aside records to open, waiting children set aside with the reason kind
 `skipped`, or replaced by a restart. A waiting record set aside always gets a set-aside record row; setting aside a key that already has
-an open row on the route reuses that row.
+an open row on the route reuses that row (a partial unique index over open rows per tenant, route
+and key, written `ON CONFLICT DO UPDATE`), keeping the record of the higher commit; a row returned to
+open has its released delivery cleared.
 
 **What each kind stands at:** `live` and `replay`, its version's commit; `starting`, the dataset's
 last commit when the route started; `catch_up`, the slice's last commit when the skip was made;
