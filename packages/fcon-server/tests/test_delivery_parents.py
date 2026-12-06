@@ -292,7 +292,11 @@ def test_a_released_child_of_a_slices_state_is_sent_from_that_state(state_family
 def test_a_released_child_no_longer_in_its_state_cannot_be_sent(state_family: Family, monkeypatch: pytest.MonkeyPatch):
     released = released_from_state(state_family)
     attempt = state_family.child.started(released)
-    monkeypatch.setattr("fcon_server.delivery.sending.state_of", lambda *_: [])
+
+    def emptied(*_: object) -> list[tuple[str, dict[str, object]]]:
+        return []
+
+    monkeypatch.setattr("fcon_server.delivery.sending.state_of", emptied)
 
     with pytest.raises(sending.RecordsGoneError, match="no longer in its slice"):
         changes_of(state_family.child, attempt)

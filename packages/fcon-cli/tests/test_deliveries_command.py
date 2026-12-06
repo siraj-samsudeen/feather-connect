@@ -22,8 +22,12 @@ from fcon_cli.project.findings import Report
 from fcon_cli.project.layout import importing, load
 from fcon_sdk import import_declarations
 from fcon_sdk.catalog import catalog_definitions
+from fcon_sdk.changes import Change, ChangeBlock
+from fcon_sdk.values import Partition
 from fcon_server.catalog.definitions import read_definitions
 from fcon_server.catalog.recording import record
+from fcon_server.delivery import sending as server_sending
+from fcon_server.delivery.order import Started
 from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
 from fcon_server.store.errors import ChangedBySomeoneElseError
@@ -246,11 +250,9 @@ def test_a_later_delivery_waits_behind_a_failed_one(fcon: Fcon, project: Path):
 def test_a_change_a_search_first_destination_finds_is_not_written_again(fcon: Fcon, project: Path):
     read(fcon, project, "orders", {"order_id": 1001})
     (project / "found").touch()
-    from fcon_sdk.changes import ChangeBlock
-
     sender = delivering.load_sender(project, WAREHOUSE, {})
-    change = delivering.Change("1001#0", "upsert", "1001", {}, "k", {}, maybe_sent=True)
-    block = ChangeBlock("d", 0, delivering.Partition({}), "changes", "d:0", (change,))
+    change = Change("1001#0", "upsert", "1001", {}, "k", {}, maybe_sent=True)
+    block = ChangeBlock("d", 0, Partition({}), "changes", "d:0", (change,))
 
     outcomes = delivering._sent(sender, block, reversing=False)  # pyright: ignore[reportPrivateUsage]
 
@@ -319,13 +321,13 @@ def test_the_lease_is_renewed_while_a_block_is_in_flight(fcon: Fcon, project: Pa
     (project / "slow").touch()
     monkeypatch.setattr(delivering, "LEASE", timedelta(milliseconds=90))
     renewals: list[bool] = []
-    real = delivering.sending.keep_alive
+    real = server_sending.keep_alive
 
     def counted(*arguments: Any) -> bool:
         renewals.append(real(*arguments))
         return len(renewals) < 2
 
-    monkeypatch.setattr(delivering.sending, "keep_alive", counted)
+    monkeypatch.setattr(server_sending, "keep_alive", counted)
 
     fcon("data", "deliver", WAREHOUSE)
 
@@ -335,8 +337,8 @@ def test_the_lease_is_renewed_while_a_block_is_in_flight(fcon: Fcon, project: Pa
 def test_a_lost_lease_leaves_the_delivery_to_the_next_run(fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch):
     read(fcon, project, "orders", {"order_id": 1001})
 
-    def lost(_: object, attempt: delivering.Started, *__: object) -> None:
-        raise delivering.sending.LeaseLostError(attempt)
+    def lost(_: object, attempt: Started, *__: object) -> None:
+        raise server_sending.LeaseLostError(attempt)
 
     monkeypatch.setattr(delivering, "send_block", lost)
 
@@ -521,3 +523,43 @@ def test_a_delivery_changed_meanwhile_is_said_so(fcon: Fcon, project: Path, monk
     code, _, err = fcon("data", "retry", "00000000-0000-0000-0000-000000000000")
 
     assert code == 2 and "it changed meanwhile" in err
+
+
+def test_a_failed_delivery_superseded_says_so(fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch):
+    def superseded(*_: object) -> None:
+        return None
+
+    monkeypatch.setattr("fcon_cli.deliveries.operating.supersede", superseded)
+    first, later = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002"
+
+    code, out, _ = fcon("data", "supersede", first, "--by", later)
+
+    assert code == 0 and f"superseded by {later}" in out
+
+
+def test_a_destination_is_told_what_each_block_is():
+    from uuid import uuid4
+
+    from fcon_server.delivery.ledger import Delivery
+
+    def kind_of(kind: Any, content: Any) -> str:
+        delivery = Delivery(
+            uuid4(), uuid4(), uuid4(), uuid4(), None, 1, kind, content, "applying", None, 5, None, 1, None, 1
+        )
+        return delivery_kind(delivery)
+
+    delivery_kind = delivering._block_kind  # pyright: ignore[reportPrivateUsage]
+    assert [kind_of("starting", "state"), kind_of("live", "state"), kind_of("live", "changes")] == [
+        "starting",
+        "complete",
+        "changes",
+    ]
+
+
+def test_a_destination_with_no_settings_gets_none(project: Path):
+    from fcon_sdk.testing import MemoryDestination
+
+    loaded = load(project, Report("test"))
+    sender = delivering._sender(loaded, "memory", MemoryDestination("memory"), {})  # pyright: ignore[reportPrivateUsage]
+
+    assert sender.ctx.settings is None and sender.ctx.clock().tzinfo is not None

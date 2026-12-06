@@ -221,10 +221,7 @@ def _sdk_block(
     if found is None:  # pragma: no cover - a delivery's slice is kept while the delivery is
         raise LookupError(delivery.partition_id)
     key = block_key(str(delivery.id), number)
-    known: dict[str, dict[str, str | None]] = {}
-    for change in changes:
-        if change.key not in known:
-            known[change.key] = sending.stored_pieces(tx, delivery.route_id, change.key)
+    known = {key: sending.stored_pieces(tx, delivery.route_id, key) for key in {change.key for change in changes}}
     sent = tuple(
         Change(
             change.change_id,

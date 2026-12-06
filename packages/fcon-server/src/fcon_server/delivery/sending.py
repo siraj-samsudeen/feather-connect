@@ -194,7 +194,7 @@ def blocks_to_send(tx: Transaction, attempt: Started) -> list[BlockToSend]:
     delivery = running_delivery(tx, attempt)
     params = {"delivery_id": delivery.id, "number": attempt.attempt}
     reversing = delivery.state == "reversing"  # a reverse sends every block again: undoing is safe to repeat
-    done = set() if reversing else {row.number for row in tx.fetch_all(_Number, _DONE, params)}
+    done: set[int] = set() if reversing else {row.number for row in tx.fetch_all(_Number, _DONE, params)}
     started = {row.number for row in tx.fetch_all(_Number, _STARTED_BEFORE, params)}
     return [
         BlockToSend(number, is_maybe_sent(number in started, previous_outcomes_complete=False))

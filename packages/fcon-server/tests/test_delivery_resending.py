@@ -125,3 +125,7 @@ def test_an_id_corrected_is_kept(warehouse: Ledger):
     assert found == [Reference("W-9")]
     with pytest.raises(LookupError):
         warehouse.run(lambda tx: resending.correct_cross_reference(tx, warehouse.route_id, "404", "W-9"))
+
+
+def test_a_released_delivery_answering_nothing_settles_nothing(warehouse: Ledger):
+    assert warehouse.run(lambda tx: resending.settle_retried(tx, warehouse.route_id, [], [])) == set()
