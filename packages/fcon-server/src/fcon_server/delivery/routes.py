@@ -6,6 +6,7 @@ setting's value in force is the operator's, else the code's, else the product's 
 """
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any, cast
 from uuid import UUID
 
@@ -13,6 +14,8 @@ from fcon_sdk.core.partitions import Field, Scheme
 from fcon_server.catalog.known_settings import Kind, setting_named
 from fcon_server.data.versions import Dataset
 from fcon_server.store.transaction import Transaction
+
+_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}  # a length of time's unit, as `known_settings.Length` spells it
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,11 @@ class Route:
     def setting(self, name: str) -> str:
         """The value in force of the route's setting `name`."""
         return self.chosen.get(name, setting_named(Kind.ROUTE, name).default)
+
+    def length(self, name: str) -> timedelta:
+        """The value in force of the route's length-of-time setting `name`, such as `time-limit`."""
+        text = self.setting(name)
+        return timedelta(seconds=int(text[:-1]) * _SECONDS[text[-1]])
 
     @property
     def replaces_slices(self) -> bool:

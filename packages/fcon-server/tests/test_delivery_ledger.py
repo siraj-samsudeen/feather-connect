@@ -174,6 +174,7 @@ def test_a_move_to_reversing_counts_tries_from_the_next_attempt(warehouse: Ledge
 @dataclass(frozen=True)
 class HoldState:
     state: str
+    decided_by: str | None = None
 
 
 @pytest.mark.database
@@ -186,11 +187,11 @@ def test_a_held_delivery_skipped_withdraws_its_hold(warehouse: Ledger, set_setti
     holds = warehouse.run(
         lambda tx: tx.fetch_all(
             HoldState,
-            "SELECT state FROM fcon.hold WHERE tenant_id = %(tenant_id)s AND delivery_id = %(id)s",
+            "SELECT state, decided_by FROM fcon.hold WHERE tenant_id = %(tenant_id)s AND delivery_id = %(id)s",
             {"id": delivery_id},
         )
     )
-    assert holds == [HoldState("withdrawn")]
+    assert [(hold.state, hold.decided_by) for hold in holds] == [("withdrawn", "system:fcon-ledger")]
 
 
 @pytest.fixture

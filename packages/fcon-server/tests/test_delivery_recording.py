@@ -20,7 +20,7 @@ from fcon_server.delivery.order import Started
 from fcon_server.delivery.recording import Answer, BlocksNotDoneError
 from fcon_server.delivery.sending import Change
 from fcon_server.store.context import Context
-from fcon_server.store.tables import CROSS_REFERENCE
+from fcon_server.store.tables import CROSS_REFERENCE, WAITING_RECORD
 from fcon_server.store.transaction import Store, Transaction
 
 pytestmark = pytest.mark.database
@@ -187,15 +187,72 @@ def test_an_answer_with_no_destination_id_keeps_the_one_known(warehouse: Ledger)
     assert xrefs(warehouse) == [("1001#0", "W-1", 2)]
 
 
-def test_an_applied_delete_removes_the_cross_reference(warehouse: Ledger):
-    first = warehouse.started(warehouse.seal(an_order(1001), an_order(1002)))
-    done(warehouse, first, [applied(change, "W") for change in changes_of(warehouse, first)])
-    warehouse.run(lambda tx: recording.finish(tx, first))
+@dataclass(frozen=True)
+class Kept:
+    change_id: str
+    is_deleted: bool
+    applied_commit: int
+    prev_dest_id: str | None
+    prev_applied_commit: int | None
+    prev_delivery_id: UUID | None
+
+
+def kept(warehouse: Ledger) -> list[tuple[object, ...]]:
+    found = warehouse.run(
+        lambda tx: tx.fetch_all(
+            Kept,
+            "SELECT change_id, is_deleted, applied_commit, prev_dest_id, prev_applied_commit, prev_delivery_id"
+            " FROM fcon.cross_reference WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s ORDER BY change_id",
+            {"route_id": warehouse.route_id},
+        )
+    )
+    return [
+        (
+            row.change_id,
+            row.is_deleted,
+            row.applied_commit,
+            row.prev_dest_id,
+            row.prev_applied_commit,
+            row.prev_delivery_id,
+        )
+        for row in found
+    ]
+
+
+def test_an_applied_delete_keeps_the_cross_reference_marked_deleted(warehouse: Ledger):
+    first = warehouse.seal(an_order(1001), an_order(1002))
+    warehouse.apply(first)
     second = warehouse.started(warehouse.seal(an_order(1002), slices=[{"day": "2026-10-18"}]))
 
     done(warehouse, second, [applied(change) for change in changes_of(warehouse, second)])
 
-    assert [xref[0] for xref in xrefs(warehouse)] == ["1002#0"]
+    assert kept(warehouse)[0] == ("1001#0", True, 2, "W-1001", 1, first)
+
+
+def test_a_late_change_older_than_a_delete_never_brings_the_record_back(warehouse: Ledger):
+    older = warehouse.seal(an_order(1001))
+    attempt = warehouse.started(older)
+
+    def deleted_at_commit_9(tx: Transaction) -> None:
+        values = {"route_id": warehouse.route_id, "dataset_id": warehouse.dataset_id, "delivery_id": older}
+        tx.insert(
+            CROSS_REFERENCE, {**values, "key": "1001", "change_id": "1001#0", "applied_commit": 9, "is_deleted": True}
+        )
+
+    warehouse.run(deleted_at_commit_9)
+    done(warehouse, attempt, [applied(change) for change in changes_of(warehouse, attempt)])
+
+    assert kept(warehouse) == [("1001#0", True, 9, None, None, None)]
+
+
+def test_a_cross_reference_keeps_the_value_its_last_delivery_replaced(warehouse: Ledger):
+    first = warehouse.seal(an_order(1001))
+    warehouse.apply(first)
+    second = warehouse.started(warehouse.seal(an_order(1001, amount="12.00")))
+
+    done(warehouse, second, [applied(change, "W-2") for change in changes_of(warehouse, second)])
+
+    assert kept(warehouse) == [("1001#0", False, 2, "W-1001", 1, first)]
 
 
 def test_a_late_delivery_never_overwrites_a_newer_cross_reference(warehouse: Ledger):
@@ -406,3 +463,81 @@ def test_another_tenant_records_nothing_on_a_delivery(warehouse: Ledger, new_ten
 
     with pytest.raises(LookupError), warehouse.store.transaction(new_tenant()) as tx:
         recording.block_done(tx, attempt, 0, [])
+
+
+def test_a_waiting_record_of_a_key_a_newer_version_applied_is_replaced(warehouse: Ledger):
+    first = warehouse.seal(an_order(1001))
+
+    def waits_for_its_parent(tx: Transaction) -> None:
+        tx.insert(
+            WAITING_RECORD,
+            {
+                "route_id": warehouse.route_id,
+                "delivery_id": first,
+                "version_id": warehouse.read(first).version_id,
+                "block_number": 1,
+                "row_index": 0,
+                "key": "1001",
+                "waits_for": "parent",
+                "parent_key": "7",
+                "parent_route_id": warehouse.route_id,
+                "state": "waiting",
+            },
+        )
+
+    warehouse.run(waits_for_its_parent)
+    warehouse.move(first, "skipped")
+
+    warehouse.apply(warehouse.seal(an_order(1001, amount="12.00")))
+
+    states = warehouse.run(
+        lambda tx: tx.fetch_all(
+            Kind,
+            "SELECT state AS name FROM fcon.waiting_record WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s",
+            {"route_id": warehouse.route_id},
+        )
+    )
+    assert states == [Kind("replaced")]
+
+
+@dataclass(frozen=True)
+class Kind:
+    name: str
+
+
+def test_a_delivery_sent_again_gets_the_routes_full_tries(warehouse: Ledger, set_setting: SetSetting):
+    set_setting(warehouse.tenant, warehouse.route_id, "tries", "2")
+    delivery_id = warehouse.seal(an_order(1001))
+    for _ in range(2):
+        attempt = warehouse.started(delivery_id)
+        warehouse.run(lambda tx, attempt=attempt: recording.fail(tx, attempt, "passing", "down"))
+    warehouse.move(delivery_id, "waiting")
+    again = warehouse.started(delivery_id)
+
+    assert warehouse.run(lambda tx: recording.fail(tx, again, "passing", "down")) == "applying"
+
+
+def test_a_reverse_that_fails_for_good_stays_reversing_saying_it_is_stuck(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001))
+    warehouse.apply(delivery_id)
+    warehouse.move(delivery_id, "reversing")
+    attempt = warehouse.started(delivery_id)
+
+    state = warehouse.run(lambda tx: recording.fail(tx, attempt, "lasting", "no such posting"))
+
+    assert (state, warehouse.read(delivery_id).reason, attempt_states(warehouse, delivery_id)) == (
+        "reversing",
+        "the reverse is stuck: no such posting",
+        ["succeeded", "failed"],
+    )
+
+
+def test_a_reverse_that_fails_for_now_stays_reversing_for_the_next_run(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001))
+    warehouse.apply(delivery_id)
+    warehouse.move(delivery_id, "reversing")
+    attempt = warehouse.started(delivery_id)
+
+    state = warehouse.run(lambda tx: recording.fail(tx, attempt, "passing", "timed out"))
+
+    assert (state, warehouse.read(delivery_id).reason) == ("reversing", None)

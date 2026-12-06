@@ -9,8 +9,9 @@ whose lease passed as `crashed` (the design's adversarial review, point 2).
 """
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from fcon_sdk.core.order import DONE_FOR_ORDERING
@@ -18,6 +19,7 @@ from fcon_server.catalog.known_settings import NONE
 from fcon_server.delivery import ledger
 from fcon_server.delivery.ledger import Delivery, StateMoveError
 from fcon_server.delivery.routes import route
+from fcon_server.delivery.slices import state_of
 from fcon_server.store.tables import DELIVERY_ATTEMPT
 from fcon_server.store.transaction import Transaction
 
@@ -40,11 +42,15 @@ def lock_slices(tx: Transaction, slices: Iterable[tuple[UUID, UUID]]) -> None:
 
 @dataclass(frozen=True)
 class Started:
-    """The delivery is applying: its new attempt's number, and the block size it keeps from its first attempt."""
+    """The delivery is applying (or reversing): its new attempt's number, and the block size kept from its first.
+
+    `cache` keeps what the attempt reads once, such as a state delivery's slice (`slices.state_of`).
+    """
 
     delivery_id: UUID
     attempt: int
     block_size: int
+    cache: dict[str, Any] = field(default_factory=dict[str, Any], compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -129,14 +135,15 @@ def start(
 ) -> Started | WaitingBehind | Paused | BeingDelivered:
     """Starts the delivery when its route and slice let it, inside the caller's transaction.
 
-    A waiting delivery moves to applying; an applying one (cut short) starts a new attempt. Raises
-    `StateMoveError` for a delivery in any other state, and `LookupError` when it or its route in
-    the code is not there.
+    A waiting delivery moves to applying; an applying one (cut short), or a reversing one, starts a
+    new attempt. A state delivery's first attempt reads its slice once and keeps its block count.
+    Raises `StateMoveError` for a delivery in any other state, and `LookupError` when it or its
+    route in the code is not there.
     """
     found = ledger.read(tx, delivery_id)
     lock_slices(tx, [(found.route_id, found.partition_id)])
     delivery = ledger.read(tx, delivery_id, held=True)
-    if delivery.state not in {"waiting", "applying"}:
+    if delivery.state not in {"waiting", "applying", "reversing"}:
         raise StateMoveError(f"a {delivery.state} delivery cannot start")
     settings = route(tx, delivery.route_id)
     paused_until = settings.setting("paused-until")
@@ -152,9 +159,13 @@ def start(
     for attempt in running:
         tx.update(DELIVERY_ATTEMPT, {"id": attempt.id}, {"state": "crashed", "ended_at": tx.now()}, attempt.row_version)
     block_size = delivery.block_size or int(settings.setting("batch-size"))
+    cache: dict[str, Any] = {}
     if delivery.state == "waiting":
-        ledger.move(tx, delivery, "applying", {"block_size": block_size})
-    return Started(delivery.id, _new_attempt(tx, delivery.id, lease), block_size)
+        values: dict[str, object] = {"block_size": block_size}
+        if delivery.content == "state" and delivery.block_count is None:
+            values["block_count"] = -(-len(state_of(tx, delivery, cache)) // block_size)
+        ledger.move(tx, delivery, "applying", values)
+    return Started(delivery.id, _new_attempt(tx, delivery.id, lease), block_size, cache)
 
 
 def _order_params(delivery: Delivery) -> dict[str, object]:

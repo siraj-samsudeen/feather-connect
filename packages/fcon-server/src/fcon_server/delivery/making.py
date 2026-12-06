@@ -158,9 +158,9 @@ def add_delivery(
             "pin_id": pin_id,
         },
     )
+    if key is None and pin_id is not None:
+        unpin(tx, dataset_id, pin_id)
     if key is None:
-        if pin_id is not None:
-            unpin(tx, dataset_id, pin_id)
         return None
     if held:
         tx.insert(

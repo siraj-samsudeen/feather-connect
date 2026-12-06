@@ -36,6 +36,7 @@ _MOVES: dict[str, frozenset[str]] = {
     "applied": frozenset({"reversing"}),
     "reversing": frozenset({"reversed", "reversing", "applied"}),
 }
+WITHDRAWN_BY = "system:fcon-ledger"  # who closes a hold no decision closed (round 6)
 FINAL = frozenset({"applied", "skipped", "superseded", "reversed", "lost"})
 
 
@@ -153,7 +154,8 @@ _WAITING_HOLDS = """
 
 def withdraw(tx: Transaction, hold_id: UUID, row_version: int, why: str) -> None:
     """Closes a waiting hold as withdrawn: what it held left it other than by a decision."""
-    tx.update(HOLD, {"id": hold_id}, {"state": "withdrawn", "decided_at": tx.now(), "reason": why}, row_version)
+    closed = {"state": "withdrawn", "decided_by": WITHDRAWN_BY, "decided_at": tx.now(), "reason": why}
+    tx.update(HOLD, {"id": hold_id}, closed, row_version)
 
 
 def _withdraw_holds(tx: Transaction, delivery_id: UUID) -> None:

@@ -14,24 +14,27 @@ marks done. `block_changes` gives a block's changes:
 - `records`: the records released into the delivery, each read from its version's block and row.
 
 A key the route already holds at a higher commit (its cross-reference's `applied_commit`) is
-left out and counted replaced, so a late delivery never overwrites newer data.
+left out and counted replaced, so a late delivery never overwrites newer data; each record is
+judged by its own commit, and a state sent to a route replacing whole slices is never cut.
+`keep_alive` renews the lease from a timer while a block is in flight, up to the route's time limit.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
 from fcon_sdk.core.keys import change_id, record_key
 from fcon_sdk.core.sending import is_maybe_sent
 from fcon_server.data.blocks import BlockRecord, decode_records
-from fcon_server.data.snapshot import content_as_of
 from fcon_server.delivery import ledger
 from fcon_server.delivery.ledger import Delivery
 from fcon_server.delivery.order import LEASE, Started
-from fcon_server.delivery.routes import dataset_of
-from fcon_server.store.transaction import Transaction
+from fcon_server.delivery.routes import dataset_of, route
+from fcon_server.delivery.slices import state_of
+from fcon_server.store.context import Context
+from fcon_server.store.transaction import Store, Transaction
 
 type Operation = Literal["upsert", "delete"]
 
@@ -67,9 +70,18 @@ def check_running(tx: Transaction, attempt: Started) -> RunningAttempt:
     return found
 
 
+_SENDING = frozenset({"applying", "reversing"})  # the states a sender works on a delivery in
+
+
 def running_delivery(tx: Transaction, attempt: Started) -> Delivery:
-    """The attempt's delivery, locked, once the attempt is checked; `LookupError` when the tenant has none."""
+    """The attempt's delivery, locked, then the attempt checked (the lock order: delivery, then attempt).
+
+    A delivery moved out of applying or reversing under its sender loses the lease as well (round 5).
+    Raises `LookupError` when the tenant has no such delivery, `LeaseLostError` as `check_running`.
+    """
     delivery = ledger.read(tx, attempt.delivery_id, held=True)
+    if delivery.state not in _SENDING:
+        raise LeaseLostError(attempt)
     check_running(tx, attempt)
     return delivery
 
@@ -93,6 +105,25 @@ def renew(tx: Transaction, attempt: Started, lease: timedelta = LEASE) -> None:
     tx.execute(_RENEW, {"id": found.id, "lease": lease})
 
 
+def keep_alive(store: Store, context: Context, attempt: Started, block_started_at: datetime) -> bool:
+    """Renews the attempt's lease in a transaction of its own, for a timer while a block is in flight.
+
+    Call it on a connection of its own every third of the lease, never inside the transaction that
+    records the block. Gives False, renewing nothing, once the block has run longer than the
+    route's `time-limit`, or the lease is lost: the sender then stops, and the block counts as
+    maybe sent (round 3).
+    """
+    with store.transaction(context) as tx:
+        found = ledger.read(tx, attempt.delivery_id)
+        if tx.now() - block_started_at > route(tx, found.route_id).length("time-limit"):
+            return False
+        try:
+            renew(tx, attempt)
+        except LeaseLostError:
+            return False
+    return True
+
+
 def mark_block_started(tx: Transaction, attempt: Started, block: int, lease: timedelta = LEASE) -> None:
     """Records that the attempt starts sending `block`, and renews its lease; commit it before sending."""
     running_delivery(tx, attempt)
@@ -114,6 +145,7 @@ class Change:
 
     `block_number` and `row_index` point to the record: its version's block and row for a
     version's changes or released records, the delivery's block and row for a slice's state.
+    `commit_number` is the record's own: its version's, or the state's.
     """
 
     change_id: str
@@ -122,6 +154,7 @@ class Change:
     fields: dict[str, Any]
     block_number: int
     row_index: int
+    commit_number: int
 
 
 @dataclass(frozen=True)
@@ -156,7 +189,7 @@ def blocks_to_send(tx: Transaction, attempt: Started) -> list[BlockToSend]:
     started = {row.number for row in tx.fetch_all(_Number, _STARTED_BEFORE, params)}
     return [
         BlockToSend(number, is_maybe_sent(number in started, previous_outcomes_complete=False))
-        for number in range(_block_count(tx, delivery, attempt.block_size))
+        for number in range(_block_count(tx, delivery, attempt))
         if number not in done
     ]
 
@@ -167,20 +200,29 @@ def block_changes(tx: Transaction, attempt: Started, block: int) -> BlockOfChang
     if delivery.content == "changes":
         changes = _version_changes(tx, delivery, block)
     elif delivery.content == "state":
-        changes = _state_changes(tx, delivery, block, attempt.block_size)
+        changes = _state_changes(tx, delivery, block, attempt)
     else:
         changes = _released_changes(tx, delivery, block, attempt.block_size)
-    newer = _held_newer(tx, delivery, [change.change_id for change in changes])
+    if not is_guarded(tx, delivery):
+        return BlockOfChanges(block, changes, 0)
+    newer = held_newer(tx, delivery.route_id, [(change.change_id, change.commit_number) for change in changes])
     kept = [change for change in changes if change.change_id not in newer]
     return BlockOfChanges(block, kept, len(changes) - len(kept))
 
 
-def _block_count(tx: Transaction, delivery: Delivery, size: int) -> int:
-    """How many blocks the delivery sends."""
+def is_guarded(tx: Transaction, delivery: Delivery) -> bool:
+    """Whether the stale-overwrite guard applies: never to a state sent to a route replacing whole slices (round 3)."""
+    return not (delivery.content == "state" and route(tx, delivery.route_id).replaces_slices)
+
+
+def _block_count(tx: Transaction, delivery: Delivery, attempt: Started) -> int:
+    """How many blocks the delivery sends; a state's, as its first attempt kept it."""
     if delivery.content == "changes":
         return len(_records_blocks(tx, delivery))
-    rows = len(_state(tx, delivery)) if delivery.content == "state" else len(_released(tx, delivery))
-    return -(-rows // size)
+    if delivery.block_count is not None:
+        return delivery.block_count
+    rows = len(state_of(tx, delivery, attempt.cache)) if delivery.content == "state" else len(_released(tx, delivery))
+    return -(-rows // attempt.block_size)
 
 
 @dataclass(frozen=True)
@@ -203,11 +245,11 @@ def _records_blocks(tx: Transaction, delivery: Delivery) -> list[_RecordsBlock]:
     return tx.fetch_all(_RecordsBlock, _RECORDS_BLOCKS, {"version_id": delivery.version_id})
 
 
-def _change(key: str, record: BlockRecord, key_field: str, where: tuple[int, int]) -> Change:
+def _change(key: str, record: BlockRecord, key_field: str, where: tuple[int, int], commit_number: int) -> Change:
     """The change a stored record makes: a delete of its key, or an upsert of its fields."""
     if record.is_deleted:
-        return Change(change_id(key), key, "delete", {key_field: key}, *where)
-    return Change(change_id(key), key, "upsert", dict(record.fields), *where)
+        return Change(change_id(key), key, "delete", {key_field: key}, *where, commit_number)
+    return Change(change_id(key), key, "upsert", dict(record.fields), *where, commit_number)
 
 
 def _version_changes(tx: Transaction, delivery: Delivery, block: int) -> list[Change]:
@@ -216,43 +258,39 @@ def _version_changes(tx: Transaction, delivery: Delivery, block: int) -> list[Ch
     key_field = dataset_of(tx, delivery.dataset_id).key_field
     left_out = set(stored.left_out_rows)
     return [
-        _change(record_key(record.fields, key_field), record, key_field, (stored.number, row))
+        _change(record_key(record.fields, key_field), record, key_field, (stored.number, row), delivery.commit_number)
         for row, record in enumerate(decode_records(stored.data))
         if row not in left_out
     ]
 
 
-def _state(tx: Transaction, delivery: Delivery) -> list[tuple[str, dict[str, Any]]]:
-    """The slice's present records as of the delivery's commit, in key order.
-
-    Raises the snapshot's `SnapshotError` when the slice cannot be read so (a lost or expired version).
-    """
-    content = content_as_of(tx, dataset_of(tx, delivery.dataset_id), delivery.partition_id, delivery.commit_number)
-    return sorted(content.items())
-
-
-def _state_changes(tx: Transaction, delivery: Delivery, block: int, size: int) -> list[Change]:
-    """The upserts of the slice's records in the delivery's block `block` of `size` records."""
-    rows = _state(tx, delivery)[block * size : (block + 1) * size]
-    return [Change(change_id(key), key, "upsert", fields, block, row) for row, (key, fields) in enumerate(rows)]
+def _state_changes(tx: Transaction, delivery: Delivery, block: int, attempt: Started) -> list[Change]:
+    """The upserts of the slice's records in the delivery's block `block`, read once per attempt."""
+    size = attempt.block_size
+    rows = state_of(tx, delivery, attempt.cache)[block * size : (block + 1) * size]
+    commit = delivery.commit_number
+    return [Change(change_id(key), key, "upsert", fields, block, row, commit) for row, (key, fields) in enumerate(rows)]
 
 
 @dataclass(frozen=True)
 class _Released:
-    """A record released into a delivery: its key, and its version's block and row."""
+    """A record released into a delivery: its key, its version's block and row, and its version's commit."""
 
     key: str
     version_id: UUID
     block_number: int
     row_index: int
+    commit_number: int
 
 
 _RELEASED = """
-    SELECT key, version_id, block_number, row_index FROM fcon.waiting_record
-    WHERE tenant_id = %(tenant_id)s AND released_delivery_id = %(delivery_id)s AND version_id IS NOT NULL
+    SELECT w.key, w.version_id, w.block_number, w.row_index, v.commit_number FROM fcon.waiting_record w
+    JOIN fcon.version v ON v.tenant_id = %(tenant_id)s AND v.id = w.version_id
+    WHERE w.tenant_id = %(tenant_id)s AND w.released_delivery_id = %(delivery_id)s
     UNION ALL
-    SELECT key, version_id, block_number, row_index FROM fcon.set_aside_record
-    WHERE tenant_id = %(tenant_id)s AND released_delivery_id = %(delivery_id)s AND version_id IS NOT NULL
+    SELECT s.key, s.version_id, s.block_number, s.row_index, v.commit_number FROM fcon.set_aside_record s
+    JOIN fcon.version v ON v.tenant_id = %(tenant_id)s AND v.id = s.version_id
+    WHERE s.tenant_id = %(tenant_id)s AND s.released_delivery_id = %(delivery_id)s
     ORDER BY key
 """
 _ONE_BLOCK = """
@@ -276,7 +314,8 @@ def _released_changes(tx: Transaction, delivery: Delivery, block: int, size: int
         if stored is None:  # pragma: no cover - a version's blocks go only when it expires, refused before
             raise LookupError(f"the block of {released.key} is gone")
         record = decode_records(stored.data)[released.row_index]
-        changes.append(_change(released.key, record, key_field, (released.block_number, released.row_index)))
+        where = (released.block_number, released.row_index)
+        changes.append(_change(released.key, record, key_field, where, released.commit_number))
     return changes
 
 
@@ -287,22 +326,23 @@ class _ChangeId:
     change_id: str
 
 
+# A row marked deleted counts: a late upsert never brings a deleted record back (round 2).
 _NEWER = """
-    SELECT change_id FROM fcon.cross_reference
-    WHERE tenant_id = %(tenant_id)s AND route_id = %(route_id)s AND change_id = ANY(%(change_ids)s)
-        AND applied_commit > %(commit_number)s
+    SELECT x.change_id FROM fcon.cross_reference x
+    JOIN unnest(%(change_ids)s::text[], %(commits)s::bigint[]) AS c (change_id, commit_number)
+        ON c.change_id = x.change_id
+    WHERE x.tenant_id = %(tenant_id)s AND x.route_id = %(route_id)s AND x.applied_commit > c.commit_number
 """
 
 
-def held_newer(tx: Transaction, route_id: UUID, commit_number: int, change_ids: Sequence[str]) -> set[str]:
-    """The `change_id`s the route already holds as applied at a commit above `commit_number`."""
-    params = {"route_id": route_id, "change_ids": list(change_ids), "commit_number": commit_number}
+def held_newer(tx: Transaction, route_id: UUID, changes: Sequence[tuple[str, int]]) -> set[str]:
+    """The `change_id`s the route already holds applied at a commit above each change's own."""
+    params = {
+        "route_id": route_id,
+        "change_ids": [change for change, _ in changes],
+        "commits": [commit for _, commit in changes],
+    }
     return {row.change_id for row in tx.fetch_all(_ChangeId, _NEWER, params)}
-
-
-def _held_newer(tx: Transaction, delivery: Delivery, change_ids: Sequence[str]) -> set[str]:
-    """`held_newer` for the delivery's route and commit."""
-    return held_newer(tx, delivery.route_id, delivery.commit_number, change_ids)
 
 
 @dataclass(frozen=True)

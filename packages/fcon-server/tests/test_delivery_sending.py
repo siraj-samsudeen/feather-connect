@@ -15,6 +15,8 @@ import psycopg
 import pytest
 from server_kit import Ledger, a_catalog, an_order
 
+from fcon_server.data import snapshot
+from fcon_server.data.versions import Dataset
 from fcon_server.delivery import order, routes, sending
 from fcon_server.delivery.order import Started
 from fcon_server.delivery.sending import BlockToSend, Change, LeaseLostError
@@ -107,7 +109,7 @@ def test_a_blocks_changes_are_its_records_in_order(warehouse: Ledger):
 
     block = warehouse.run(lambda tx: sending.block_changes(tx, attempt, 1))
 
-    assert block.changes == [Change("1003#0", "1003", "upsert", {**an_order(1003)}, 2, 0)]
+    assert block.changes == [Change("1003#0", "1003", "upsert", {**an_order(1003)}, 2, 0, 1)]
 
 
 def test_a_record_left_unchanged_is_not_sent(warehouse: Ledger):
@@ -259,7 +261,9 @@ def test_a_delivery_of_released_records_sends_those_records(warehouse: Ledger):
 
     blocks = warehouse.run(lambda tx: (sending.blocks_to_send(tx, attempt), sending.block_changes(tx, attempt, 0)))
 
-    assert [(change.key, change.fields["amount"]) for change in blocks[1].changes] == [("1002", "10.00")]
+    assert [(change.key, change.fields["amount"], change.commit_number) for change in blocks[1].changes] == [
+        ("1002", "10.00", 1)
+    ]
     assert blocks[0] == [BlockToSend(0, maybe_sent=False)]
 
 
@@ -273,3 +277,89 @@ def test_another_tenants_delivery_is_not_found(warehouse: Ledger, new_tenant: Ca
 def test_a_dataset_not_in_the_catalog_is_not_found(warehouse: Ledger):
     with pytest.raises(LookupError):
         warehouse.run(lambda tx: routes.dataset_of(tx, new_id()))
+
+
+def test_a_whole_slice_is_sent_whole_whatever_the_route_holds_newer(whole_slices: Ledger):
+    delivery_id = whole_slices.seal(an_order(1001))
+    attempt = whole_slices.started(delivery_id)
+
+    def newer_on_the_route(tx: Transaction) -> None:
+        values = {"route_id": whole_slices.route_id, "dataset_id": whole_slices.dataset_id, "delivery_id": delivery_id}
+        tx.insert(CROSS_REFERENCE, {**values, "key": "1001", "change_id": "1001#0", "applied_commit": 9})
+
+    whole_slices.run(newer_on_the_route)
+
+    block = whole_slices.run(lambda tx: sending.block_changes(tx, attempt, 0))
+
+    assert ([change.key for change in block.changes], block.replaced) == (["1001"], 0)
+
+
+@dataclass(frozen=True)
+class BlockCount:
+    block_count: int | None
+
+
+def test_a_state_delivery_keeps_its_block_count_from_its_first_attempt(whole_slices: Ledger):
+    delivery_id = whole_slices.seal(an_order(1001), an_order(1002), an_order(1003))
+
+    whole_slices.started(delivery_id)
+
+    found = whole_slices.run(
+        lambda tx: tx.fetch_one(
+            BlockCount,
+            "SELECT block_count FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": delivery_id},
+        )
+    )
+    assert found == BlockCount(2)
+
+
+def test_a_state_deliverys_slice_is_read_once_per_attempt(whole_slices: Ledger, monkeypatch: pytest.MonkeyPatch):
+    attempt = whole_slices.started(whole_slices.seal(an_order(1001), an_order(1002), an_order(1003)))
+    reads: list[int] = []
+    real = snapshot.content_as_of
+
+    def counted(tx: Transaction, dataset: Dataset, partition_id: UUID, commit_number: int) -> snapshot.Content:
+        reads.append(1)
+        return real(tx, dataset, partition_id, commit_number)
+
+    monkeypatch.setattr("fcon_server.delivery.slices.content_as_of", counted)
+
+    whole_slices.run(lambda tx: [sending.block_changes(tx, attempt, number) for number in (0, 1)])
+
+    assert len(reads) <= 1
+
+
+def test_renewing_on_a_timer_keeps_the_lease_while_the_block_runs(warehouse: Ledger):
+    attempt = warehouse.started(warehouse.seal(an_order(1001)))
+    since = warehouse.run(lambda tx: tx.now())
+
+    assert sending.keep_alive(warehouse.store, warehouse.tenant, attempt, since) is True
+
+
+def test_renewing_stops_once_the_block_ran_longer_than_the_routes_time_limit(
+    warehouse: Ledger, set_setting: SetSetting
+):
+    set_setting(warehouse.tenant, warehouse.route_id, "time-limit", "1s")
+    attempt = warehouse.started(warehouse.seal(an_order(1001)))
+    since = warehouse.run(lambda tx: tx.now()) - timedelta(seconds=5)
+
+    assert sending.keep_alive(warehouse.store, warehouse.tenant, attempt, since) is False
+
+
+def test_a_delivery_moved_under_its_sender_loses_the_lease(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001))
+    attempt = warehouse.started(delivery_id)
+    warehouse.move(delivery_id, "lost")
+
+    with pytest.raises(LeaseLostError):
+        warehouse.run(lambda tx: sending.blocks_to_send(tx, attempt))
+
+
+def test_renewing_stops_once_the_lease_is_lost(warehouse: Ledger, database_url: str):
+    delivery_id = warehouse.seal(an_order(1001))
+    attempt = warehouse.started(delivery_id)
+    end_lease(database_url, delivery_id)
+    since = warehouse.run(lambda tx: tx.now())
+
+    assert sending.keep_alive(warehouse.store, warehouse.tenant, attempt, since) is False
