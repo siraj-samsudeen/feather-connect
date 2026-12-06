@@ -238,10 +238,8 @@ class DataCommands:
         """`fcon data read` of one order line, naming its order, into the order lines' dataset (not split)."""
         handle, path = tempfile.mkstemp(prefix="fcon-order-lines-", suffix=".jsonl")
         try:
-            with os.fdopen(handle, "w", encoding="utf-8", newline="
-") as file:
-                file.write('{"%s": %d, "order_id": %d, "quantity": 1}
-' % (LINE_KEY, line_id, order_id))
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
+                file.write('{"%s": %d, "order_id": %d, "quantity": 1}\n' % (LINE_KEY, line_id, order_id))
             result = self._run([READ, dataset, path, KEY_FLAG, LINE_KEY])
         finally:
             os.remove(path)
