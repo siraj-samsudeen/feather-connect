@@ -30,6 +30,7 @@ from fcon_cli.project import commands as project_commands
 from fcon_cli.server import run_server
 from fcon_cli.settings import Settings, load_database_settings, load_settings, load_worker_settings
 from fcon_server.store.clock import Clock, SystemClock
+from fcon_server.users.accounts import NewUser
 from fcon_server.users.rights import Role
 from fcon_server.users.tokens import NewToken
 
@@ -87,6 +88,7 @@ def _parser() -> argparse.ArgumentParser:
     role.add_argument("--admin", action="store_true", help="an administrator (the first user always is)")
     role.add_argument("--role", choices=[r.value for r in Role], help="the user's role (default viewer)")
     add.add_argument("--display-name", help="the name shown beside the user name")
+    add.add_argument("--approver", action="store_true", help="they may decide holds, with an approver's token")
     users_commands.add_parser("list", help="list the users, with their role and state")
     disable = users_commands.add_parser("disable", help="disable a user: every session of theirs ends at once")
     disable.add_argument("name", help="the user's name")
@@ -151,6 +153,7 @@ def _add_tokens_parser(commands: Any) -> None:
         "--role", required=True, choices=[role.value for role in token_commands.TOKEN_ROLES], help="the token's role"
     )
     add.add_argument("--personal-data", action="store_true", help="it may see personal data unmasked")
+    add.add_argument("--approver", action="store_true", help="it may decide holds, when its user may too")
     add.add_argument("--expires-in-days", type=int, default=90, metavar="N", help="1 to 365 (default 90)")
     tokens_parser.add_parser("list", help="list the tokens, with their user, role, state and expiry; never a token")
     revoke = tokens_parser.add_parser("revoke", help="revoke a token: it stops working at once")
@@ -162,7 +165,9 @@ def _tokens_command(args: argparse.Namespace) -> None:
     settings = load_database_settings(os.environ, Path.cwd())
     match args.tokens_command:
         case "add":
-            new = NewToken(args.name, args.user, Role(args.role), args.personal_data, args.expires_in_days)
+            new = NewToken(
+                args.name, args.user, Role(args.role), args.personal_data, args.expires_in_days, args.approver
+            )
             token_commands.add(settings, new, sys.stdout)
         case "list":
             token_commands.show_list(settings, sys.stdout)
@@ -221,7 +226,8 @@ def _users_command(args: argparse.Namespace) -> None:
     match args.users_command:
         case "add":
             role = Role.ADMINISTRATOR if args.admin else Role(args.role or Role.VIEWER)
-            user_commands.add(settings, args.name, role, args.display_name, sys.stdin, sys.stdout)
+            new = NewUser(args.name, "", role, args.display_name, args.approver)
+            user_commands.add(settings, new, sys.stdin, sys.stdout)
         case "list":
             user_commands.show_list(settings, sys.stdout)
         case "disable":

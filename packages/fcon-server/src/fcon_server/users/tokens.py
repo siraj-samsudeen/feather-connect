@@ -41,13 +41,14 @@ ACTIVE, REVOKED, EXPIRED = "active", "revoked", "expired"
 
 @dataclass(frozen=True)
 class NewToken:
-    """A token to make: its name, the user it belongs to, its role, its personal-data grant, and how many days it lasts."""
+    """A token to make: its name, its user, its role, its personal-data grant, how many days it lasts, its approver grant."""
 
     name: str
     user: str
     role: Role
     may_see_personal_data: bool = False
     expires_in_days: int = DAYS
+    may_decide_holds: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ class ListedToken:
     may_see_personal_data: bool
     expires_at: datetime
     state: str
+    may_decide_holds: bool = False
 
 
 class TokenNameNotAllowedError(Exception):
@@ -160,6 +162,7 @@ def make_token(store: Store, caller: Caller, new: NewToken) -> MadeToken:
                     "user_id": user.id,
                     "role": new.role.value,
                     "is_personal_data_allowed": new.may_see_personal_data,
+                    "is_hold_approver": new.may_decide_holds,
                     "token_hash": _hash(token),
                     "expires_at": expires_at,
                 },
@@ -188,6 +191,7 @@ class _Token:
     name: str
     role: str
     is_personal_data_allowed: bool
+    is_hold_approver: bool
     expires_at: datetime
     revoked_at: datetime | None
     row_version: int
@@ -199,7 +203,10 @@ class _Token:
         return EXPIRED if self.expires_at <= now else ACTIVE
 
 
-_COLUMNS = "SELECT id, name, role, is_personal_data_allowed, expires_at, revoked_at, row_version FROM fcon.api_token"
+_COLUMNS = (
+    "SELECT id, name, role, is_personal_data_allowed, is_hold_approver, expires_at, revoked_at, row_version"
+    " FROM fcon.api_token"
+)
 _BY_NAME = _COLUMNS + " WHERE tenant_id = %(tenant_id)s AND name = %(name)s FOR UPDATE"
 
 
@@ -210,11 +217,13 @@ class _Presented:
     id: UUID
     role: str
     is_personal_data_allowed: bool
+    is_hold_approver: bool
     expires_at: datetime
     revoked_at: datetime | None
     user_role: str
     user_state: str
     is_personal_data_reader: bool
+    user_is_hold_approver: bool
 
     def caller(self, context: Context, now: datetime) -> Caller | None:
         """The caller the token acts as at `now`: the lower role and both grants; None unless both are live."""
@@ -222,12 +231,14 @@ class _Presented:
             return None
         role = min(Role(self.role), Role(self.user_role), key=lambda each: each.rank)
         may_see = self.is_personal_data_allowed and self.is_personal_data_reader
-        return Caller(replace(context, actor=f"token:{self.id}"), role, may_see)
+        may_decide = self.is_hold_approver and self.user_is_hold_approver
+        return Caller(replace(context, actor=f"token:{self.id}"), role, may_see, may_decide)
 
 
 _BY_HASH = """
-    SELECT t.id, t.role, t.is_personal_data_allowed, t.expires_at, t.revoked_at,
-        u.role AS user_role, u.state AS user_state, u.is_personal_data_reader
+    SELECT t.id, t.role, t.is_personal_data_allowed, t.is_hold_approver, t.expires_at, t.revoked_at,
+        u.role AS user_role, u.state AS user_state, u.is_personal_data_reader,
+        u.is_hold_approver AS user_is_hold_approver
     FROM fcon.api_token t
     JOIN fcon.user u ON u.tenant_id = t.tenant_id AND u.id = t.user_id
     WHERE t.tenant_id = %(tenant_id)s AND u.tenant_id = %(tenant_id)s AND t.token_hash = %(token_hash)s
@@ -242,8 +253,8 @@ class _Listed(_Token):
 
 
 _ALL = """
-    SELECT t.id, t.name, t.role, t.is_personal_data_allowed, t.expires_at, t.revoked_at, t.row_version,
-        u.name AS user_name
+    SELECT t.id, t.name, t.role, t.is_personal_data_allowed, t.is_hold_approver, t.expires_at, t.revoked_at,
+        t.row_version, u.name AS user_name
     FROM fcon.api_token t
     LEFT JOIN fcon.user u ON u.tenant_id = %(tenant_id)s AND u.id = t.user_id
     WHERE t.tenant_id = %(tenant_id)s
@@ -290,7 +301,13 @@ def list_tokens(store: Store, caller: Caller) -> list[ListedToken]:
         now = tx.now()
     return [
         ListedToken(
-            row.name, row.user_name, Role(row.role), row.is_personal_data_allowed, row.expires_at, row.state(now)
+            row.name,
+            row.user_name,
+            Role(row.role),
+            row.is_personal_data_allowed,
+            row.expires_at,
+            row.state(now),
+            row.is_hold_approver,
         )
         for row in found
     ]
