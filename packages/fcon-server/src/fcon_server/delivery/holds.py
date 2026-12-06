@@ -154,12 +154,17 @@ def release(
     """Makes one `released` delivery of the route's waiting records in the slice, at the highest of their commits.
 
     Its content is fixed now: the records are marked released by it, and a later release makes a
-    new delivery (round 10).
+    new delivery (round 10). Of two copies of one key, only the newer goes; the older is replaced.
     """
-    commit = max(record.commit_number or 0 for record in records)
+    newest: dict[str, Waiting] = {}
+    for record in sorted(records, key=lambda each: (each.commit_number or 0, each.id)):
+        if (older := newest.get(record.key)) is not None:
+            tx.update(WAITING_RECORD, {"id": older.id}, {"state": "replaced"}, older.row_version)
+        newest[record.key] = record
+    commit = max(record.commit_number or 0 for record in newest.values())
     new = NewDelivery(partition_id, None, commit, "released", "records")
     made = add_delivery(tx, dataset_id, route(tx, records[0].route_id), new, may_hold=may_hold)
-    for record in records:
+    for record in newest.values():
         values = {"state": "released", "released_delivery_id": made}
         tx.update(WAITING_RECORD, {"id": record.id}, values, record.row_version)
     return made

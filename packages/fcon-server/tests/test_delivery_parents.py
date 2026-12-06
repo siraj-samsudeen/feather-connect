@@ -337,3 +337,20 @@ def test_two_released_children_of_one_state_are_read_from_it_once(state_family: 
     attempt = state_family.child.started(released)
 
     assert [change.key for change in changes_of(state_family.child, attempt)] == ["1001", "1002"]
+
+
+def test_two_waiting_copies_of_one_key_release_only_the_newer(family: Family):
+    for amount in ("10.00", "20.00"):
+        family.parent.read_in(an_order(1001, amount=amount))
+        attempt = family.child.started(family.child.deliveries()[-1])
+        assert split(family.child, attempt) == []
+        family.child.run(lambda tx, attempt=attempt: recording.block_done(tx, attempt, 0, []))
+        family.child.run(lambda tx, attempt=attempt: recording.finish(tx, attempt))
+
+    family.parent.apply(family.parent.deliveries()[0])
+
+    released = next(row.id for row in made(family.child) if row.kind == "released")
+    resent = family.child.started(released)
+    [change] = changes_of(family.child, resent)
+    assert (change.key, change.fields["amount"]) == ("1001", "20.00")
+    assert sorted(row.state for row in waiting_rows(family.child)) == ["released", "replaced"]

@@ -347,7 +347,7 @@ _RELEASED = """
     JOIN fcon.delivery d ON d.tenant_id = %(tenant_id)s AND d.id = s.delivery_id
     LEFT JOIN fcon.version v ON v.tenant_id = %(tenant_id)s AND v.id = s.version_id
     WHERE s.tenant_id = %(tenant_id)s AND s.released_delivery_id = %(delivery_id)s
-    ORDER BY key
+    ORDER BY key, commit_number, from_delivery_id
 """
 _ONE_BLOCK = """
     SELECT number, left_out_rows, data FROM fcon.record_block
