@@ -62,11 +62,11 @@ def can_move(from_state: DeliveryState, to: DeliveryState) -> bool:
     return to in _MOVES.get(from_state, frozenset()) or (to == "lost" and from_state != "lost")
 
 
-_READ = """
-    SELECT id, route_id, dataset_id, partition_id, version_id, commit_number, kind, content, state, reason,
-        block_size, row_version
-    FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND id = %(id)s
+DELIVERY_COLUMNS = """
+    id, route_id, dataset_id, partition_id, version_id, commit_number, kind, content, state, reason, block_size,
+    row_version
 """
+_READ = "SELECT" + DELIVERY_COLUMNS + "FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
 _READ_HELD = _READ + " FOR UPDATE"
 
 
