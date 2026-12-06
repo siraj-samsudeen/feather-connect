@@ -310,15 +310,17 @@ _ANSWERS = """
     SELECT a.delivery_id, d.partition_id, d.commit_number, a.data FROM fcon.delivery_answer a
     JOIN fcon.delivery d ON d.tenant_id = %(tenant_id)s AND d.id = a.delivery_id
     WHERE a.tenant_id = %(tenant_id)s AND d.route_id = %(route_id)s
-    ORDER BY d.commit_number DESC, d.id DESC, a.created_at DESC, a.block_number DESC
+    ORDER BY a.created_at DESC, d.commit_number DESC, d.id DESC, a.block_number DESC
 """
 
 
 def follow(tx: Transaction, name: str, key: str, *, may_see_personal_data: bool) -> Followed:
-    """The record of `key` on the route, followed to its latest answered delivery.
+    """The record of `key` on the route, followed to the delivery that answered for it last.
 
-    It reads the route's answer blocks newest first until one holds the key: fine for a
-    developer's command. Raises `LookupError` for a route the catalog has none of.
+    Last means last sent, not highest commit: a resent record keeps its older commit. It reads the
+    route's answer blocks newest first until one holds the key: fine for a developer's command. The
+    record as received is None when its slice can no longer be read at that commit. Raises
+    `LookupError` for a route the catalog has none of.
     """
     route = _route(tx, name)
     for block in tx.fetch_all(_AnswerBlock, _ANSWERS, {"route_id": route.id}):
@@ -330,7 +332,10 @@ def follow(tx: Transaction, name: str, key: str, *, may_see_personal_data: bool)
         if not may_see_personal_data:
             return Followed(key, None, None, shown, block.delivery_id)
         dataset = dataset_of(tx, route.dataset_id)
-        received = content_as_of(tx, dataset, block.partition_id, block.commit_number).get(key)
+        try:
+            received = content_as_of(tx, dataset, block.partition_id, block.commit_number).get(key)
+        except SnapshotError:
+            received = None
         return Followed(key, received, json.loads(str(answer["payload"])), shown, block.delivery_id)
     return Followed(key, None, None, None, None)
 

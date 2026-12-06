@@ -11,6 +11,7 @@ import psycopg
 import pytest
 from server_kit import Ledger, a_catalog, an_order
 
+from fcon_server.data.snapshot import SnapshotError
 from fcon_server.delivery import listing, recording, sending
 from fcon_server.delivery.listing import Counts, Followed, SentAnswer
 from fcon_server.delivery.order import Started
@@ -247,3 +248,32 @@ def test_a_record_is_followed_past_newer_deliveries_of_other_records(warehouse: 
 def test_a_route_id_not_in_the_catalog_has_no_name(warehouse: Ledger):
     with pytest.raises(LookupError):
         warehouse.run(lambda tx: listing.route_name(tx, warehouse.dataset_id))
+
+
+def test_a_record_whose_state_can_no_longer_be_read_is_followed_without_it(
+    warehouse: Ledger, monkeypatch: pytest.MonkeyPatch
+):
+    delivery_id = warehouse.seal(an_order(1001))
+    send_all(warehouse, warehouse.started(delivery_id))
+
+    def expired(*_: object) -> None:
+        raise SnapshotError("the base of commit 1 expired")
+
+    monkeypatch.setattr("fcon_server.delivery.listing.content_as_of", expired)
+
+    followed = warehouse.run(lambda tx: listing.follow(tx, name_of(warehouse), "1001", may_see_personal_data=True))
+
+    assert (followed.received, followed.sent, followed.delivery_id) == (None, an_order(1001), delivery_id)
+
+
+def test_a_record_is_followed_to_its_latest_sent_delivery_whatever_its_commit(warehouse: Ledger, database_url: str):
+    first = warehouse.seal(an_order(1001))
+    send_all(warehouse, warehouse.started(first))
+    later = warehouse.seal(an_order(1001, amount="12.00"))
+    send_all(warehouse, warehouse.started(later))
+    with psycopg.connect(database_url) as connection:  # as a resend at an older commit stands
+        connection.execute("UPDATE fcon.delivery SET commit_number = 0 WHERE id = %s", [later])
+
+    followed = warehouse.run(lambda tx: listing.follow(tx, name_of(warehouse), "1001", may_see_personal_data=False))
+
+    assert followed.delivery_id == later
