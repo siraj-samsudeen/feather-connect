@@ -113,8 +113,8 @@ holds everything. A version marked lost marks its deliveries lost.
 
 ### 6. A route's starting point: the snapshot as of the dataset's last commit
 
-`start_route` takes every slice's sealing lock in id order, then the dataset's progress row
-lock, reads the last commit N, adds a `starting` `state` delivery as of N for each slice that has
+`start_route` (as amended: see the summary at the end) takes the dataset's progress row lock,
+then the route-and-slice locks, reads the last commit N, adds a `starting` `state` delivery as of N for each slice that has
 a sealed version, pins N in the snapshot until those deliveries are done, and records a
 `fcon.route_start` row (rows only added: the route, N, `added` or `restarted`, when). It runs
 when the catalog records a route new to its dataset, and when an operator switches a route on
@@ -126,8 +126,8 @@ seals make it no deliveries (round 2 fix 4).
 ### 7. Holds, kept apart from set-aside records
 
 - `fcon.hold` (rows change): kind `delivery` or `records` (and `shape_change`, reserved for R3.14, which issue 37 builds: owner, 6-Dec-2026),
-  its route, dataset and delivery, its state (waiting → approved or rejected), who decided, when
-  and why. Only a caller with the approver grant decides (R6.7, decision 9). Approving a delivery
+  its route, dataset and delivery, its state (waiting → approved, rejected or withdrawn; deciding a
+  withdrawn hold is refused), who decided, when and why. Only a caller with the approver grant decides (R6.7, decision 9). Approving a delivery
   hold moves the delivery held → waiting; rejecting moves it held → skipped with the reason.
   Approving a records hold makes a `released` delivery of its records alone; rejecting sets them
   aside as "rejected".
@@ -434,7 +434,20 @@ refused naming it; restoring a previous value whose delivery has since been reve
 row instead; a withdrawn hold is decided by `system:fcon-ledger`, at the move's time; an applying
 delivery is ended only by a deliver run (its tries, or a lost lease's crash), never by an operator.
 
-## The design as it stands after six rounds
+## Adversarial review of the design, round 7 (owner asked for it, 6-Dec-2026; reviewer Claude Sonnet)
+
+No level 1 finding. Fixed: a skip whose catch-up would stand where an open `catch_up` of the route
+and slice already stands at that commit reuses it, making none (it already sends the whole slice);
+a delivery may be reversed only when no later delivery of its slice was reversed since it was
+applied (round 3's rule, restored), and a restore clears the previous value it used, so a second
+reverse in a row is refused naming the reversed delivery, never removing a record an older
+delivery made. Level 3, stated: decision 6's and 7's text now point to the summary; a restart
+leaves an applying delivery alone, and if it then fails, the starting deliveries wait behind it
+until an operator skips it (the route's listing shows it); a block row is written exactly when the
+destination's outcomes are complete, so "no block row" and `fcon_sdk.core.sending`'s "no full
+outcomes" mean the same.
+
+## The design as it stands after seven rounds
 
 The sections above are kept as the review's record. This summary is what the build follows.
 
@@ -466,16 +479,17 @@ approved, rejected or *withdrawn* (decided by `system:fcon-ledger`).
   replaced, except in a `state` delivery of a route that replaces whole slices.
 - Reversing is sent like a delivery (attempt, lease, tries; stuck after the last try, with its
   reason). Only the delivery of a slice applied last (`applied_at`, ties by id) may be reversed,
-  not while a later one is applying or has a block done. A reverse restores the previous value of
+  not while a later one is applying or has a block done, and not when a later delivery of the
+  slice was reversed since it was applied. A reverse restores the previous value of
   only the references still its own, or removes those it made; a previous value from a delivery
-  since reversed is removed instead. A destination's `reverse` must be safe to repeat.
+  since reversed is removed instead; a restore clears the previous value it used. A destination's `reverse` must be safe to repeat.
 - Holds: under `approval: always` every delivery is held, except one released by a decided hold.
   A held delivery leaving held other than by a decision withdraws its hold. Approving a records
   hold sends only its records still waiting.
 - A restart takes the locks above, withdraws the route's holds, skips its waiting, held and failed
   deliveries ("restarted from the current state"), marks its waiting records replaced, then makes
   its starting deliveries. A skip of a failed delivery moves it to skipped, then makes its
-  catch-up at the slice's last commit, pinned. Any newer answer for a key replaces its open
+  catch-up at the slice's last commit, pinned, or reuses the open catch-up already standing there. Any newer answer for a key replaces its open
   set-aside and waiting records.
 - Every stored text is cleaned by the services with the sender's masker; `follow` shows payloads
   only to a caller allowed personal data. `fcon data deliver` removes the database's address from
