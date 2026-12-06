@@ -79,8 +79,8 @@ class Xref:
     applied_commit: int
 
 
-def xrefs(warehouse: Ledger) -> list[Xref]:
-    return warehouse.run(
+def xrefs(warehouse: Ledger) -> list[tuple[str, str | None, int]]:
+    found = warehouse.run(
         lambda tx: tx.fetch_all(
             Xref,
             "SELECT change_id, destination_id, applied_commit FROM fcon.cross_reference"
@@ -88,6 +88,7 @@ def xrefs(warehouse: Ledger) -> list[Xref]:
             {"route_id": warehouse.route_id},
         )
     )
+    return [(xref.change_id, xref.destination_id, xref.applied_commit) for xref in found]
 
 
 def test_a_block_done_counts_its_answers(warehouse: Ledger):
@@ -172,7 +173,7 @@ def test_an_applied_change_keeps_its_destination_id(warehouse: Ledger):
 
     done(warehouse, attempt, [applied(change, "W-1") for change in changes_of(warehouse, attempt)])
 
-    assert xrefs(warehouse) == [Xref("1001#0", "W-1", 1)]
+    assert xrefs(warehouse) == [("1001#0", "W-1", 1)]
 
 
 def test_an_answer_with_no_destination_id_keeps_the_one_known(warehouse: Ledger):
@@ -183,7 +184,7 @@ def test_an_answer_with_no_destination_id_keeps_the_one_known(warehouse: Ledger)
 
     done(warehouse, second, [applied(change) for change in changes_of(warehouse, second)])
 
-    assert xrefs(warehouse) == [Xref("1001#0", "W-1", 2)]
+    assert xrefs(warehouse) == [("1001#0", "W-1", 2)]
 
 
 def test_an_applied_delete_removes_the_cross_reference(warehouse: Ledger):
@@ -194,7 +195,7 @@ def test_an_applied_delete_removes_the_cross_reference(warehouse: Ledger):
 
     done(warehouse, second, [applied(change) for change in changes_of(warehouse, second)])
 
-    assert [xref.change_id for xref in xrefs(warehouse)] == ["1002#0"]
+    assert [xref[0] for xref in xrefs(warehouse)] == ["1002#0"]
 
 
 def test_a_late_delivery_never_overwrites_a_newer_cross_reference(warehouse: Ledger):
@@ -213,7 +214,7 @@ def test_a_late_delivery_never_overwrites_a_newer_cross_reference(warehouse: Led
 
     done(warehouse, attempt, [applied(change, "W-1")])
 
-    assert (xrefs(warehouse), counts(warehouse, delivery_id).replaced) == ([Xref("1001#0", "W-9", 9)], 1)
+    assert (xrefs(warehouse), counts(warehouse, delivery_id).replaced) == ([("1001#0", "W-9", 9)], 1)
 
 
 def test_changes_left_out_before_sending_count_as_replaced(warehouse: Ledger):
@@ -236,8 +237,8 @@ class SetAside:
     state: str
 
 
-def set_aside(warehouse: Ledger) -> list[SetAside]:
-    return warehouse.run(
+def set_aside(warehouse: Ledger) -> list[tuple[object, ...]]:
+    found = warehouse.run(
         lambda tx: tx.fetch_all(
             SetAside,
             "SELECT key, version_id, block_number, row_index, reason_kind, reason, state FROM fcon.set_aside_record"
@@ -245,6 +246,10 @@ def set_aside(warehouse: Ledger) -> list[SetAside]:
             {"route_id": warehouse.route_id},
         )
     )
+    return [
+        (row.key, row.version_id, row.block_number, row.row_index, row.reason_kind, row.reason, row.state)
+        for row in found
+    ]
 
 
 def test_a_refused_change_is_set_aside_pointing_to_its_record(warehouse: Ledger):
@@ -255,7 +260,7 @@ def test_a_refused_change_is_set_aside_pointing_to_its_record(warehouse: Ledger)
     done(warehouse, attempt, [Answer.to(change, "refused", reason="unknown sku")])
 
     assert set_aside(warehouse) == [
-        SetAside("1001", warehouse.read(delivery_id).version_id, 1, 0, "refused", "unknown sku", "open")
+        ("1001", warehouse.read(delivery_id).version_id, 1, 0, "refused", "unknown sku", "open")
     ]
 
 
@@ -267,7 +272,7 @@ def test_a_set_aside_record_is_replaced_when_a_newer_version_is_applied(warehous
 
     done(warehouse, second, [applied(change) for change in changes_of(warehouse, second)])
 
-    assert [record.state for record in set_aside(warehouse)] == ["replaced"]
+    assert [record[-1] for record in set_aside(warehouse)] == ["replaced"]
 
 
 def test_finishing_applies_the_delivery(warehouse: Ledger):
@@ -320,8 +325,8 @@ class AttemptRow:
     error_message: str | None
 
 
-def attempt_rows(warehouse: Ledger, delivery_id: UUID) -> list[AttemptRow]:
-    return warehouse.run(
+def attempt_rows(warehouse: Ledger, delivery_id: UUID) -> list[tuple[str, str | None, str | None]]:
+    found = warehouse.run(
         lambda tx: tx.fetch_all(
             AttemptRow,
             "SELECT state, error_kind, error_message FROM fcon.delivery_attempt"
@@ -329,10 +334,11 @@ def attempt_rows(warehouse: Ledger, delivery_id: UUID) -> list[AttemptRow]:
             {"id": delivery_id},
         )
     )
+    return [(row.state, row.error_kind, row.error_message) for row in found]
 
 
 def attempt_states(warehouse: Ledger, delivery_id: UUID) -> list[str]:
-    return [row.state for row in attempt_rows(warehouse, delivery_id)]
+    return [row[0] for row in attempt_rows(warehouse, delivery_id)]
 
 
 def test_a_lasting_error_fails_the_delivery(warehouse: Ledger):
@@ -344,7 +350,7 @@ def test_a_lasting_error_fails_the_delivery(warehouse: Ledger):
     assert (state, warehouse.read(delivery_id).state, attempt_rows(warehouse, delivery_id)) == (
         "failed",
         "failed",
-        [AttemptRow("failed", "lasting", "the warehouse refused the slice")],
+        [("failed", "lasting", "the warehouse refused the slice")],
     )
 
 
@@ -374,7 +380,7 @@ def test_an_error_message_is_kept_as_the_masker_cleans_it(warehouse: Ledger):
         )
     )
 
-    assert attempt_rows(warehouse, delivery_id)[0].error_message == "key *** refused"
+    assert attempt_rows(warehouse, delivery_id)[0][2] == "key *** refused"
 
 
 def test_a_crash_between_two_blocks_resumes_at_the_second_maybe_sent(warehouse: Ledger, database_url: str):
