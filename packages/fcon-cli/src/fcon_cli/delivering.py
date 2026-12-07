@@ -1,4 +1,7 @@
-"""`fcon data deliver <route>`: a developer's stand-in for the deliver task (#82), from the command line.
+"""`fcon data deliver <route>`: a developer's tool that sends a route's deliveries in its own process, without a worker.
+
+On workers, the deliver task does this (`fcon_server.worker.deliveries`, engine-tasks decision 9);
+the two never send one delivery at once, as the attempt's lease refuses the second.
 
 It loads the project's declarations as `fcon run` does, takes the route's destination, and works
 every delivery of the route that may start, oldest first (one another sender holds is waited for until

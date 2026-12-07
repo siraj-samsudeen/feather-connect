@@ -30,7 +30,7 @@
 - [x] 3.8 The deliver task's ending (decision 6): each row of the table, the wait growing with the delivery's tries, a failed delivery of a retried task moved to waiting first, a crash ending the attempt and counted on the task (the third fails both), a lost lease writing nothing
 - [x] 3.9 Time limits per kind (decision 8): worker settings for plan, seal and deliver beside the read's
 - [x] 3.10 `fcon workers` (decision 1): the waiting work per kind in the service and the command (text and `--json`); unhosted versions of waiting reads and deliveries
-- [ ] 3.11 `fcon data deliver`'s help says the deliver task does this on workers (decision 9); #36's delivery scenarios still pass
+- [x] 3.11 `fcon data deliver`'s help says the deliver task does this on workers (decision 9); #36's delivery scenarios still pass
 - [x] 3.12 Logs: one line per plan, seal and deliver task ending, naming tenant, task, run and kind (and delivery and route), never a token, record or secret (tested)
 - [ ] 3.13 Docs: `docs/architecture.md` (the four kinds on workers), `docs/runbook.md` (waiting work per kind, a deliver task failed), `docs/requirements.md` § 7 rows of #82 (convention 18)
 - [ ] 3.14 `openspec validate engine-tasks --type change --strict` before archive

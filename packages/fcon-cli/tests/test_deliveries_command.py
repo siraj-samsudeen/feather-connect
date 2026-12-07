@@ -704,3 +704,11 @@ def test_a_delivery_whose_blocks_cannot_be_listed_fails_as_lasting(
     code, out, err = fcon("data", "deliver", WAREHOUSE)
 
     assert code == delivering.SOME_FAILED and ": failed" in out and "Traceback" not in err
+
+
+def test_the_help_says_workers_deliver_and_this_command_sends_without_one(capsys: pytest.CaptureFixture[str]):
+    with pytest.raises(SystemExit):
+        main(["data", "deliver", "--help"])
+
+    text = " ".join(capsys.readouterr().out.split())
+    assert "without a worker" in text and "On workers, the deliver task does this" in text
