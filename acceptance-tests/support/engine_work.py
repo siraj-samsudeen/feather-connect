@@ -8,7 +8,9 @@ reads one JSON object on its standard input and prints one on its standard
 output. `queue-read` adds a run of a dataset's flow and a read task of the
 dataset's whole partition on a package version, through the engine's own
 functions (`add_run`, `start_run`, `add_task`, `ensure_partition`), in the
-default tenant, as the scheduler will. `stored` gives the records in the
+default tenant, as the scheduler will. `queue-run` adds a run of a flow,
+started by hand and waiting, with its plan task on a package version
+(`add_run`, `add_task`): the worker takes it from there. `stored` gives the records in the
 dataset's open versions: read, not yet sealed.
 
 For the server commands: `ended-read` adds a run of a flow with a read task,
@@ -98,6 +100,15 @@ def queue_read(store, context, asked):
         task_id = add_task(tx, NewTask(kind="read", flow_id=flow_id, package_version=asked["version"],
                                        run_id=run_id, partition_id=partition.id))  # fmt: skip
     return {"task_id": str(task_id), "run_id": str(run_id)}
+
+
+def queue_run(store, context, asked):
+    """A run of the flow, started by hand and queued, with its plan task on the version."""
+    with store.transaction(context) as tx:
+        flow_id = _entry_id(tx, asked["package"], asked["flow"], "flow")
+        run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="hand", start_key=str(uuid4())))
+        task_id = add_task(tx, NewTask(kind="plan", flow_id=flow_id, package_version=asked["version"], run_id=run_id))
+    return {"run_id": str(run_id), "task_id": str(task_id)}
 
 
 def _named_id(tx, name):
@@ -191,6 +202,7 @@ def _others(database_url):
 
 WORK = {
     "queue-read": queue_read,
+    "queue-run": queue_run,
     "stored": stored,
     "ended-read": ended_read,
     "failed-delivery": failed_delivery,

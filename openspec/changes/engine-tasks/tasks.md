@@ -1,6 +1,6 @@
 ## 1. First-time setup — only what this change adds to `acceptance-tests/`
 
-- [ ] 1.1 The workers page object and `support/engine_work.py` learn: a flow of the test package that sends its dataset to one or two routes whose destination writes each record it gets to a folder (and can refuse every block with a `Fail`, or record what environment it sees); a dataset that may not be empty; a run of a flow queued with its plan task (`queue-run`, through a test helper on the store, as the scheduler doesn't exist yet); a run's state and why it failed; a dataset's versions and their counts; a route's deliveries and what its folder received; `fcon workers --json`'s waiting work per kind. The texts the steps rely on live in the page object
+- [x] 1.1 The workers page object and `support/engine_work.py` learn: a flow of the test package that sends its dataset to one or two routes whose destination writes each record it gets to a folder (and can refuse every block with a `Fail`, or record what environment it sees); a dataset that may not be empty; a run of a flow queued with its plan task (`queue-run`, through a test helper on the store, as the scheduler doesn't exist yet); a run's state and why it failed; a dataset's versions and their counts; a route's deliveries and what its folder received; `fcon workers --json`'s waiting work per kind. The texts the steps rely on live in the page object
 
 ## 2. Step definitions — one task per pending step group; each = fails for the right reason → implement → passes → commit
 
@@ -20,11 +20,11 @@
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
-- [ ] 3.1 The claim (decision 1): a worker claims every kind; plan and seal tasks whatever it hosts, read and deliver tasks only of hosted versions
-- [ ] 3.2 A read kept under its task's id (decision 2): `start_read` takes the id; a read attempt cleans up what its own earlier attempt left open
-- [ ] 3.3 The plan task (decision 3): the run started at the claim; its read and seal of the slice "All" added and the plan ended done in one transaction; `Full()` complete, `Cursor()` changes-only, events no read; a sliced dataset fails the plan with a lasting error
-- [ ] 3.4 The seal task (decision 4): `sealing.seal_in` in the caller's transaction; the run's done reads sealed and the task ended done together, fenced (a lost lease rolls the seal back); an empty slice cleans the reads up and fails the task and the run; the time limit through `statement_timeout`
-- [ ] 3.5 Deliver tasks made with deliveries (decision 5): `add_delivery` of a waiting delivery and `ledger.move` to waiting or reversing add one (the route's flow and package version); a second is a no-op; a held one gets none until approved
+- [x] 3.1 The claim (decision 1): a worker claims every kind; plan and seal tasks whatever it hosts, read and deliver tasks only of hosted versions
+- [x] 3.2 A read kept under its task's id (decision 2): `start_read` takes the id; a read attempt cleans up what its own earlier attempt left open
+- [x] 3.3 The plan task (decision 3): the run started at the claim; its read and seal of the slice "All" added and the plan ended done in one transaction; `Full()` complete, `Cursor()` changes-only, events no read; a sliced dataset fails the plan with a lasting error
+- [x] 3.4 The seal task (decision 4): `sealing.seal_in` in the caller's transaction; the run's done reads sealed and the task ended done together, fenced (a lost lease rolls the seal back); an empty slice cleans the reads up and fails the task and the run; the time limit through `statement_timeout`
+- [x] 3.5 Deliver tasks made with deliveries (decision 5): `add_delivery` of a waiting delivery and `ledger.move` to waiting or reversing add one (the route's flow and package version); a second is a no-op; a held one gets none until approved
 - [ ] 3.6 The host's `deliver` frame (decision 7): changes and outcomes as Arrow with hub columns; the host resolves the route's destination and settings, finds, writes or reverses, answers `outcomes` or `end`; secrets masked; a malformed answer breaks the protocol
 - [ ] 3.7 The supervisor's deliver conversation (`fcon_server.hosting.session.run_deliver`): one block per frame, outcomes checked against the block's change ids, answers recorded through the ledger, the attempt's lease kept alive while the host works
 - [ ] 3.8 The deliver task's ending (decision 6): each row of the table, the wait growing with the delivery's tries, a failed delivery of a retried task moved to waiting first, a crash ending the attempt and counted on the task (the third fails both), a lost lease writing nothing
