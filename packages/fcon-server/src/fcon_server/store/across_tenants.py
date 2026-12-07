@@ -19,9 +19,11 @@ type AcrossTenants = Literal["claim", "expired_leases", "missed_task_wakes", "mi
 # task comes before any flow's second. The first free one is locked with SKIP LOCKED, so two
 # claims never take the same one; it is rechecked as still queued once locked. It is set claimed
 # with the caller's new token and a lease by the database's clock (ADR 0029).
-# A worker's claim takes only the package versions it hosts, given as two lists of equal length,
-# `packages` and `versions`, the package being the task's flow's (engine-workers, decision 5);
-# both null, any task; and only the `kinds` it runs, null for every kind.
+# A worker's claim takes read and deliver tasks only of the package versions it hosts, given as
+# two lists of equal length, `packages` and `versions`, the package being the task's flow's
+# (engine-workers, decision 5); both null, any task. Plan and seal tasks run no package code, so
+# any worker takes them, one hosting nothing included (engine-tasks, decision 1). It takes only
+# the `kinds` it runs, null for every kind.
 # Params: claim_token, lease, cap_per_flow, now, engine, packages, versions, kinds.
 _CLAIM = """
     WITH claimed_per_flow AS (
@@ -51,6 +53,7 @@ _CLAIM = """
             AND (%(kinds)s::text[] IS NULL OR task.kind = ANY(%(kinds)s::text[]))
             AND (
                 %(packages)s::text[] IS NULL
+                OR task.kind IN ('plan', 'seal')
                 OR EXISTS (
                     SELECT FROM fcon.catalog_entry AS flow
                     WHERE flow.tenant_id = task.tenant_id AND flow.id = task.flow_id

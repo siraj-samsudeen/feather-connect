@@ -50,8 +50,9 @@ def claim(
     Fair between flows (design decision 6): each flow's oldest task in turn, high priority first,
     none of a flow with `settings.cap_per_flow` tasks claimed. The claim gets a new token and a
     lease of `settings.lease` from the database's clock. A worker gives the (package, version)
-    pairs it `hosted` and the `kinds` it runs, so it claims only those tasks (engine-workers, design
-    decision 5).
+    pairs it `hosted`, so it claims read and deliver tasks only of those (engine-workers, design
+    decision 5), and plan and seal tasks whatever it hosts (engine-tasks, decision 1); and the
+    `kinds` it runs.
     """
     params = {
         "packages": None if hosted is None else [package for package, _ in hosted],

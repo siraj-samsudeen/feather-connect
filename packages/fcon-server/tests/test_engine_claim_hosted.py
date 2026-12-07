@@ -5,6 +5,7 @@ catalog, and the kinds it runs. A claim given neither takes any task, as the eng
 claim. Every test starts with no other tenant's task queued (`empty_queue`).
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -12,8 +13,9 @@ import pytest
 from server_kit import a_delivery
 
 from fcon_server.engine.claims import claim
+from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.settings import default_settings
-from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store
 
@@ -63,5 +65,39 @@ def test_a_claim_for_some_kinds_leaves_tasks_of_other_kinds(store: Store, tenant
 
     with store.transaction(tenant) as tx:
         claimed = claim(tx, SETTINGS, hosted=[(package_of(store, tenant, flow_id), "1.0")], kinds=["read"])
+
+    assert claimed is None
+
+
+def add_run_task(store: Store, tenant: Context, flow_id: UUID, kind: TaskKind, partition_id: UUID) -> UUID:
+    """A run of the flow with one task of `kind` on version 1.0; the task's id."""
+    with store.transaction(tenant) as tx:
+        run_id = add_run(tx, NewRun(flow_id=flow_id, started_by="backfill"))
+        partition = None if kind == "plan" else partition_id  # a plan takes its run only
+        task_id = add_task(tx, NewTask(kind, flow_id, "1.0", run_id=run_id, partition_id=partition))
+    assert task_id is not None
+    return task_id
+
+
+@pytest.mark.parametrize("kind", ["plan", "seal"])
+def test_a_plan_or_seal_task_is_claimed_by_a_worker_hosting_none_of_its_versions(
+    store: Store, tenant: Context, flow_id: UUID, new_partition: Callable[[Context], UUID], kind: TaskKind
+):
+    wanted = add_run_task(store, tenant, flow_id, kind, new_partition(tenant))
+
+    with store.transaction(tenant) as tx:
+        claimed = claim(tx, SETTINGS, hosted=[])
+
+    assert claimed is not None
+    assert claimed.id == wanted
+
+
+def test_a_read_task_is_left_by_a_worker_hosting_none_of_its_versions(
+    store: Store, tenant: Context, flow_id: UUID, new_partition: Callable[[Context], UUID]
+):
+    add_run_task(store, tenant, flow_id, "read", new_partition(tenant))
+
+    with store.transaction(tenant) as tx:
+        claimed = claim(tx, SETTINGS, hosted=[("another-package", "1.0")])
 
     assert claimed is None
