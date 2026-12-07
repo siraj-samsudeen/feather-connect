@@ -13,7 +13,7 @@ import pytest
 from fcon_sdk.core.fingerprints import record_fingerprint
 from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data.blocks import BlockRecord, decode_records
-from fcon_server.data.reading import ReadCounts, ReadSettings, resume_read, start_read
+from fcon_server.data.reading import ReadCounts, ReadSettings, clean_up_read, resume_read, start_read
 from fcon_server.data.versions import Counts, Dataset, ReadInProgressError
 from fcon_server.store.clock import FixedClock
 from fcon_server.store.context import Context
@@ -123,6 +123,15 @@ def test_a_complete_read_opens_a_version_of_each_slice_it_covers(store: Store, t
     read = start_read(store, tenant, orders(), [SHOP_12_ON_18_OCT, {"shop": 12, "day": "2026-10-19"}])
 
     assert [version.state for version in versions_of_read(store, tenant, read.read_id)] == ["open", "open"]
+
+
+def test_a_read_started_with_an_id_keeps_its_versions_under_it(store: Store, tenant: Context):
+    read_id = new_id()  # a read task's own id (engine-tasks, decision 2)
+
+    read = start_read(store, tenant, orders(), [SHOP_12_ON_18_OCT], read_id=read_id)
+
+    assert read.read_id == read_id
+    assert [version.state for version in versions_of_read(store, tenant, read_id)] == ["open"]
 
 
 def test_a_second_read_of_a_slice_is_refused_naming_the_open_version(store: Store, tenant: Context):
@@ -331,6 +340,16 @@ def test_a_read_cleaned_up_has_its_blocks_removed(store: Store, tenant: Context)
 
     read.clean_up()
 
+    assert blocks_of_read(store, tenant, read.read_id) == 0
+
+
+def test_a_read_cleaned_up_by_its_id_leaves_its_versions_cleaned_up(store: Store, tenant: Context):
+    read = start_read(store, tenant, orders(), [SHOP_12_ON_18_OCT])
+    read.add([an_order(1001)])
+
+    clean_up_read(store, tenant, read.read_id)
+
+    assert [version.state for version in versions_of_read(store, tenant, read.read_id)] == ["cleaned_up"]
     assert blocks_of_read(store, tenant, read.read_id) == 0
 
 

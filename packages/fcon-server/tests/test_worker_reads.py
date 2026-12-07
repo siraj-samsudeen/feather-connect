@@ -18,6 +18,8 @@ import pytest
 from fcon_sdk.boundary.frames import ProtocolError
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.data.reading import start_read
+from fcon_server.data.versions import Dataset
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.settings import default_settings
@@ -185,6 +187,39 @@ def test_a_read_writes_the_hosts_blocks_and_ends_done_with_its_count(
         ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
     assert ended == Ended("done", 3)
     assert stored_ids(store, tenant, recorded.hosted.package) == [1, 2, 3]
+
+
+@dataclass(frozen=True)
+class ReadVersion:
+    read_id: UUID
+    state: str
+
+
+_VERSIONS_OF_DATASET = """
+    SELECT version.read_id, version.state FROM fcon.version AS version
+    JOIN fcon.catalog_entry AS dataset ON dataset.tenant_id = version.tenant_id AND dataset.id = version.dataset_id
+    WHERE version.tenant_id = %(tenant_id)s AND dataset.tenant_id = %(tenant_id)s AND dataset.name = %(name)s
+    ORDER BY version.created_at, version.id
+"""
+
+
+def test_a_read_cleans_up_what_its_tasks_earlier_attempt_left_open_and_reads_under_the_tasks_id(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    package = recorded.hosted.package
+    claimed = claimed_read(store, tenant, package)
+    with store.transaction(tenant) as tx:
+        dataset = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.orders"})
+    assert dataset is not None
+    start_read(store, tenant, Dataset(dataset.id, "id"), [{}], read_id=claimed.id)  # its attempt whose lease was lost
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        ended = tx.fetch_one(Ended, _ENDED, {"id": claimed.id})
+        versions = tx.fetch_all(ReadVersion, _VERSIONS_OF_DATASET, {"name": f"{package}.orders"})
+    assert ended == Ended("done", 3)
+    assert versions == [ReadVersion(claimed.id, "cleaned_up"), ReadVersion(claimed.id, "open")]
 
 
 @pytest.mark.parametrize(("dataset", "state"), [("busy", "queued"), ("refused", "failed")])

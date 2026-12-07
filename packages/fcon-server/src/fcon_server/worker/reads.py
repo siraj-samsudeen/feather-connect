@@ -20,7 +20,7 @@ from uuid import UUID
 from fcon_sdk.boundary.frames import ProtocolError
 from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_sdk.values import JsonValue, Partition
-from fcon_server.data.reading import Read, start_read
+from fcon_server.data.reading import Read, clean_up_read, start_read
 from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.attempts import (
     LastingError,
@@ -188,6 +188,10 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read, ending: 
 def run_read(store: Store, context: Context, task: RunningTask, host: Host, code: HostedCode) -> None:
     """Runs the claimed read task with the host of its package version's `code`, in the task's tenant, and ends it.
 
+    The read is kept under the task's id, so the seal task finds it (engine-tasks, decision 2);
+    versions still open under that id, left by an earlier attempt whose lease was lost, are
+    cleaned up first.
+
     A slice with a read open already is tried again later, as a passing error. A host that ends
     before saying how the read ended has crashed: the read is cleaned up and the crash counted on
     the task (`end_crashed`), a third failing it. A host stopped over the time limit is tried
@@ -196,8 +200,12 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host, code
     """
     partition = _partition_of(store, context, task.claimed)
     complete = _is_complete(partition)
+    clean_up_read(
+        store, context, task.claimed.id
+    )  # its earlier attempt's, whose lease was lost (engine-tasks, decision 2)
+    slices = [cast(Values, partition.values)] if complete else None
     try:
-        read = start_read(store, context, _dataset(partition), [cast(Values, partition.values)] if complete else None)
+        read = start_read(store, context, _dataset(partition), slices, read_id=task.claimed.id)
     except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
         with store.transaction(context) as tx:
             retry(tx, task.claimed, task.settings, PassingError(str(err), spends_try=False))  # waiting is no failure
