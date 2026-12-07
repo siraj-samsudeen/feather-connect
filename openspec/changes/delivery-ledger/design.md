@@ -131,6 +131,9 @@ seals make it no deliveries (round 2 fix 4).
   hold moves the delivery held → waiting; rejecting moves it held → skipped with the reason.
   Approving a records hold makes a `released` delivery of its records alone; rejecting sets them
   aside as "rejected".
+- A route's `approval` is `never`, `always` or `per-record`. In this change `per-record` holds the
+  whole delivery, as `always` does, so nothing goes out unapproved; which records need approval is
+  decided in issue 92 (owner, #36 question 3, 7-Dec-2026). The records hold stays for parents and for issue 92.
 - `fcon.set_aside_record` (rows change): its dataset, its route (none when set aside at read, so
   for every route), the version, block and row it points to (never a copy), its key, its reason's
   kind (invalid, transform error, refused, parent missing, rejected, fetch failed) and text, and
