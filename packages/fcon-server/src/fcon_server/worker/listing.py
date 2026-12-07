@@ -1,10 +1,13 @@
 """The list of workers (engine-workers, design decisions 5 and 6): for `fcon workers` and the workers page.
 
 Workers not stopped, each shown as gone once silent for `GONE_AFTER` by the database's clock
-(ADR 0029); and the package versions that queued reads need and no live worker hosts, so an
-operator sees why that work waits. A read's package is its flow's, from the catalog.
+(ADR 0029); the work waiting to run, counted by kind (engine-tasks, decision 1); and the package
+versions that waiting reads and deliveries need and no live worker hosts, so an operator sees
+why that work waits. A task's package is its flow's, from the catalog: a deliver task's flow is
+its route's.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import cast
@@ -15,6 +18,7 @@ from fcon_server.users.rights import Action, Caller, require
 from fcon_server.worker.heartbeats import Hosted
 
 GONE_AFTER = timedelta(seconds=30)  # three heartbeats of 10 s missed (#42 round 3)
+KINDS = ("plan", "read", "seal", "deliver")  # the kinds of work a worker runs, each counted when waiting
 
 
 @dataclass(frozen=True)
@@ -30,10 +34,14 @@ class ListedWorker:
 
 @dataclass(frozen=True)
 class WorkerListing:
-    """The workers not stopped, and the package versions queued reads need that no live worker hosts."""
+    """The workers not stopped, the waiting work by kind, and the versions waiting work needs that no live worker hosts.
+
+    `waiting` counts the tasks queued or waiting of each of `KINDS`, every kind named.
+    """
 
     workers: tuple[ListedWorker, ...]
     unhosted: tuple[Hosted, ...]
+    waiting: Mapping[str, int]
 
 
 @dataclass(frozen=True)
@@ -55,13 +63,13 @@ _WORKERS = """
 """
 
 
-# Queued reads' package versions with no live worker (heard from within GONE_AFTER) hosting them.
+# Waiting reads' and deliveries' package versions with no live worker (heard from within GONE_AFTER) hosting them.
 _UNHOSTED = """
     SELECT DISTINCT flow.package, task.package_version AS version
     FROM fcon.task AS task
     JOIN fcon.catalog_entry AS flow ON flow.tenant_id = task.tenant_id AND flow.id = task.flow_id
     WHERE task.tenant_id = %(tenant_id)s AND flow.tenant_id = %(tenant_id)s
-        AND task.kind = 'read' AND task.state = 'queued'
+        AND task.kind IN ('read', 'deliver') AND task.state IN ('queued', 'waiting')
         AND NOT EXISTS (
             SELECT FROM fcon.worker AS worker, jsonb_array_elements(worker.hosts) AS host
             WHERE worker.tenant_id = %(tenant_id)s AND worker.stopped_at IS NULL
@@ -72,18 +80,37 @@ _UNHOSTED = """
 """
 
 
+@dataclass(frozen=True)
+class _Waiting:
+    """How many tasks of a kind wait to run."""
+
+    kind: str
+    count: int
+
+
+_WAITING = """
+    SELECT kind, count(*) AS count FROM fcon.task
+    WHERE tenant_id = %(tenant_id)s AND state IN ('queued', 'waiting')
+    GROUP BY kind
+"""
+
+
 def _hosted(hosts: object) -> tuple[Hosted, ...]:
     """The package versions in a row's `hosts`, as the heartbeat wrote them."""
     return tuple(Hosted(each["package"], each["version"]) for each in cast(list[dict[str, str]], hosts))
 
 
 def list_workers(store: Store, caller: Caller) -> WorkerListing:
-    """The workers not stopped, oldest first, and the versions no live worker hosts; for anyone who may see the overview."""
+    """The workers not stopped, oldest first, the waiting work, and the versions no live worker hosts.
+
+    For anyone who may see the overview.
+    """
     require(store, caller, Action.SEE_OVERVIEW)
     with store.transaction(caller.context) as tx:
         rows = tx.fetch_all(_Worker, _WORKERS, {"gone_after": GONE_AFTER})
         unhosted = tx.fetch_all(Hosted, _UNHOSTED, {"gone_after": GONE_AFTER})
+        counted = {row.kind: row.count for row in tx.fetch_all(_Waiting, _WAITING, {})}
     workers = (
         ListedWorker(row.id, row.code_version, _hosted(row.hosts), row.last_heard_at, row.is_gone) for row in rows
     )
-    return WorkerListing(tuple(workers), tuple(unhosted))
+    return WorkerListing(tuple(workers), tuple(unhosted), {kind: counted.get(kind, 0) for kind in KINDS})
