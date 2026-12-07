@@ -5,8 +5,8 @@ in one transaction: the flow's dataset at the task's package version, its one sl
 values `{}`), a read task and a seal task of that slice, and the plan ended done. A `Full()`
 dataset's read is complete and a `Cursor()` one's changes-only, as the read task decides; an
 event-fed dataset plans no read (its seals come with events, #37). A dataset split into slices
-fails the plan with a lasting error, and so its run (question 1 on #82, answer A until the owner
-answers). The plan's end is fenced by its token: a lost lease writes nothing.
+fails the plan with a lasting error, and so its run (the owner's answer A to question 1 on #82;
+issue 94 plans such datasets). The plan's end is fenced by its token: a lost lease writes nothing.
 """
 
 from uuid import UUID
@@ -24,7 +24,7 @@ from fcon_server.worker.definitions import change_kind, dataset_of, flow_dataset
 from fcon_server.worker.reads import RunningTask
 from fcon_server.worker.supervised import limit_time, log_ended, retry_after
 
-SLICED = "planning a dataset split into slices is not built yet"
+SLICED = "planning a dataset split into slices is not built yet (issue 94)"
 
 
 def run_plan(store: Store, context: Context, task: RunningTask, time_limit_s: float) -> None:

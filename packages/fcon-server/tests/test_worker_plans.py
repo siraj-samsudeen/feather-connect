@@ -24,7 +24,7 @@ from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 from fcon_server.worker.hosts import HostedCode
-from fcon_server.worker.plans import SLICED, run_plan
+from fcon_server.worker.plans import run_plan
 from fcon_server.worker.reads import RunningTask
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
@@ -170,7 +170,9 @@ def test_a_plan_of_a_dataset_split_into_slices_fails_its_run_saying_why(store: S
 
     planned(store, tenant, claimed)
 
-    assert attempts_of(store, tenant, claimed) == [Attempt("failed", SLICED)]
+    assert attempts_of(store, tenant, claimed) == [
+        Attempt("failed", "planning a dataset split into slices is not built yet (issue 94)")
+    ]
     assert run_state(store, tenant, claimed) == "failed"
 
 
