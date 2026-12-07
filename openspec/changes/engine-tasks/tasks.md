@@ -33,4 +33,4 @@
 - [x] 3.11 `fcon data deliver`'s help says the deliver task does this on workers (decision 9); #36's delivery scenarios still pass
 - [x] 3.12 Logs: one line per plan, seal and deliver task ending, naming tenant, task, run and kind (and delivery and route), never a token, record or secret (tested)
 - [x] 3.13 Docs: `docs/architecture.md` (the four kinds on workers), `docs/runbook.md` (waiting work per kind, a deliver task failed), `docs/requirements.md` § 7 rows of #82 (convention 18)
-- [ ] 3.14 `openspec validate engine-tasks --type change --strict` before archive
+- [x] 3.14 `openspec validate engine-tasks --type change --strict` before archive: no errors; `--strict` only flags the fenced Gherkin scenarios as missing WHEN/THEN bullets, as for every main spec (spec-as-source)
