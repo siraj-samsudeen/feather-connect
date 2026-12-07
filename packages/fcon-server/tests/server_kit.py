@@ -2,7 +2,7 @@
 
 `a_delivery`: a waiting delivery of a route, dataset and slice of its own, for a deliver task to
 name now that a task's delivery is a foreign key (delivery-ledger).
-`a_catalog`: a dataset by day of its own and its routes, recorded in a package version of their own.
+`a_catalog`: a dataset by day of its own, its flow and the flow's routes, recorded in a package version of their own.
 `Ledger`: one route of such a dataset, with what the ledger's tests do to it: seal records, start
 a delivery, apply it whole, move it, read it.
 """
@@ -74,22 +74,26 @@ def _entry(tx: Transaction, kind: str, name: str, version: object, definition: o
 def a_catalog(
     store: Store, context: Context, routes: Mapping[str, Mapping[str, object]]
 ) -> tuple[UUID, dict[str, UUID]]:
-    """Records a package version declaring the dataset `<package>.orders`, by day, and the routes.
+    """Records a package version declaring the dataset `<package>.orders`, by day, and its flow's routes.
 
-    Each route is given as its name and its definition's own items. Gives the dataset's id and the routes'.
+    The flow is `<package>.orders-copy`. Each route is given as its name and its definition's own
+    items. Gives the dataset's id and the routes'.
     """
     package = f"shop-{secrets.token_hex(3)}"
     dataset = f"{package}.orders"
+    flow = f"{package}.orders-copy"
     with store.transaction(context) as tx:
         version = tx.insert(PACKAGE_VERSION, {"package": package, "version": "1.0", "checksum": "0" * 64})["id"]
         dataset_id = _entry(tx, "dataset", dataset, version, {"name": dataset, **DATASET_DEFINITION})
+        route_names = [f"{package}.{name}" for name in routes]
+        _entry(tx, "flow", flow, version, {"name": flow, "dataset": dataset, "routes": route_names, "settings": {}})
         route_ids = {
             name: _entry(
                 tx,
                 "route",
                 f"{package}.{name}",
                 version,
-                {"name": f"{package}.{name}", "dataset": dataset, "write_mode": "upsert", **items},
+                {"name": f"{package}.{name}", "flow": flow, "dataset": dataset, "write_mode": "upsert", **items},
             )
             for name, items in routes.items()
         }

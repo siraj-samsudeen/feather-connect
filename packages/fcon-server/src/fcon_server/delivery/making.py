@@ -24,6 +24,7 @@ from uuid import UUID
 from fcon_server.data.snapshot import pin, unpin
 from fcon_server.data.versions import VersionKind
 from fcon_server.delivery import ledger
+from fcon_server.delivery.deliver_tasks import add_deliver_task
 from fcon_server.delivery.ledger import Content, Delivery, DeliveryKind
 from fcon_server.delivery.order import lock_slices
 from fcon_server.delivery.routes import Route, routes_of
@@ -136,7 +137,8 @@ def add_delivery(
     """Adds the delivery unless a unique rule finds it there already; gives its id, or None.
 
     Held, with its hold, when the route needs approval and `may_hold` (not one a decided hold
-    released); a state holds a snapshot pin of its own on its commit.
+    released); else waiting, with its deliver task (engine-tasks, decision 5). A state holds a
+    snapshot pin of its own on its commit.
     """
     held = may_hold and route.needs_approval
     delivery_id = new_id()
@@ -163,7 +165,9 @@ def add_delivery(
         unpin(tx, dataset_id, pin_id)
     if key is None:
         return None
-    if held:
+    if not held:
+        add_deliver_task(tx, route.id, delivery_id)
+    else:
         tx.insert(
             HOLD,
             {
