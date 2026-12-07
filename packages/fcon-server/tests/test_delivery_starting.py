@@ -220,12 +220,17 @@ def test_a_route_the_catalog_records_for_a_live_dataset_starts_from_its_state(st
     record(store, developer, read_definitions({"package": package, "version": "1.0", "datasets": datasets}))
     dataset_id = _entry(store, tenant, dataset)
     Ledger(store, tenant, dataset_id, dataset_id).read_in(an_order(1001))
-    routes = [{"name": f"{package}.warehouse", "dataset": dataset}]
+    routes = [{"name": f"{package}.warehouse", "flow": f"{package}.copy", "dataset": dataset}]
+    flows: list[dict[str, object]] = [
+        {"name": f"{package}.copy", "dataset": dataset, "routes": [f"{package}.warehouse"], "settings": {}}
+    ]
 
     record(
         store,
         developer,
-        read_definitions({"package": package, "version": "1.1", "datasets": datasets, "routes": routes}),
+        read_definitions(
+            {"package": package, "version": "1.1", "datasets": datasets, "flows": flows, "routes": routes}
+        ),
     )
 
     warehouse = Ledger(store, tenant, dataset_id, _entry(store, tenant, f"{package}.warehouse"))
@@ -283,24 +288,31 @@ def test_a_start_racing_a_seal_misses_no_commit_and_sends_none_twice(switched_of
     assert max([start_commit, *live]) == 2
 
 
+def flow_to(dataset: str, package: str = "shop-moves") -> dict[str, object]:
+    """The flow `<package>.copy` and its route `<package>.warehouse`, sending the package's `dataset`."""
+    full = f"{package}.{dataset}"
+    return {
+        "flows": [{"name": f"{package}.copy", "dataset": full, "routes": [f"{package}.warehouse"], "settings": {}}],
+        "routes": [{"name": f"{package}.warehouse", "flow": f"{package}.copy", "dataset": full}],
+    }
+
+
 def test_a_route_moved_to_another_dataset_starts_from_that_datasets_state(store: Store, tenant: Context):
     package = "shop-moves"
     developer = Caller(tenant, Role.DEVELOPER)
     datasets = [{"name": f"{package}.{name}", **DATASET_DEFINITION} for name in ("orders", "returns")]
-    route_to = [{"name": f"{package}.warehouse", "dataset": f"{package}.orders"}]
     record(
         store,
         developer,
-        read_definitions({"package": package, "version": "1.0", "datasets": datasets, "routes": route_to}),
+        read_definitions({"package": package, "version": "1.0", "datasets": datasets, **flow_to("orders")}),
     )
     returns = _entry(store, tenant, f"{package}.returns")
     Ledger(store, tenant, returns, returns).read_in(an_order(1001))
-    route_to = [{"name": f"{package}.warehouse", "dataset": f"{package}.returns"}]
 
     record(
         store,
         developer,
-        read_definitions({"package": package, "version": "1.1", "datasets": datasets, "routes": route_to}),
+        read_definitions({"package": package, "version": "1.1", "datasets": datasets, **flow_to("returns")}),
     )
 
     warehouse = Ledger(store, tenant, returns, _entry(store, tenant, f"{package}.warehouse"))

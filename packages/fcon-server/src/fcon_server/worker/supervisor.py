@@ -35,11 +35,10 @@ log = logging.getLogger("fcon.worker")
 
 CODE_VERSION = version("fcon-server")  # the product's code a worker runs, shown in the list of workers
 READ_TIME_LIMIT_S = 3600.0  # an operator's setting, FCON_WORKER_READ_TIME_LIMIT (design decision 3)
-# Plan and seal through `statement_timeout`, a deliver task by stopping its host (engine-tasks,
-# decision 8); worker settings until the operator settings (#34) take them.
+# Plan and seal through `statement_timeout`, since no host runs them (engine-tasks, decision 8);
+# worker settings until the operator settings (#34) take them.
 PLAN_TIME_LIMIT_S = 600.0
 SEAL_TIME_LIMIT_S = 600.0
-DELIVER_TIME_LIMIT_S = 900.0
 TASKS_AT_ONCE = 4  # an operator's setting, FCON_WORKER_TASKS (design decision 3)
 BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
 # On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
@@ -55,7 +54,6 @@ class WorkerSettings:
     read_time_limit_s: float = READ_TIME_LIMIT_S
     plan_time_limit_s: float = PLAN_TIME_LIMIT_S
     seal_time_limit_s: float = SEAL_TIME_LIMIT_S
-    deliver_time_limit_s: float = DELIVER_TIME_LIMIT_S
     beat_every_s: float = BEAT_EVERY_S
     engine: Settings = field(default_factory=default_settings)
 

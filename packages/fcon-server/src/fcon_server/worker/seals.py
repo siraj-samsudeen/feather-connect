@@ -66,8 +66,9 @@ def _seal(tx: Transaction, claimed: ClaimedTask) -> None:
 
 
 def _clean_up(tx: Transaction, claimed: ClaimedTask, err: EmptySliceError) -> None:
-    """Cleans up the run's done reads and fails the task with the seal's error, in the caller's transaction."""
+    """Cleans up the run's done reads and fails the task with the seal's error, naming the dataset, in the caller's transaction."""
     lock_run(tx, _run_of(claimed))
     for read_id in reads_to_seal(tx, claimed).done:
         clean_up_in(tx, read_id)
-    fail(tx, claimed, LastingError(str(err)))
+    name = partition_of(tx, claimed).dataset_name
+    fail(tx, claimed, LastingError(f"the read of {name} {str(err).removeprefix('the read ')}"))

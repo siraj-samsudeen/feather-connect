@@ -160,7 +160,7 @@ def test_an_empty_read_is_cleaned_up_and_fails_the_seal_and_its_run(store: Store
 
     assert state(store, tenant, _VERSIONS, work.read_id) == ["cleaned_up"]
     assert attempts_of(store, tenant, work.seal) == [
-        Attempt("failed", 'the read returned no records for the slice "All" and would empty it')
+        Attempt("failed", f'the read of {package}.orders returned no records for the slice "All" and would empty it')
     ]
     assert state(store, tenant, _RUN, work.seal.run_id) == ["failed"]
 
