@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import LiteralString
 from uuid import UUID
 
+import psycopg
 import pytest
 
 from fcon_server.data.partitions import ensure_partition, parse_scheme
@@ -208,3 +209,22 @@ def test_a_seal_ending_is_logged_naming_its_tenant_task_run_and_kind(
     claimed = work.seal
     assert f"tenant {tenant.tenant_id}: seal task {claimed.id} of run {claimed.run_id} done" in caplog.messages
     assert str(claimed.claim_token) not in caplog.text
+
+
+def test_a_route_naming_no_flow_in_the_catalog_fails_the_seal_saying_so(
+    store: Store, tenant: Context, package: str, database_url: str
+):
+    work = sealing(store, tenant, package, {"id": 1})
+    with psycopg.connect(database_url) as connection:  # a catalog no recording makes: the route's flow is not there
+        connection.execute(
+            "UPDATE fcon.catalog_definition SET definition = jsonb_set(definition, '{flow}', '\"nowhere\"')"
+            " WHERE tenant_id = %(tenant_id)s AND name = %(name)s",
+            {"tenant_id": tenant.tenant_id, "name": f"{package}.orders-copy-destination"},
+        )
+
+    sealed(store, tenant, work.seal)
+
+    assert state(store, tenant, _VERSIONS, work.read_id) == ["cleaned_up"]
+    assert attempts_of(store, tenant, work.seal) == [
+        Attempt("failed", f"the route {package}.orders-copy-destination names no flow in the catalog")
+    ]

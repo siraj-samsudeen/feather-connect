@@ -37,8 +37,28 @@ _ROUTE_FLOW = """
 """
 
 
+class RouteWithoutFlowError(Exception):
+    """A route's definition names a flow its catalog does not have: its deliveries can't get a task."""
+
+
+@dataclass(frozen=True)
+class _Name:
+    """A catalog entry's full name."""
+
+    name: str
+
+
+_ROUTE_NAME = "SELECT name FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND id = %(route_id)s"
+
+
 def add_deliver_task(tx: Transaction, route_id: UUID, delivery_id: UUID) -> None:
-    """Adds the delivery's deliver task, of its route's flow and package version, unless it has one open."""
+    """Adds the delivery's deliver task, of its route's flow and package version, unless it has one open.
+
+    Raises `RouteWithoutFlowError` when the route's definition names no flow in its catalog,
+    which a recorded package never does.
+    """
     found = tx.fetch_one(_RouteFlow, _ROUTE_FLOW, {"route_id": route_id})
-    assert found is not None  # noqa: S101 - a route's definition always names its flow, in its package
+    if found is None:
+        route = tx.fetch_one(_Name, _ROUTE_NAME, {"route_id": route_id})
+        raise RouteWithoutFlowError(f"the route {route.name if route else route_id} names no flow in the catalog")
     add_task(tx, NewTask("deliver", found.flow_id, found.package_version, delivery_id=delivery_id))
