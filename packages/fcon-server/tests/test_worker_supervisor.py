@@ -18,6 +18,7 @@ import psycopg
 import pytest
 
 from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.clock import SystemClock
@@ -271,7 +272,86 @@ def test_a_task_whose_store_fails_is_given_up_and_the_worker_goes_on(
         assert wait_for(lambda: "given up: the database went away" in caplog.text)
 
 
-def test_a_worker_hosting_no_package_beats_and_claims_nothing(
+def queue_run(store: Store, tenant: Context, package: str, dataset: str = "orders") -> tuple[UUID, UUID]:
+    """A run of the dataset's flow, queued, with its plan task on version 1.0; the run's and the plan's ids."""
+    with store.transaction(tenant) as tx:
+        flow = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}-copy"})
+        assert flow is not None
+        run_id = add_run(tx, NewRun(flow_id=flow.id, started_by="backfill"))
+        assert run_id is not None
+        plan_id = add_task(tx, NewTask("plan", flow.id, "1.0", run_id=run_id))
+    assert plan_id is not None
+    return run_id, plan_id
+
+
+def run_state(store: Store, tenant: Context, run_id: UUID) -> str:
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(
+            State, "SELECT state FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": run_id}
+        )
+    assert found is not None
+    return found.state
+
+
+def tasks_of_run(store: Store, tenant: Context, run_id: UUID) -> list[str]:
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_all(
+            KindState,
+            "SELECT kind, state FROM fcon.task WHERE tenant_id = %(tenant_id)s AND run_id = %(run_id)s"
+            " AND kind <> 'deliver' ORDER BY kind",
+            {"run_id": run_id},
+        )
+    return [f"{each.kind} {each.state}" for each in found]
+
+
+@dataclass(frozen=True)
+class KindState:
+    kind: str
+    state: str
+
+
+def test_a_worker_runs_a_run_from_its_plan_to_its_seal(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    run_id, _ = queue_run(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant, code):
+        assert wait_for(lambda: run_state(store, tenant, run_id) == "succeeded")
+
+    assert tasks_of_run(store, tenant, run_id) == ["plan done", "read done", "seal done"]
+
+
+def test_a_worker_hosting_no_package_still_plans_a_run(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    run_id, _ = queue_run(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant):
+        assert wait_for(lambda: tasks_of_run(store, tenant, run_id) == ["plan done", "read queued", "seal queued"])
+
+
+def test_a_plan_whose_store_fails_is_given_up_and_the_worker_goes_on(
+    store: Store,
+    tenant: Context,
+    record_package: Callable[[str], HostedCode],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    code = record_package(DATASETS)
+    _, plan_id = queue_run(store, tenant, code.hosted.package)
+
+    def raising(*_args: object) -> None:
+        raise LeaseLostError
+
+    monkeypatch.setattr(supervisor, "run_plan", raising)
+    caplog.set_level(logging.WARNING, logger="fcon.worker")
+    with worker_running(store, tenant):
+        assert wait_for(lambda: f"task {plan_id}: given up: the task's lease was lost" in caplog.text)
+
+
+def test_a_worker_hosting_no_package_beats_and_claims_no_read(
     store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
 ):
     code = record_package(DATASETS)

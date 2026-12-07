@@ -1,16 +1,19 @@
 """The worker's supervisor (engine-workers, design decision 3; ADR 0031): `fcon worker` runs it until told to stop.
 
 It adds the worker's row and starts the heartbeat on a thread of its own. Until the stop event a
-stop signal sets, its main thread claims the read tasks of the package versions it hosts (design
-decision 5), across tenants, while it runs fewer than its tasks at once, and runs each on a
-thread of its own: a host of the task's version taken from the worker's pool (`pool.py`), its
-lease renewed (`renewal.py`), its read written (`reads.py`). Once stopped, it lets the tasks it
-is running end, stops its hosts, and marks its row stopped.
+stop signal sets, its main thread claims tasks across tenants while it runs fewer than its tasks
+at once, and runs each on a thread of its own, its lease renewed (`renewal.py`). Plan and seal
+tasks run no package code, so any worker claims them and runs them here, against the store alone
+(`plans.py`, `seals.py`; engine-tasks, decision 1). A read task, only of a package version the
+worker hosts, runs in a host of its version taken from the worker's pool (`pool.py`), its read
+written by `reads.py`. Each kind is run by its entry in `_SUPERVISED` or `_HOSTED`, and the
+worker claims the kinds those name. Once stopped, it lets the tasks it is running end, stops its
+hosts, and marks its row stopped.
 """
 
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from importlib.metadata import version
 from uuid import UUID
@@ -21,15 +24,22 @@ from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
 from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
-from fcon_server.worker.hosts import HostedCode
+from fcon_server.worker.hosts import Host, HostedCode
+from fcon_server.worker.plans import run_plan
 from fcon_server.worker.pool import HostPool
 from fcon_server.worker.reads import RunningTask, package_of, run_read
 from fcon_server.worker.renewal import Renewal
+from fcon_server.worker.seals import run_seal
 
 log = logging.getLogger("fcon.worker")
 
 CODE_VERSION = version("fcon-server")  # the product's code a worker runs, shown in the list of workers
 READ_TIME_LIMIT_S = 3600.0  # an operator's setting, FCON_WORKER_READ_TIME_LIMIT (design decision 3)
+# Plan and seal through `statement_timeout`, a deliver task by stopping its host (engine-tasks,
+# decision 8); worker settings until the operator settings (#34) take them.
+PLAN_TIME_LIMIT_S = 600.0
+SEAL_TIME_LIMIT_S = 600.0
+DELIVER_TIME_LIMIT_S = 900.0
 TASKS_AT_ONCE = 4  # an operator's setting, FCON_WORKER_TASKS (design decision 3)
 BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
 # On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
@@ -39,10 +49,13 @@ STOP_CHECK_S = 0.5
 
 @dataclass(frozen=True)
 class WorkerSettings:
-    """How a worker runs: tasks at once, a read's time limit, its heartbeat's period, the engine's numbers (leases, tries)."""
+    """How a worker runs: tasks at once, each kind's time limit, its heartbeat's period, the engine's numbers (leases, tries)."""
 
     tasks_at_once: int = TASKS_AT_ONCE
     read_time_limit_s: float = READ_TIME_LIMIT_S
+    plan_time_limit_s: float = PLAN_TIME_LIMIT_S
+    seal_time_limit_s: float = SEAL_TIME_LIMIT_S
+    deliver_time_limit_s: float = DELIVER_TIME_LIMIT_S
     beat_every_s: float = BEAT_EVERY_S
     engine: Settings = field(default_factory=default_settings)
 
@@ -60,24 +73,80 @@ def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading
             log.warning("worker %s: a heartbeat failed, tried again in %.0f s: %s", worker_id, beat_every_s, err)
 
 
-def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: WorkerSettings) -> None:
-    """A task thread's work: runs the claimed read with a host of its tenant and version from the pool, its lease renewed.
+type _Supervised = Callable[[Store, Context, RunningTask, WorkerSettings], None]
+type _Hosted = Callable[[Store, Context, RunningTask, Host, HostedCode], None]
 
-    A lost lease (a renewal or a block finding the claim someone else's) gives the task up: its
-    host is stopped and nothing more is written; the sweeper returns it. Past the read's time
-    limit its host is stopped, and the read tried again.
+
+@dataclass(frozen=True)
+class _HostedKind:
+    """How the supervisor runs a kind of task in a host: its effect, and its time limit, past which the host is stopped."""
+
+    run: _Hosted
+    time_limit_s: Callable[[WorkerSettings], float]
+
+
+# Each a lambda, so the module's function is looked up when the task runs.
+_SUPERVISED: Mapping[str, _Supervised] = {
+    "plan": lambda store, context, task, settings: run_plan(store, context, task, settings.plan_time_limit_s),
+    "seal": lambda store, context, task, settings: run_seal(store, context, task, settings.seal_time_limit_s),
+}
+_HOSTED: Mapping[str, _HostedKind] = {
+    "read": _HostedKind(
+        lambda store, context, task, host, code: run_read(store, context, task, host, code),
+        lambda settings: settings.read_time_limit_s,
+    ),
+}
+CLAIMED_KINDS = (*_SUPERVISED, *_HOSTED)  # the kinds a worker claims
+
+
+def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: WorkerSettings) -> None:
+    """A task thread's work: runs the claimed task as its kind says, in its tenant, its lease renewed.
+
+    A store error, a lost lease among them, gives the task up: nothing more is written, and the
+    sweeper returns it.
     """
     task_context = replace(context, tenant_id=claimed.tenant_id)
-    hosted = Hosted(package_of(store, task_context, claimed), claimed.package_version)
+    supervised = _SUPERVISED.get(claimed.kind)
+    if supervised is not None:
+        _run_supervised(store, task_context, claimed, supervised, settings)
+    else:
+        _run_hosted(store, task_context, claimed, hosts, settings)
+
+
+def _run_supervised(
+    store: Store, context: Context, claimed: ClaimedTask, supervised: _Supervised, settings: WorkerSettings
+) -> None:
+    """Runs a plan or seal task here, with no host: its lease renewed, its time limit its transactions' own."""
+    renewal = Renewal(store, context, claimed, settings.engine, lambda: None)  # its fenced end writes nothing then
+    renewal.start()
+    try:
+        supervised(store, context, RunningTask(claimed, settings.engine, renewal.given_up), settings)
+    except StoreError as err:
+        log.warning("task %s: given up: %s", claimed.id, err)
+    finally:
+        renewal.finish()
+
+
+def _run_hosted(
+    store: Store, context: Context, claimed: ClaimedTask, hosts: HostPool, settings: WorkerSettings
+) -> None:
+    """Runs a task of package code with a host of its tenant and version from the pool, its lease renewed.
+
+    A lost lease (a renewal or a block finding the claim someone else's) gives the task up: its
+    host is stopped and nothing more is written; the sweeper returns it. Past its kind's time
+    limit its host is stopped, and the task tried again.
+    """
+    kind = _HOSTED[claimed.kind]
+    hosted = Hosted(package_of(store, context, claimed), claimed.package_version)
     host = hosts.take(claimed.tenant_id, hosted)  # gives its slot back itself when a host fails to start
     try:
-        renewal = Renewal(store, task_context, claimed, settings.engine, lambda: host.stop("lease_lost"))
+        renewal = Renewal(store, context, claimed, settings.engine, lambda: host.stop("lease_lost"))
         task = RunningTask(claimed, settings.engine, renewal.given_up)
-        time_limit = threading.Timer(settings.read_time_limit_s, lambda: host.stop("time_limit"))
+        time_limit = threading.Timer(kind.time_limit_s(settings), lambda: host.stop("time_limit"))
         renewal.start()
         time_limit.start()
         try:
-            run_read(store, task_context, task, host, hosts.code(hosted))
+            kind.run(store, context, task, host, hosts.code(hosted))
         except StoreError as err:
             log.warning("task %s: given up: %s", claimed.id, err)
         finally:
@@ -91,17 +160,15 @@ def _run_task(store: Store, context: Context, claimed: ClaimedTask, hosts: HostP
 def _claimed(
     store: Store, context: Context, code_of: Mapping[Hosted, HostedCode], settings: Settings
 ) -> ClaimedTask | None:
-    """The next read task of a hosted version, claimed; None when there is none, or the database is out of reach.
+    """The next task the worker runs, claimed; None when there is none, or the database is out of reach.
 
-    A worker hosting no package claims nothing (the owner, 5-Dec-2026): it beats, so it is shown
-    live, until packages are installed for it to host (D-06).
+    Plan and seal tasks whatever the worker hosts, read tasks only of the versions it hosts: a
+    worker hosting no package still plans and seals (engine-tasks, decision 1).
     """
-    if not code_of:
-        return None
     hosted = [(each.package, each.version) for each in code_of]
     try:
         with store.transaction(context) as tx:
-            return claim(tx, settings, hosted=hosted, kinds=["read"])
+            return claim(tx, settings, hosted=hosted, kinds=CLAIMED_KINDS)
     except StoreError as err:
         log.warning("a claim failed, tried again in %.1f s: %s", STOP_CHECK_S, err)
         return None
