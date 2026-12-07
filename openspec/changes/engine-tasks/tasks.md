@@ -6,17 +6,17 @@
 
 ### A run end to end
 
-- [ ] 2.1 running-work "A run's orders reach the warehouse": Given the flow sends the dataset to the route "warehouse"; a run of the flow is waiting; When the operator starts a worker; Then the run succeeds; the dataset has version 1 with 3 records added; the route received the 3 orders — red → green → commit
-- [ ] 2.2 running-work "The destination finds no database address": Given the route looks for the product's database address and secret key; Then the route received the 3 orders, recording that it found neither — red → green → commit
+- [x] 2.1 running-work "A run's orders reach the warehouse": Given the flow sends the dataset to the route "warehouse"; a run of the flow is waiting; When the operator starts a worker; Then the run succeeds; the dataset has version 1 with 3 records added; the route received the 3 orders — red → green → commit
+- [x] 2.2 running-work "The destination finds no database address": Given the route looks for the product's database address and secret key; Then the route received the 3 orders, recording that it found neither — red → green → commit
 
 ### Failing alone, failing the run
 
-- [ ] 2.3 running-work "The warehouse refuses the version and the run still succeeds": two routes, one refusing every block; Then the run succeeds; the delivery of version 1 to "warehouse" fails, saying why; "archive" received the 3 orders — red → green → commit
-- [ ] 2.4 running-work "An empty read fails the run": Given the source holds no orders; the dataset may not be empty; Then the run fails, saying the read returned nothing; the route received nothing — red → green → commit
+- [x] 2.3 running-work "The warehouse refuses the version and the run still succeeds": two routes, one refusing every block; Then the run succeeds; the delivery of version 1 to "warehouse" fails, saying why; "archive" received the 3 orders — red → green → commit
+- [x] 2.4 running-work "An empty read fails the run": Given the source holds no orders; the dataset may not be empty; Then the run fails, saying the read returned nothing; the route received nothing — red → green → commit
 
 ### Seeing the waiting work
 
-- [ ] 2.5 running-work "A waiting run shows as planning to do": Given a run is waiting; no worker is running; When the operator looks at the list of workers; Then it says 1 piece of planning waits, and no reading, sealing or delivering — red → green → commit
+- [x] 2.5 running-work "A waiting run shows as planning to do": Given a run is waiting; no worker is running; When the operator looks at the list of workers; Then it says 1 piece of planning waits, and no reading, sealing or delivering — red → green → commit
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
