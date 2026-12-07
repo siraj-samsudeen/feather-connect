@@ -114,7 +114,7 @@ def _parser() -> argparse.ArgumentParser:
         action="append",
         type=Path,
         default=[],
-        help="a package's folder to host (repeatable); with none, the worker beats and claims nothing",
+        help="a package's folder to host (repeatable); with none, the worker plans and seals but reads nothing",
     )
     workers = commands.add_parser("workers", help="list the workers, and the package versions no worker hosts")
     workers.add_argument("--json", action="store_true", help="answer in JSON")
