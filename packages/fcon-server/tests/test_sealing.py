@@ -440,6 +440,20 @@ def test_a_read_with_nothing_open_seals_nothing(store: Store, tenant: Context):
     assert start_read(store, tenant, orders()).seal() == []
 
 
+def test_a_seal_in_the_callers_transaction_is_rolled_back_with_it(store: Store, tenant: Context):
+    dataset = orders()
+    read = start_read(store, tenant, dataset)
+    read.add([an_order(1001)])
+
+    with pytest.raises(RuntimeError), store.transaction(tenant) as tx:
+        [result] = sealing.seal_in(tx, dataset, read.read_id)
+        assert result.number == 1
+        raise RuntimeError("the caller's next write failed")  # a seal task's lost lease, say
+
+    assert record_states(store, tenant, dataset) == []
+    assert [result.number for result in read.seal()] == [1]
+
+
 # -- a changes-only read seals as it goes (decision 6a) --------------------------------------------
 
 
