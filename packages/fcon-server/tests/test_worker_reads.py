@@ -128,8 +128,13 @@ def recorded(record_package: Callable[[str], HostedCode]) -> HostedCode:
     return record_package(DATASETS)
 
 
-def claimed_read(store: Store, tenant: Context, package: str, dataset: str = "orders") -> ClaimedTask:
-    """A run of the dataset's flow with a read of the whole dataset on version 1.0, claimed."""
+def claimed_read(
+    store: Store, tenant: Context, package: str, dataset: str = "orders", *, with_seal: bool = False
+) -> ClaimedTask:
+    """A run of the dataset's flow with a read of the whole dataset on version 1.0, claimed.
+
+    `with_seal` adds the run's seal task too, so the run stays open once its read is done.
+    """
     with store.transaction(tenant) as tx:
         flow_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}-copy"})
         dataset_id = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}"})
@@ -139,6 +144,8 @@ def claimed_read(store: Store, tenant: Context, package: str, dataset: str = "or
         assert run_id is not None
         start_run(tx, run_id)
         add_task(tx, NewTask("read", flow_id.id, "1.0", run_id=run_id, partition_id=partition.id))
+        if with_seal:
+            add_task(tx, NewTask("seal", flow_id.id, "1.0", run_id=run_id, partition_id=partition.id))
         claimed = claim(tx, default_settings())
     assert claimed is not None
     return claimed
@@ -306,10 +313,10 @@ def test_a_read_given_up_writes_nothing_when_its_host_is_killed(
 def test_a_read_of_a_slice_being_read_already_is_tried_again_later(
     store: Store, tenant: Context, recorded: HostedCode, host: Host
 ):
-    first = claimed_read(store, tenant, recorded.hosted.package)
+    first = claimed_read(store, tenant, recorded.hosted.package, with_seal=True)
     run_read(
         store, tenant, RunningTask(first, default_settings()), host, recorded
-    )  # done, its versions open until sealed
+    )  # done, its versions open until its run's seal
     second = claimed_read(store, tenant, recorded.hosted.package)
 
     run_read(store, tenant, RunningTask(second, default_settings()), host, recorded)
@@ -327,6 +334,47 @@ def test_a_read_of_a_slice_being_read_already_is_tried_again_later(
             {"id": second.id},
         )
     assert tries == Tries("queued", 0)  # waiting for the other read spends no try
+
+
+@pytest.mark.parametrize("ended", ["failed", "cancelled"], ids=["seal-failed", "run-cancelled"])
+def test_a_slice_held_by_the_read_of_an_ended_run_is_cleaned_up_and_read(  # its fixtures
+    store: Store,
+    tenant: Context,
+    recorded: HostedCode,
+    host: Host,
+    force_run: Callable[..., None],
+    caplog: pytest.LogCaptureFixture,
+    ended: str,
+):
+    first = claimed_read(store, tenant, recorded.hosted.package)
+    run_read(store, tenant, RunningTask(first, default_settings()), host, recorded)  # done, never to be sealed:
+    force_run(tenant, first.run_id, state=ended)  # its seal failed on its last try, or its run was cancelled
+    second = claimed_read(store, tenant, recorded.hosted.package)
+
+    with caplog.at_level(logging.INFO, logger="fcon.worker"):
+        run_read(store, tenant, RunningTask(second, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(Ended, _ENDED, {"id": second.id})
+        versions = tx.fetch_all(ReadVersion, _VERSIONS_OF_DATASET, {"name": f"{recorded.hosted.package}.orders"})
+    assert found == Ended("done", 3)
+    assert versions == [ReadVersion(first.id, "cleaned_up"), ReadVersion(second.id, "open")]
+    assert f"read task {first.id} of run {first.run_id}, which has ended" in caplog.text
+
+
+def test_a_slice_held_by_a_read_made_outside_a_task_is_left_to_it(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    with store.transaction(tenant) as tx:
+        dataset = tx.fetch_one(Id, _ENTRY, {"name": f"{recorded.hosted.package}.orders"})
+    assert dataset is not None
+    start_read(store, tenant, Dataset(dataset.id, "id"), [{}])  # as `fcon data read` would, under an id of its own
+    claimed = claimed_read(store, tenant, recorded.hosted.package)
+
+    run_read(store, tenant, RunningTask(claimed, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        assert tx.fetch_one(Ended, _ENDED, {"id": claimed.id}) == Ended("queued", None)
 
 
 def test_a_read_whose_host_crashes_a_third_time_fails(

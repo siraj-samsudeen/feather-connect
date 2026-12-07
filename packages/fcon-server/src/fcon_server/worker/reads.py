@@ -15,11 +15,12 @@ import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import cast
+from uuid import UUID
 
 from fcon_sdk.boundary.frames import ProtocolError
 from fcon_sdk.core.partitions import Values
 from fcon_sdk.values import Partition
-from fcon_server.data.reading import Read, clean_up_read, start_read
+from fcon_server.data.reading import Read, clean_up_in, clean_up_read, start_read
 from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.attempts import (
     LastingError,
@@ -140,6 +141,53 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read, ending: 
             fail(tx, task.claimed, LastingError(ending.reason or ""))
 
 
+@dataclass(frozen=True)
+class _Orphan:
+    """An open version's read task, and that task's run, which has ended."""
+
+    read_id: UUID
+    run_id: UUID
+
+
+# An open version kept under a read task whose run has ended: no seal will ever take it.
+_ORPHAN = """
+    SELECT version.read_id, task.run_id FROM fcon.version AS version
+    JOIN fcon.task AS task ON task.tenant_id = version.tenant_id AND task.id = version.read_id AND task.kind = 'read'
+    JOIN fcon.run AS run ON run.tenant_id = task.tenant_id AND run.id = task.run_id
+    WHERE version.tenant_id = %(tenant_id)s AND task.tenant_id = %(tenant_id)s AND run.tenant_id = %(tenant_id)s
+        AND version.id = %(version_id)s AND version.state = 'open'
+        AND run.state IN ('succeeded', 'failed', 'cancelled')
+"""
+
+
+def _cleaned_up_orphan(store: Store, context: Context, version_id: UUID) -> bool:
+    """Cleans up the read holding `version_id` when it is a read task's whose run has ended; whether it did.
+
+    Its seal failed on its last try, or its run was cancelled between its read and its seal, so
+    nothing will ever seal it. A read made outside a task (`fcon data read`) is never touched.
+    """
+    with store.transaction(context) as tx:
+        found = tx.fetch_one(_Orphan, _ORPHAN, {"version_id": version_id})
+        if found is None:
+            return False
+        clean_up_in(tx, found.read_id)
+    log.info("read task %s of run %s, which has ended, held a slice open: cleaned up", found.read_id, found.run_id)
+    return True
+
+
+def _started(store: Store, context: Context, dataset: Dataset, slices: list[Values] | None, read_id: UUID) -> Read:
+    """Starts the read under `read_id`; a slice held by the read of a run that has ended is cleaned up first.
+
+    Raises `ReadInProgressError` when another read, still to be sealed, holds a slice.
+    """
+    try:
+        return start_read(store, context, dataset, slices, read_id=read_id)
+    except ReadInProgressError as err:
+        if not _cleaned_up_orphan(store, context, err.version_id):
+            raise
+    return start_read(store, context, dataset, slices, read_id=read_id)
+
+
 def run_read(store: Store, context: Context, task: RunningTask, host: Host, code: HostedCode) -> None:
     """Runs the claimed read task with the host of its package version's `code`, in the task's tenant, and ends it.
 
@@ -160,7 +208,7 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host, code
     )  # its earlier attempt's, whose lease was lost (engine-tasks, decision 2)
     slices = [cast(Values, partition.values)] if complete else None
     try:
-        read = start_read(store, context, _dataset(partition), slices, read_id=task.claimed.id)
+        read = _started(store, context, _dataset(partition), slices, task.claimed.id)
     except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
         with store.transaction(context) as tx:
             retry(tx, task.claimed, task.settings, PassingError(str(err), spends_try=False))  # waiting is no failure
