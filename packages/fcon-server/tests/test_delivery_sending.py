@@ -6,6 +6,8 @@ records released into it; never a key the route already holds newer; and the att
 which every service checks.
 """
 
+import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -21,6 +23,7 @@ from fcon_server.delivery import order, routes, sending
 from fcon_server.delivery.order import Started
 from fcon_server.delivery.sending import BlockToSend, Change, LeaseLostError, RecordsGoneError
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.ids import new_id
 from fcon_server.store.tables import CROSS_REFERENCE, DELIVERY_BLOCK, HOLD, WAITING_RECORD
 from fcon_server.store.transaction import Store, Transaction
@@ -388,3 +391,45 @@ def test_renewing_stops_once_the_lease_is_lost(warehouse: Ledger, database_url: 
     since = warehouse.run(lambda tx: tx.now())
 
     assert sending.keep_alive(warehouse.store, warehouse.tenant, attempt, since) is False
+
+
+class TestKeptAlive:
+    """The timer that renews an attempt's lease while its block is in flight."""
+
+    def test_a_renewal_the_store_refuses_is_tried_again_on_the_next_tick(
+        self, store: Store, tenant: Context, monkeypatch: pytest.MonkeyPatch
+    ):
+        answers: list[str] = []
+
+        def refused_then_stopped(*_: object) -> bool:
+            answers.append("asked")
+            if len(answers) == 1:
+                raise StoreError("the database could not do this")
+            return False
+
+        monkeypatch.setattr(sending, "keep_alive", refused_then_stopped)
+
+        with sending.KeptAlive(store, tenant, Started(new_id(), 1, 1), every=timedelta(milliseconds=20)):
+            deadline = time.monotonic() + 5
+            while len(answers) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        assert answers == ["asked", "asked"]
+
+    def test_an_unexpected_error_stops_the_timer_saying_so(
+        self, store: Store, tenant: Context, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ):
+        answers: list[str] = []
+
+        def broken(*_: object) -> bool:
+            answers.append("asked")
+            raise RuntimeError("a bug")
+
+        monkeypatch.setattr(sending, "keep_alive", broken)
+
+        alive = sending.KeptAlive(store, tenant, Started(new_id(), 1, 1), every=timedelta(milliseconds=20))
+        with caplog.at_level(logging.WARNING, logger="fcon.delivery"), alive:
+            time.sleep(0.2)
+
+        assert answers == ["asked"]
+        assert "stopped renewing the lease of attempt 1" in caplog.text
