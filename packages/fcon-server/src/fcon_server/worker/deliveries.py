@@ -188,9 +188,11 @@ def run_deliver(  # noqa: PLR0913  # what one deliver task needs, its blocks' ti
     claimed = task.claimed
     delivery_id = _delivery_of(claimed)
     host.process.lines_logged = 0  # the host's output is capped per task, as a read's is
-    with store.transaction(context) as tx:
-        request = _request(tx, code, ledger.read(tx, delivery_id).route_id)
+    route = "(not read)"
     try:
+        with store.transaction(context) as tx:
+            request = _request(tx, code, ledger.read(tx, delivery_id).route_id)
+        route = request.route
         ended = _delivered(store, context, task, host, request, _Timing(jitter, block_time_limit_s))
     except LeaseLostError:
         raise
@@ -201,7 +203,7 @@ def run_deliver(  # noqa: PLR0913  # what one deliver task needs, its blocks' ti
     except Exception as err:  # noqa: BLE001  # an error of the hub's own: the task is left to the sweeper
         host.is_spent = True  # it may be waiting for an answer that never comes
         ended = _given_up(claimed, f"an unexpected {type(err).__name__}")
-    _log_ended(claimed, delivery_id, request.route, ended)
+    _log_ended(claimed, delivery_id, route, ended)
 
 
 def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the host is handed, its timing
@@ -219,10 +221,13 @@ def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the 
     except StateMoveError:
         return _not_startable(store, context, task, timing.jitter)
     except SnapshotError as err:  # the delivery fails too, so its route and slice do not wait behind it
-        with store.transaction(context) as tx:
-            if ledger.read(tx, _delivery_of(task.claimed)).state == "waiting":  # a retried one is failed already
-                recording.fail_unstarted(tx, _delivery_of(task.claimed), str(err))
-            fail(tx, task.claimed, LastingError(str(err)))
+        try:
+            with store.transaction(context) as tx:
+                if ledger.read(tx, _delivery_of(task.claimed)).state == "waiting":  # a retried one is failed already
+                    recording.fail_unstarted(tx, _delivery_of(task.claimed), str(err))
+                fail(tx, task.claimed, LastingError(str(err)))
+        except StateMoveError:  # the delivery moved meanwhile: its next start decides
+            return _requeued(store, context, task, timing.jitter, str(err))
         return "failed"
     if isinstance(answer, Started):
         package_log = PackageLog(task.claimed, Redactor(request.secrets.values()))
@@ -299,8 +304,11 @@ def _send(sending_: _Sending) -> str:
             error = PassingError(ATTEMPT_LEASE_LOST, spends_try=False)
             return retry(tx, sending_.claimed, sending_.task.settings, error, sending_.jitter)
     except (sending.RecordsGoneError, SnapshotError) as err:
-        with store.transaction(context) as tx:
-            return _failed(tx, sending_, "lasting", str(err), None)
+        try:
+            with store.transaction(context) as tx:
+                return _failed(tx, sending_, "lasting", str(err), None)
+        except sending.LeaseLostError, StateMoveError:  # the attempt is gone meanwhile: its next start ends it
+            return _requeued(store, context, sending_.task, sending_.jitter, str(err))
     except LeaseLostError:
         raise
     except StoreError as err:
@@ -321,6 +329,12 @@ def _after_database_error(sending_: _Sending, err: StoreError) -> str:
         except sending.LeaseLostError:
             error = PassingError(reason, spends_try=False)
             return retry(tx, sending_.claimed, sending_.task.settings, error, sending_.jitter)
+
+
+def _requeued(store: Store, context: Context, task: RunningTask, jitter: Jitter, reason: str) -> str:
+    """Queues the task again, spending no try, when its attempt's end could not be recorded."""
+    with store.transaction(context) as tx:
+        return retry(tx, task.claimed, task.settings, PassingError(reason, spends_try=False), jitter)
 
 
 def _database_failed(err: StoreError) -> str:

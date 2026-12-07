@@ -25,6 +25,8 @@ from fcon_server.data.snapshot import SnapshotError
 from fcon_server.data.versions import Dataset
 from fcon_server.delivery import order
 from fcon_server.delivery.ledger import StateMoveError
+from fcon_server.delivery.order import Started
+from fcon_server.delivery.sending import LeaseLostError as LeaseLostAttemptError
 from fcon_server.delivery.sending import RecordsGoneError
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import LeaseLostError
@@ -698,3 +700,59 @@ def test_the_hosts_output_is_counted_afresh_for_each_deliver_task(warehouse: War
     deliver(warehouse, claimed, host)
 
     assert host.process.lines_logged == 0
+
+
+def test_records_gone_once_the_attempts_lease_is_lost_only_queue_the_task(
+    warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    warehouse.seal(1)
+    claimed = warehouse.claimed()
+
+    def gone(*_: object) -> None:
+        raise RecordsGoneError("the record 1 is in version 1, which is lost")
+
+    def late(_: object, attempt: Started, *__: object, **___: object) -> None:  # its lease ran out meanwhile
+        raise LeaseLostAttemptError(attempt)
+
+    monkeypatch.setattr("fcon_server.delivery.sending.block_changes", gone)
+    monkeypatch.setattr("fcon_server.delivery.recording.fail", late)
+
+    deliver(warehouse, claimed, host)
+
+    assert (warehouse.task(claimed.id).state, warehouse.task(claimed.id).tries_spent) == ("queued", 0)
+
+
+def test_a_database_error_reading_the_route_queues_the_task(
+    warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    warehouse.seal(1)
+    claimed = warehouse.claimed()
+
+    def busy(*_: object, **__: object) -> None:
+        raise BusyError
+
+    monkeypatch.setattr("fcon_server.worker.deliveries._request", busy)
+
+    deliver(warehouse, claimed, host)
+
+    assert (warehouse.task(claimed.id).state, warehouse.task(claimed.id).tries_spent) == ("queued", 0)
+
+
+def test_an_unreadable_slice_of_a_delivery_moved_meanwhile_only_queues_the_task(
+    warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
+):
+    warehouse.seal(1)
+    claimed = warehouse.claimed()
+
+    def unreadable(*_: object) -> None:
+        raise SnapshotError("the base of commit 1 expired")
+
+    def moved(*_: object, **__: object) -> None:  # an operator moved it as the worker failed it
+        raise StateMoveError("a delivery cannot move from held to applying")
+
+    monkeypatch.setattr("fcon_server.delivery.order.start", unreadable)
+    monkeypatch.setattr("fcon_server.delivery.recording.fail_unstarted", moved)
+
+    deliver(warehouse, claimed, host)
+
+    assert (warehouse.task(claimed.id).state, warehouse.task(claimed.id).tries_spent) == ("queued", 0)
