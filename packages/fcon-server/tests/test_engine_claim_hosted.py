@@ -9,12 +9,12 @@ from dataclasses import dataclass
 from uuid import UUID
 
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.claims import claim
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
-from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
@@ -40,7 +40,9 @@ def package_of(store: Store, tenant: Context, flow_id: UUID) -> str:
 
 def add_deliver(store: Store, tenant: Context, flow_id: UUID, version: str) -> UUID:
     with store.transaction(tenant) as tx:
-        task_id = add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version=version, delivery_id=new_id()))
+        task_id = add_task(
+            tx, NewTask(kind="deliver", flow_id=flow_id, package_version=version, delivery_id=a_delivery(tx))
+        )
     assert task_id is not None
     return task_id
 

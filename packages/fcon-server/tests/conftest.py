@@ -6,13 +6,16 @@ one flow of the test's tenant.
 `record_package`: a recorder of a package of a test's own, from its code, as a worker hosts it.
 `force_task`, `force_run` and `force_worker`: set a task's, a run's or a worker's columns by hand, for the engine's tests that
 need a state no move makes yet, or a time the database's clock can't be moved to (ADR 0029).
+`warehouse`: a route of a dataset by day, and what the ledger's tests do to it (`server_kit.Ledger`).
+`new_catalog`: a maker of a dataset and its routes in a tenant's catalog, and `set_setting`, a setter of an
+operator's value of an entry's setting, for the ledger's tests.
 `api`: a client of the whole app, the environment "staging", on the session's database; `make_token`, the maker of
 API tokens, is the repo's own (the root `conftest.py`).
 """
 
 import secrets
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from uuid import UUID
 
@@ -21,6 +24,7 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.types.json import Jsonb
+from server_kit import Ledger, a_catalog
 
 from fcon_sdk import import_declarations
 from fcon_sdk.catalog import catalog_definitions
@@ -30,7 +34,7 @@ from fcon_server.catalog.recording import record
 from fcon_server.signing import SecretKeys
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
-from fcon_server.store.tables import CATALOG_ENTRY, PACKAGE_VERSION, PARTITION
+from fcon_server.store.tables import CATALOG_ENTRY, OPERATOR_SETTING, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Caller, Role
 from fcon_server.worker.heartbeats import Hosted
@@ -78,6 +82,35 @@ def new_partition(store: Store) -> Callable[[Context], UUID]:
             key = tx.insert(PARTITION, {"dataset_id": new_id(), "values": Jsonb({}), "values_key": "{}"})
         assert isinstance(key["id"], UUID)
         return key["id"]
+
+    return make
+
+
+type Routes = Mapping[str, Mapping[str, object]]
+type NewCatalog = Callable[[Context, Routes], tuple[UUID, dict[str, UUID]]]
+
+
+@pytest.fixture
+def new_catalog(store: Store) -> NewCatalog:
+    """A maker of a dataset and its routes, each route given as its name and its definition's own items."""
+    return lambda context, routes: a_catalog(store, context, routes)
+
+
+@pytest.fixture
+def warehouse(store: Store, tenant: Context) -> Ledger:
+    """The route `warehouse` of a dataset by day of the test's tenant, which upserts."""
+    dataset_id, routes = a_catalog(store, tenant, {"warehouse": {}})
+    return Ledger(store, tenant, dataset_id, routes["warehouse"])
+
+
+@pytest.fixture
+def set_setting(store: Store) -> Callable[[Context, UUID, str, str], None]:
+    """A setter of an operator's value of one setting of a catalog entry."""
+
+    def make(context: Context, entry_id: UUID, setting: str, value: str) -> None:
+        """Gives the entry the operator's value of the setting."""
+        with store.transaction(context) as tx:
+            tx.insert(OPERATOR_SETTING, {"entry_id": entry_id, "setting": setting, "value": value})
 
     return make
 

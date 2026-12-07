@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 import pytest
+from server_kit import a_delivery
 
 from fcon_server.engine.attempts import LastingError, PassingError, fail, finish, retry
 from fcon_server.engine.claims import ClaimedTask, claim
@@ -19,7 +20,6 @@ from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.engine.waits import wait, wake
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
-from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store, Transaction
 
 pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
@@ -67,7 +67,7 @@ ATTEMPTS = """
 def claimed_task(store: Store, tenant: Context, flow_id: UUID) -> ClaimedTask:
     """Adds a deliver task of the flow and claims it."""
     with store.transaction(tenant) as tx:
-        add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()))
+        add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=a_delivery(tx)))
     with store.transaction(tenant) as tx:
         claimed = claim(tx, SETTINGS)
     assert claimed is not None
@@ -186,7 +186,9 @@ def test_a_retry_records_its_attempt_as_retried_with_the_passing_error(store: St
 
 def test_a_retry_at_the_last_try_fails_the_task(store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask):
     with store.transaction(tenant) as tx:
-        task_id = add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id()))
+        task_id = add_task(
+            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=a_delivery(tx))
+        )
     assert task_id is not None
     force_task(tenant, task_id, tries_spent=SETTINGS.tries - 1)
     with store.transaction(tenant) as tx:
@@ -270,7 +272,7 @@ def test_a_wait_leaves_no_attempt(store: Store, tenant: Context, flow_id: UUID):
 def test_a_wait_names_the_task_it_waits_for(store: Store, tenant: Context, flow_id: UUID):
     with store.transaction(tenant) as tx:
         predecessor = add_task(
-            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=new_id())
+            tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=a_delivery(tx))
         )
     claimed = claimed_task(store, tenant, flow_id)
 

@@ -23,8 +23,9 @@ from fcon_server.api.environment import LONGEST_REASON, Environment
 from fcon_server.api.errors import ApiRoute, bad_request
 from fcon_server.api.status import Status, environment_status
 from fcon_server.catalog.definitions import CodeValueError, NotDefinitionsError, read_definitions
+from fcon_server.delivery import holds
 from fcon_server.store.transaction import Store
-from fcon_server.users.rights import Action, Caller, require
+from fcon_server.users.rights import Action, Caller, require, require_hold_approver
 
 PREFIX = "/api/"  # what the gate opens to the API's own check (design decision 2)
 CONTROL = re.compile("[\x00-\x1f]")  # C0 controls: Postgres refuses NUL in a text, and none belongs in a name or reason
@@ -101,6 +102,21 @@ def _project(body: dict[str, object]) -> ProjectToCheck:
     return ProjectToCheck(definitions, given)
 
 
+def _approver(request: Request, caller: Calling) -> None:
+    """A dependency refusing a caller who may not decide holds (403, audited), before the body is read."""
+    require_hold_approver(_store(request), caller)
+
+
+def _decide(
+    request: Request, caller: Caller, hold_id: UUID, body: dict[str, object], *, approve: bool
+) -> holds.Decided:
+    """Decides the hold with the body's reason, which a decision needs."""
+    reason = _with_reason(caller, body).context.reason
+    if not reason:
+        raise bad_request("a decision needs a reason", "Say why with --reason.")
+    return holds.decide(_store(request), caller, hold_id, approve=approve, reason=reason)
+
+
 def router(environment: Environment) -> APIRouter:
     """The API's routes, for the server's `environment`."""
     routes = APIRouter(prefix="/api/v1", dependencies=[Depends(api_caller)], route_class=ApiRoute)
@@ -141,6 +157,25 @@ def router(environment: Environment) -> APIRouter:
         """Requeues a failed task at the row version the body names, with its reason."""
         row_version = _row_version(body)
         return runs.retry(_store(request), _with_reason(caller, body), environment, task_id, row_version)
+
+    @routes.get("/holds")
+    def listed_holds(request: Request, caller: Calling) -> dict[str, list[holds.HoldShown]]:
+        """The tenant's holds, waiting ones first; for an approver."""
+        return {"holds": holds.list_holds(_store(request), caller)}
+
+    @routes.post("/holds/{hold_id}/approve")
+    def approve(
+        request: Request, caller: Calling, hold_id: UUID, _: Annotated[None, Depends(_approver)], body: Body
+    ) -> holds.Decided:
+        """Approves the waiting hold, with the body's reason."""
+        return _decide(request, caller, hold_id, body, approve=True)
+
+    @routes.post("/holds/{hold_id}/reject")
+    def reject(
+        request: Request, caller: Calling, hold_id: UUID, _: Annotated[None, Depends(_approver)], body: Body
+    ) -> holds.Decided:
+        """Rejects the waiting hold, with the body's reason."""
+        return _decide(request, caller, hold_id, body, approve=False)
 
     @routes.post("/check")
     def check(

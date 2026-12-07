@@ -14,13 +14,13 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from server_kit import a_delivery
 
 from fcon_server.app import create_app
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.tasks import NewTask, TaskKind, add_task
 from fcon_server.signing import SecretKeys
 from fcon_server.store.context import Context
-from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 from fcon_server.users.rights import Role
 from fcon_server.users.tenant import request_tenant
@@ -66,8 +66,8 @@ def a_run(store: Store, flow: Flow) -> UUID:
 
 
 def a_task(store: Store, flow: Flow, run_id: UUID, kind: TaskKind = "read") -> UUID:
-    delivery = new_id() if kind == "deliver" else None
     with store.transaction(DEFAULT) as tx:
+        delivery = a_delivery(tx) if kind == "deliver" else None
         task_id = add_task(tx, NewTask(kind, flow.id, "1.0", run_id=run_id, delivery_id=delivery))
     assert task_id is not None
     return task_id

@@ -133,6 +133,14 @@ class Destination(_Connector):
         """
         raise NotImplementedError
 
+    def reverse(self, ctx: Context, block: ChangeBlock) -> Outcomes:
+        """Undoes what a block of an applied delivery wrote, and answers for each change (optional).
+
+        An operator's reverse sends it the delivery's blocks again; it must be safe to repeat, as a
+        reverse cut short is sent again. A destination without it cannot be reversed.
+        """
+        raise NotImplementedError
+
 
 def implements(connector: _Connector, method: str) -> bool:
     """Whether the connector's class has its own `method`, not the base class's."""

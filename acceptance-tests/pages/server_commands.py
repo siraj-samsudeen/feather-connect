@@ -57,6 +57,7 @@ DATABASE_SETTING = "FCON_DATABASE_URL"
 TOKENS, ADD, REVOKE = "tokens", "add", "revoke"
 ROLE_FLAG = "--role"
 USER_FLAG = "--user"
+APPROVER_FLAG = "--approver"  # `fcon tokens add` and `fcon users add`: may decide holds (delivery-ledger)
 EXPIRES_FLAG = "--expires-in-days"
 STATUS, RUNS, RETRY, CHECK = "status", "runs", "retry", "check"
 ENV_FLAG = "--env"
@@ -226,17 +227,22 @@ class ServerCommands:
             )
         return out
 
-    def _user(self, name, role):
-        """The user `name` with `role`, added by `fcon users add` unless the scenario has them already."""
+    def _user(self, name, role, approver=False):
+        """The user `name` with `role` (and the approver grant, when asked), added by `fcon users add`
+        unless the scenario has them already."""
         if name not in self.users.given_passwords:
-            self.users.add_with_given_password(name, role, GIVEN_PASSWORD % name)
+            extra = [APPROVER_FLAG] if approver else []
+            self.users.add_with_given_password(name, role, GIVEN_PASSWORD % name, extra=extra)
 
-    def add_token(self, name, role, user, expires_in_days=None):
-        """`fcon tokens add <name> --user <user> --role <role>`, the user added first: the token it printed, kept."""
-        self._user(user, role)
+    def add_token(self, name, role, user, expires_in_days=None, approver=False, user_is_approver=False):
+        """`fcon tokens add <name> --user <user> --role <role> [--approver]`, the user added first (an
+        approver, when asked): the token it printed, kept."""
+        self._user(user, role, approver=user_is_approver)
         arguments = [TOKENS, ADD, name, USER_FLAG, user, ROLE_FLAG, role]
         if expires_in_days is not None:
             arguments += [EXPIRES_FLAG, str(expires_in_days)]
+        if approver:
+            arguments.append(APPROVER_FLAG)
         printed = [line for line in self._admin(arguments).splitlines() if line.startswith(TOKEN_PREFIX)]
         assert len(printed) == 1, "`fcon tokens add` printed %d tokens" % len(printed)
         self.tokens[name] = printed[0]

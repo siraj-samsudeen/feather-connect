@@ -709,3 +709,35 @@ def token_user_disabled(name: str) -> Problem:
 def no_such_token(name: str) -> Problem:
     """The problem when no token has the name."""
     return Problem(Level.ERROR, f"no token is named {name}.", ("See the tokens: fcon tokens list",))
+
+
+# -- the delivery ledger -----------------------------------------------------
+
+
+def no_such_route(name: str) -> Problem:
+    """The problem when the catalog has no route of the name."""
+    return Problem(Level.ERROR, f"no route is named {name}.", ("fcon catalog list shows the names.",))
+
+
+def route_not_in_project(name: str, folder: str) -> Problem:
+    """The problem when the project in `folder` declares no route of the name."""
+    return Problem(
+        Level.ERROR,
+        f"the project in {folder} declares no route {name}.",
+        ("Give the route's full name, <package>.<route>, and the project's folder with --project.",),
+    )
+
+
+def project_not_loaded(folder: str, reason: str) -> Problem:
+    """The problem when the project in `folder` cannot be loaded; `reason` says why."""
+    return Problem(Level.ERROR, f"the project in {folder} cannot be loaded: {reason}.", ("fcon check says more.",))
+
+
+def not_found(what: str) -> Problem:
+    """The problem when a delivery, set-aside record or cross-reference is not there; `what` names it."""
+    return Problem(Level.ERROR, f"{what}.", ("fcon data deliveries <route> lists the deliveries and their ids.",))
+
+
+def move_refused(reason: str) -> Problem:
+    """The problem when the ledger refuses an operator's move; `reason` says why."""
+    return Problem(Level.ERROR, f"{reason}.", ("fcon data deliveries <route> shows where each delivery stands.",))

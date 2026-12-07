@@ -14,8 +14,8 @@ dataset's open versions: read, not yet sealed.
 For the server commands: `ended-read` adds a run of a flow with a read task,
 claimed and ended done or failed, as a worker would (`claim`, `finish`,
 `fail`); `failed-delivery` adds a deliver task, claimed and failed with a
-lasting error (until deliveries exist, #36, a deliver task names a delivery id
-of its own); `operator-value` gives a catalog entry an operator's value of a
+lasting error, naming a starting delivery of a package of its own (a task's
+delivery must exist, #36); `operator-value` gives a catalog entry an operator's value of a
 connector's setting through the store's helper, with its audit record, as no
 command takes a connector's setting yet.
 """
@@ -25,6 +25,8 @@ import json
 import sys
 from dataclasses import dataclass
 from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
 
 from fcon_server.data.blocks import decode_records
 from fcon_server.data.partitions import ensure_partition, parse_scheme
@@ -37,7 +39,7 @@ from fcon_server.store.clock import SystemClock
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.pool import OneConnectionEach
-from fcon_server.store.tables import OPERATOR_SETTING
+from fcon_server.store.tables import CATALOG_ENTRY, DELIVERY, OPERATOR_SETTING, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store
 from fcon_server.users.tenant import DEFAULT_TENANT
 
@@ -129,12 +131,28 @@ def ended_read(store, context, asked):
     return {"run_id": str(run_id), "task_id": str(task_id)}
 
 
+def _a_delivery(tx):
+    """A delivery of its own for a deliver task to name: a package of a dataset and a route, a slice, a starting
+    delivery (a task's delivery must exist)."""
+    package = "work-%s" % new_id().hex[:8]
+    version = tx.insert(PACKAGE_VERSION, {"package": package, "version": "1.0", "checksum": "0" * 64})["id"]
+    dataset, route = (
+        tx.insert(CATALOG_ENTRY, {"kind": kind, "name": "%s.%s" % (package, kind), "package": package,
+                                  "package_version_id": version, "is_in_code": True})["id"]
+        for kind in ("dataset", "route")
+    )  # fmt: skip
+    partition = tx.insert(PARTITION, {"dataset_id": dataset, "values": Jsonb({}), "values_key": "{}"})["id"]
+    return tx.insert(DELIVERY, {"route_id": route, "dataset_id": dataset, "partition_id": partition,
+                                "commit_number": 1, "kind": "starting", "content": "state",
+                                "state": "waiting"})["id"]  # fmt: skip
+
+
 def failed_delivery(store, context, asked):
-    """A deliver task of the flow, its delivery an id of its own, claimed and failed saying `error`."""
+    """A deliver task of the flow, its delivery one of its own, claimed and failed saying `error`."""
     with store.transaction(context) as tx:
         flow_id = _named_id(tx, asked["flow"])
         task_id = add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version=asked["version"],
-                                       delivery_id=new_id()))  # fmt: skip
+                                       delivery_id=_a_delivery(tx)))  # fmt: skip
     _claim_and_end(store, context, task_id, "deliver", asked["error"])
     return {"task_id": str(task_id)}
 

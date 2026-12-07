@@ -12,6 +12,8 @@ from pages.choose_password_page import ChoosePasswordPage
 from pages.container_host import ContainerHost
 from pages.data_commands import DataCommands
 from pages.database_commands import DatabaseCommands
+from pages.delivery_commands import DeliveryCommands
+from pages.delivery_project import DeliveryProject
 from pages.first_admin import FirstAdministrator
 from pages.flow_code import FlowCode
 from pages.flow_tests import FlowTests
@@ -43,6 +45,7 @@ SCREEN_FEATURES = (
     "Stored data",
     "Running Work",
     "Server Commands",
+    "Deliveries",
 )
 
 
@@ -98,6 +101,9 @@ def before_scenario(context, scenario):
     context.server_log = ServerLog(context.world)
     context.workers = Workers(context.world, context.catalog)
     context.server_commands = ServerCommands(context.world, context.catalog, context.project_commands, context.user_commands)
+    context.delivery_project = DeliveryProject(context.world, context.catalog)
+    context.deliveries = DeliveryCommands(context.world, context.delivery_project, context.data_commands,
+                                          context.server_commands)  # fmt: skip
     context.container_host = ContainerHost(context.world)
     context.standard_setup = StandardSetup(context.world, context.container_host)
     if scenario.feature.name in SCREEN_FEATURES:
@@ -123,6 +129,9 @@ def after_scenario(context, scenario):
     server_commands = getattr(context, "server_commands", None)
     if server_commands is not None:
         server_commands.close()  # the scenario's listener and scratch folder
+    delivery_project = getattr(context, "delivery_project", None)
+    if delivery_project is not None:
+        delivery_project.close()  # the scenario's project and its warehouse's folder
     project_commands = getattr(context, "project_commands", None)
     if project_commands is not None:
         project_commands.close()  # the scenario's project folder

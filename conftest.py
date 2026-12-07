@@ -195,8 +195,10 @@ type AddApiUser = Callable[..., uuid.UUID]
 def add_api_user(store: Store) -> AddApiUser:
     """An adder of active developers, straight through the store: no password is typed or checked."""
 
-    def add(context: Context, name: str, *, may_see_personal_data: bool = True) -> uuid.UUID:
-        """Adds the developer `name` to the context's tenant, and gives their id."""
+    def add(
+        context: Context, name: str, *, may_see_personal_data: bool = True, may_decide_holds: bool = False
+    ) -> uuid.UUID:
+        """Adds the developer `name` to the context's tenant, an approver of holds or not, and gives their id."""
         with store.transaction(context) as tx:
             key = tx.insert(
                 USER,
@@ -207,6 +209,7 @@ def add_api_user(store: Store) -> AddApiUser:
                     "is_personal_data_reader": may_see_personal_data,
                     "password_hash": "never used",
                     "must_choose_password": True,
+                    "is_hold_approver": may_decide_holds,
                 },
             )
         return uuid.UUID(str(key["id"]))
@@ -219,11 +222,17 @@ def make_token(store: Store, add_api_user: AddApiUser) -> Callable[..., str]:
     """A maker of API tokens of the tenant the API's requests work in, each for a user of its own."""
     administrator = Caller(Context(request_tenant(), "system:fcon-tokens", "test-tokens"), Role.ADMINISTRATOR)
 
-    def make(role: Role, *, name: str | None = None, may_see_personal_data: bool = False) -> str:
-        """Makes a token with `role`, named `name` or a name of its own, and gives the token."""
+    def make(
+        role: Role, *, name: str | None = None, may_see_personal_data: bool = False, may_decide_holds: bool = False
+    ) -> str:
+        """Makes a token with `role`, named `name` or a name of its own, approver of holds or not; gives the token."""
         user = f"bot-{secrets.token_hex(4)}"
-        add_api_user(administrator.context, user, may_see_personal_data=may_see_personal_data)
-        new = NewToken(name or f"test-{secrets.token_hex(4)}", user, role, may_see_personal_data)
+        add_api_user(
+            administrator.context, user, may_see_personal_data=may_see_personal_data, may_decide_holds=may_decide_holds
+        )
+        new = NewToken(
+            name or f"test-{secrets.token_hex(4)}", user, role, may_see_personal_data, may_decide_holds=may_decide_holds
+        )
         return make_api_token(store, administrator, new).token
 
     return make

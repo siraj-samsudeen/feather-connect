@@ -347,3 +347,18 @@ def test_the_days_are_counted_in_utc_whatever_the_clocks_zone(empty_database_url
     upgrade(empty_database_url, FixedClock(late_on_the_31st_west_of_utc), directory=folder)
 
     assert query(empty_database_url, RECORD_DAYS)[0] == ("record_block_20261101",)
+
+
+ANSWER_DAYS = """
+    SELECT child.relname::text FROM pg_inherits
+    JOIN pg_class child ON child.oid = pg_inherits.inhrelid
+    WHERE pg_inherits.inhparent = 'fcon.delivery_answer'::regclass ORDER BY 1
+"""
+
+
+def test_an_upgrade_makes_the_delivery_answer_days_beside_the_record_blocks(empty_database_url: str, folder: Path):
+    upgrade(empty_database_url, FixedClock(NOW), directory=folder)
+
+    days = [name for (name,) in query(empty_database_url, ANSWER_DAYS)]
+
+    assert (len(days), days[0], days[-1]) == (91, "delivery_answer_20261121", "delivery_answer_20270219")

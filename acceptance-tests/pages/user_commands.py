@@ -71,13 +71,14 @@ class UserCommands:
 
     # -- the commands ----------------------------------------------------
 
-    def add(self, name, password, administrator=False, role=None):
-        """`fcon users add <name> [--admin] [--role R]`, the password typed on stdin."""
+    def add(self, name, password, administrator=False, role=None, extra=()):
+        """`fcon users add <name> [--admin] [--role R] [extra flags]`, the password typed on stdin."""
         arguments = [ADD, name]
         if administrator:
             arguments.append(ADMIN_FLAG)
         if role is not None:
             arguments += [ROLE_FLAG, role]
+        arguments += list(extra)
         result = self._run(arguments, typed=password + "\n")
         if result.ended_well():
             self.passwords[name] = password
@@ -91,13 +92,13 @@ class UserCommands:
             raise AssertionError("could not add the administrator %r; %r" % (name, result))
         return result
 
-    def add_with_given_password(self, name, role, password):
+    def add_with_given_password(self, name, role, password, extra=()):
         """As setup: a user of that role whose password, given from the command
         line, works once (another administrator is added first when there are
         no users); an AssertionError saying what the command answered."""
         if run_database.user_count(self.world.product_database_url()) == 0:
             self.add_administrator(SETUP_ADMIN["name"], SETUP_ADMIN["password"])
-        result = self.add(name, password, role=role)
+        result = self.add(name, password, role=role, extra=extra)
         if not result.ended_well():
             raise AssertionError("could not add the %s %r; %r" % (role, name, result))
         if WORKS_ONCE not in result.output:

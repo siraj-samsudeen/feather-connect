@@ -429,3 +429,14 @@ def test_a_name_nobody_has_is_a_problem(capsys: pytest.CaptureFixture[str], argv
         "",
         "error: no user is named nobody.\n  See who there is: fcon users list\n",
     )
+
+
+@pytest.mark.database
+def test_a_user_added_as_an_approver_may_decide_holds(
+    database: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    users_add(monkeypatch, capsys, "first")
+
+    users_add(monkeypatch, capsys, "olga", "--role", "operator", "--approver")
+
+    assert [user["is_hold_approver"] for user in users(database)] == [False, True]

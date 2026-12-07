@@ -168,20 +168,20 @@ The change that closes an issue updates the Issues and Status of its requirement
 
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
-| R3.1 | One dataset is delivered to any number of routes. Each route moves on, fails and recovers on its own. | M1 | #36, #82 | Planned |
+| R3.1 | One dataset is delivered to any number of routes. Each route moves on, fails and recovers on its own. | M1 | #36, #82 | Partial: deliveries per route, each on its own (#36); delivering on workers is #82 |
 | R3.2 | Change is found by a change stamp with a look-back; by comparing a whole slice with the previous one, which also finds rows deleted for good; by reloading the slice; or by events pushed in. A custom strategy can be written in code. | M1 | #35, #50, #37, #58, #82 | Partial: comparison and change stamps built; pushed events and running it end to end missing |
 | R3.3 | A dataset read by change stamp can also be compared in full on a schedule, to catch what the stamp missed. | M1 | #44, #82 | Planned |
 | R3.4 | Partitions name business slices with an explicit time zone. They are the unit of planning, reading again, checking and backfilling. | M1 | #35, #50, #82 | Partial: declared and stored; planning on workers is #82 |
 | R3.5 | Each read produces a version that is never changed afterwards. Versions are kept for a set time. | M1 | #35, #37 | Partial: versions kept unchanged; no keeping time |
-| R3.6 | Reading never waits for a destination. What was read is stored durably first, so a destination being down can't lose a read. | M1 | #35, #82, #36 | Partial: versions stored; sealing on workers and delivery missing |
-| R3.7 | A route applies the versions of a partition in order. Pushed datasets keep the order per key. Optionally a newer whole document replaces an older one that failed. | M1 | #36, #37 | Planned |
-| R3.8 | A record that hasn't changed since it was last seen is not delivered again. | M1 | #35, #36 | Partial: unchanged records left out when stored; no delivery yet |
+| R3.6 | Reading never waits for a destination. What was read is stored durably first, so a destination being down can't lose a read. | M1 | #35, #82, #36 | Partial: versions stored and delivered from storage (#36); sealing and delivering on workers missing (#82) |
+| R3.7 | A route applies the versions of a partition in order. Pushed datasets keep the order per key. Optionally a newer whole document replaces an older one that failed. | M1 | #36, #37 | Partial: versions applied in order per route and slice, superseding (#36); per-key order of pushed datasets is #37 |
+| R3.8 | A record that hasn't changed since it was last seen is not delivered again. | M1 | #35, #36 | Done |
 | R3.9 | A complete read that returns nothing fails unless the dataset allows an empty slice, so an empty answer can't wipe a destination. | M1 | #35 | Done |
-| R3.10 | A record that moves from one slice to another is an update. It leaves no stale copy and is not deleted and re-created. | M1 | #35, #36 | Partial: stored as an update; destinations are #36 |
-| R3.11 | Any version still kept can be replayed to a route. Replaying an older version while a newer one exists is refused, naming the newer one. A route added to a live flow first receives the latest state of each slice, then follows live. | M1 | #36 | Planned |
-| R3.12 | A route writes by updating by key, by appending with history, by replacing a whole slice at once, or as a business operation (R6.6). | M1 | #50, #36, #82 | Partial: declared and run in memory; no real delivery |
+| R3.10 | A record that moves from one slice to another is an update. It leaves no stale copy and is not deleted and re-created. | M1 | #35, #36 | Done |
+| R3.11 | Any version still kept can be replayed to a route. Replaying an older version while a newer one exists is refused, naming the newer one. A route added to a live flow first receives the latest state of each slice, then follows live. | M1 | #36 | Done |
+| R3.12 | A route writes by updating by key, by appending with history, by replacing a whole slice at once, or as a business operation (R6.6). | M1 | #50, #36, #82 | Partial: written through `fcon data deliver` (#36); delivering on workers is #82 |
 | R3.13 | Readiness is tracked per dataset and per group of datasets. It can start a flow or make it wait, once per period, and never holds up routes that didn't ask. Data arriving after a period closed is run again, warned about or ignored, as the flow says. | M1 | #37, #44 | Planned |
-| R3.14 | When a dataset's shape changes, added fields pass; dropped fields and changed types wait for a person. The rule can be stricter or looser per dataset or route. | M1 | #36 | Planned |
+| R3.14 | When a dataset's shape changes, added fields pass; dropped fields and changed types wait for a person. The rule can be stricter or looser per dataset or route. | M1 | #37 | Planned: moved from #36 (owner, 6-Dec-2026); #36 leaves room for its hold |
 | R3.15 | Changes committed to a database are followed as events. M1's event model is designed to take them (D-04). | M2 | — | None |
 | R3.16 | Very large reads and long archives can be spooled to object storage instead of the database. | M2 | — | None |
 | R3.17 | A sink that accepts work and confirms each record later is supported; records it turns down then are set aside like any other. | M2 | — | None |
@@ -192,8 +192,8 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R3.22 | When one read holds two copies of a record, the last one counts. | M1 | #35 | Done |
 | R3.23 | Another system can ask for a dataset's data on demand, read-only: the latest record by its key, and the records changed since a point it got earlier, so it can catch up from where it left off. Each answer says which version and time it comes from. The same rights, tenant checks, masking of personal data, rate limits and audit apply as everywhere else. Each such caller is a route of its own whose destination collects the data: the ledger knows what it has collected, data it hasn't collected yet is kept for it, and the dashboard shows when it falls behind. A caller that falls behind past the keeping time is told so and starts again from the current state. Its token sees only the datasets it is given. | M2 | — | None |
 | R3.24 | The hub can stand between two systems as a middleman. A flow package declares an endpoint: what it accepts, what it answers, and the code that calls the other system and transforms the answer, so the caller never needs to know that system. The caller waits for the answer within a set time limit, or gets a clear failure. A write through an endpoint takes the caller's idempotency key, so a retry takes effect once. An endpoint may answer from a dataset's stored copy instead of calling the other system. It uses the same connectors, call budgets, rights, tenant checks, masking and audit as everything else. Writes that must never be lost are better sent as webhooks, which are stored at once and delivered reliably. | M3 | — | None |
-| R3.25 | The hub keeps, for each route, the id a destination gave each record, against the record's key, so a later change updates that same record there instead of creating another. Ids come from the destination's answers. They can be looked up and corrected by an operator, and are kept while the dataset exists. | M1 | #36 | Planned |
-| R3.26 | A route can wait until a related record has reached the same destination: an order's lines after the order, a customer before their orders. The route names the related dataset and the key that links them; a record whose parent hasn't arrived waits, visibly, and goes once it has. Routes that don't ask are never held up. | M1 | #36 | Planned |
+| R3.25 | The hub keeps, for each route, the id a destination gave each record, against the record's key, so a later change updates that same record there instead of creating another. Ids come from the destination's answers. They can be looked up and corrected by an operator, and are kept while the dataset exists. | M1 | #36 | Done |
+| R3.26 | A route can wait until a related record has reached the same destination: an order's lines after the order, a customer before their orders. The route names the related dataset and the key that links them; a record whose parent hasn't arrived waits, visibly, and goes once it has. Routes that don't ask are never held up. | M1 | #36 | Done |
 | R3.27 | Documents and other large files attached to records, such as invoices' PDFs, pass through the hub, kept in object storage (R3.16). | M3 | — | None |
 | R3.28 | A dataset can subscribe to an event bus or a change stream (a business application's events, a message broker, a database's change log): it holds the connection, takes events in order, and resumes from its replay position after a restart. When the bus no longer holds the events since that position, the gap is reported and the scheduled full comparison (R3.3) catches up. | M2 | — | None |
 | R3.29 | Another system can subscribe itself to the hub's events (a record delivered, a record changed in a dataset), naming where to send them and which datasets and kinds of event; each subscription is a route of its own, with the same guarantees, keeping times and history, and its token sees only the datasets it is given. | M3 | — | None |
@@ -210,7 +210,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R4.2 | A batch can be transformed with a SQL query. | M1.1 | #56 | Planned |
 | R4.3 | A transform can look up another dataset's latest state. One delivery uses one state of it throughout, and records which. | M1 | #53, #55 | Partial: lookups cross the host boundary; pinning and recording missing |
 | R4.4 | A dataset can be a query over other datasets, recomputed on a schedule, so a change that takes effect on a date is delivered on that date. | M1 | #55 | Planned |
-| R4.5 | Records are checked against a declared shape. Invalid ones are set aside with the reason while the rest go on; a flow can ask for the whole version to fail instead. | M1 | #50, #53, #36 | Partial: shape checked; set-aside records not stored yet |
+| R4.5 | Records are checked against a declared shape. Invalid ones are set aside with the reason while the rest go on; a flow can ask for the whole version to fail instead. | M1 | #50, #53, #36 | Partial: refused records set aside per route (#36); failing a whole version on an invalid record missing |
 | R4.6 | A dataset that is a query over others can itself be partitioned. | M3 | — | None |
 | R4.7 | A query can read only the batch and the datasets it names, never files or web addresses. | M1.1 | #56 | Planned |
 
@@ -222,7 +222,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R5.2 | A flow starts when a webhook arrives. | M1 | #58, #37 | Planned |
 | R5.3 | A flow starts when the data it needs is ready (R3.13). | M1 | #37, #44 | Planned |
 | R5.4 | A backfill over a range of partitions is previewed before it runs, and runs within limits on parallel work and call budgets. | M1.1 | — | None |
-| R5.5 | A flow or a single route can be paused and resumed. | M1 | #44, #36 | Planned |
+| R5.5 | A flow or a single route can be paused and resumed. | M1 | #44, #36 | Partial: a route paused and switched off (#36); pausing a flow is #44 |
 | R5.6 | A connection can declare the hours it may be read or written. Work outside them waits, visibly, and runs when the hours open. | M1 | #44 | Planned |
 | R5.7 | A flow starts on database change events (R3.15). | M2 | — | None |
 | R5.8 | When a flow is due while its last run is still going, it queues, skips or cancels the earlier run, as the flow says. | M1 | #43, #44 | Partial: a run can wait for the earlier one; no scheduler |
@@ -238,15 +238,15 @@ The change that closes an issue updates the Issues and Status of its requirement
 |---|---|---|---|---|
 | R6.1 | Killing any process loses no work that was acknowledged. | M1 | #43, #82, #47 | Partial: leases and reclaim built; seal, deliver and fault tests missing |
 | R6.2 | Failed calls are retried with growing, randomised waits that honour what the other system asks for. Steps have time limits. | M1 | #43, #45, #82 | Partial: reads only; seal and deliver in #82 |
-| R6.3 | Each version takes effect on each route once, even if a process dies between writing and recording it. | M1 | #36, #82 | Planned |
-| R6.4 | Nothing fails silently. Every scheduled start and every delivery is recorded, skipped ones too, with the reason. | M1 | #43, #44, #36 | Partial: runs and tasks recorded; skipped starts and deliveries missing |
+| R6.3 | Each version takes effect on each route once, even if a process dies between writing and recording it. | M1 | #36, #82 | Partial: blocks recorded once with idempotency keys (#36); on workers #82 |
+| R6.4 | Nothing fails silently. Every scheduled start and every delivery is recorded, skipped ones too, with the reason. | M1 | #43, #44, #36 | Partial: runs, tasks and every delivery recorded, skipped ones with the reason; skipped starts missing |
 | R6.5 | Call budgets are named and shared across flows and routes, with several windows at once (per second up to per day) and a share reserved for high-priority work. Reaching a limit is a visible wait, not a failure. | M1.1 | #46 | Planned |
-| R6.6 | A route that performs business operations must be safe to repeat and able to reverse what it did. An operator can reverse a delivery. | M1 | #36 | Planned |
-| R6.7 | A route can require approval always, per environment, or per record. Records that need it wait; the rest go on. | M1 | #36 | Planned |
-| R6.8 | By default one writer works on a route's partition at a time; parallel work is configurable. | M1 | #43, #36 | Partial: one open task per delivery; no deliveries yet |
-| R6.9 | After a database restore, versions whose stored data is gone are marked lost, not silently skipped. | M1 | #35, #36 | Partial: versions can be marked lost; delivery side missing |
-| R6.10 | A problem with one record sets that record aside. A problem with a whole version (a refused sign-in, a missing destination) fails or holds that delivery, which stops only its own partition on its own route. | M1 | #36, #82 | Planned |
-| R6.11 | A business operation interrupted part-way resumes without repeating the part already done. | M1 | #36 | Planned |
+| R6.6 | A route that performs business operations must be safe to repeat and able to reverse what it did. An operator can reverse a delivery. | M1 | #36 | Done |
+| R6.7 | A route can require approval always, per environment, or per record. Records that need it wait; the rest go on. | M1 | #36, #92 | Partial: approval always (#36), per environment by setting it in each environment; per record holds the whole delivery until #92 |
+| R6.8 | By default one writer works on a route's partition at a time; parallel work is configurable. | M1 | #43, #36 | Partial: one writer per route and slice (#36); parallel work not configurable yet |
+| R6.9 | After a database restore, versions whose stored data is gone are marked lost, not silently skipped. | M1 | #35, #36 | Done |
+| R6.10 | A problem with one record sets that record aside. A problem with a whole version (a refused sign-in, a missing destination) fails or holds that delivery, which stops only its own partition on its own route. | M1 | #36, #82 | Partial: records set aside, deliveries failed or held per slice and route (#36); on workers #82 |
+| R6.11 | A business operation interrupted part-way resumes without repeating the part already done. | M1 | #36 | Done |
 | R6.12 | A read that could never fit within its budget fails at once, naming the budget, instead of waiting for ever. | M1.1 | #46 | Planned |
 | R6.13 | One flow failing never stops other flows from starting. | M1 | #43, #45 | Done |
 
@@ -258,8 +258,8 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R7.2 | A list of flows and a page per flow: a picture from sources through routes to destinations, the settings in force and where each came from, and the code version. | M1.1 | — | None |
 | R7.3 | A grid shows every dataset, partition and route over time, and opens into detail. | M1.1 | — | None |
 | R7.4 | Runs and their tasks: timeline, inputs, logs, attempts, and the records each task read or wrote. A planning task that succeeded at its first try is shown as one line; one that failed or was retried keeps its row, with why. | M1 | #86 | Planned |
-| R7.5 | The delivery ledger, and failures grouped by error. | M1 | #36 | Planned: ledger data only; no page issue |
-| R7.6 | One record followed by its business key across versions and routes; two versions compared; sample values masked. | M1 | #35, #36 | Partial: follow a record by key on the command line; no page, comparison or masking |
+| R7.5 | The delivery ledger, and failures grouped by error. | M1 | #36 | Partial: ledger data and `fcon data deliveries` (#36); no page issue |
+| R7.6 | One record followed by its business key across versions and routes; two versions compared; sample values masked. | M1 | #35, #36 | Partial: follow a record by key across versions and routes on the command line (#35, #36); no page, comparison or masking |
 | R7.7 | Pages for records set aside, holds, budgets, readiness, connections, secrets (never shown once set), packages and registries, users, and search. | M1.1 | — | None |
 | R7.8 | The audit log, filtered by who, what and which item. | M1 | #12 | Partial: audit log written; no page to read or filter it |
 | R7.9 | Every view has an address that can be shared; filters are part of it. | M1.1 | — | None |
@@ -270,21 +270,21 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R7.14 | The workers connected, the code version each runs, and when each was last heard from. | M1 | #45 | Partial: `fcon workers` lists them; no dashboard page |
 | R7.15 | A task's log and the dashboard's charts come from the product's own stored data; no separate logging or metrics system is needed. | M1 | #86 | Planned |
 | R7.16 | A partition is shown in business words ("Shop 12 · 18 Oct"), not as a key string. | M1 | #35 | Partial: business names built; no page shows them |
-| R7.17 | A run that delivered nothing says why: nothing had changed, or the flow was paused, or it was waiting. | M1 | #44, #36 | Planned: records only; no page issue |
+| R7.17 | A run that delivered nothing says why: nothing had changed, or the flow was paused, or it was waiting. | M1 | #44, #36 | Partial: delivery reasons recorded (#36); a run's reason and its page missing |
 | R7.18 | Every page shows which environment it is, who is signed in with which role, and whether the server, the database and the workers are well, with the product's version. | M1 | #4, #12, #16 | Partial: environment, user and role shown; no health or version |
-| R7.19 | A delivery shows each attempt, and what the destination answered for each record, with secrets removed. | M1 | #36 | Planned: data only; no page issue |
+| R7.19 | A delivery shows each attempt, and what the destination answered for each record, with secrets removed. | M1 | #36 | Partial: attempts and answers per record kept with secrets removed, shown by `fcon data follow` (#36); no page issue |
 | R7.20 | A flow found running on two versions of the code at once is flagged. | M1.1 | — | None |
 | R7.21 | A run's whole log on one page: every task's lines in the order they were written, each naming its task, partition and route and linking to that task's own log. It can be narrowed to warnings and errors, and is paged. | M1 | #86 | Planned |
 | R7.22 | Pages that work on a narrow screen, such as a phone's. Operators use the dashboard on laptops and desktops, so it is built for those first (owner, 21-Nov-2026). | M3 | — | None |
-| R7.23 | Record counts for each flow, dataset and route over a chosen period (today, the last 24 hours, a given day): records received, of which new, changed, deleted and unchanged (not sent again); and per route, delivered, already current at the destination, set aside, waiting for approval or a parent, and failed. The overview shows the totals and the flow page splits them by route, from the product's own records. | M1 | #35, #36 | Partial: read counts stored; no delivery counts or overview |
+| R7.23 | Record counts for each flow, dataset and route over a chosen period (today, the last 24 hours, a given day): records received, of which new, changed, deleted and unchanged (not sent again); and per route, delivered, already current at the destination, set aside, waiting for approval or a parent, and failed. The overview shows the totals and the flow page splits them by route, from the product's own records. | M1 | #35, #36 | Partial: read counts and per-delivery outcome counts stored (#35, #36); no counts over a period or overview |
 
 ### Area 8 — Dashboard: acting
 
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
 | R8.1 | Run now, read partitions again, backfill, cancel. | M1 | #87 | Planned |
-| R8.2 | Retry, skip, set aside and replay deliveries, one or many, with a preview of the effect first. | M1 | #43, #57, #36 | Partial: `fcon retry` retries a failed delivery task (#57); no skip, set aside, replay, preview or page |
-| R8.3 | Approve or reject a hold, with a reason. | M1 | #36 | Planned: no approval page or command issue |
+| R8.2 | Retry, skip, set aside and replay deliveries, one or many, with a preview of the effect first. | M1 | #43, #57, #36 | Partial: retry, skip, supersede and replay a delivery on the command line (#57, #36); no preview, many at once or page |
+| R8.3 | Approve or reject a hold, with a reason. | M1 | #36 | Partial: `fcon holds approve` and `reject` with a reason (#36); no page |
 | R8.4 | Close a partition by hand, and start a readiness-triggered flow now. | M1 | #37 | Planned: no page issue |
 | R8.5 | Test a connection. View and edit a connection's settings; replace or remove a secret. Every change is audited with the old and new value, secrets excepted. | M1 | #87 | Planned |
 | R8.6 | Everything the dashboard can do, the API and the command line can do, under the same rights and the same audit. | M1 | #16, #57 | Partial: one rights check; the API and command line with tokens for status, runs, retry and check (#57); other actions not yet |
@@ -293,7 +293,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R8.9 | The API is described in a standard, machine-readable form. A repeated call with the same key takes effect once. Errors come in one standard shape, and long lists are paged. | M1 | #57 | Partial: one error shape (#57); no machine-readable description, repeat keys or paging |
 | R8.10 | Every result of an action links to its audit record. | M1.1 | — | None |
 | R8.11 | A slice can be checked against its source: read again and compared with the last read, changing nothing. | M1.1 | — | None |
-| R8.12 | A record or an incoming event set aside can be sent again once its cause is fixed, or dismissed with a reason. | M1 | #36 | Planned |
+| R8.12 | A record or an incoming event set aside can be sent again once its cause is fixed, or dismissed with a reason. | M1 | #36 | Partial: set-aside records sent again or dismissed (#36); incoming events missing |
 | R8.13 | Flows can be run, paused and resumed, and runs cancelled, several at a time, up to a hundred. | M1.1 | — | None |
 
 ### Area 9 — Environments
@@ -311,7 +311,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | ID | Requirement | M | Issues | Status |
 |---|---|---|---|---|
 | R10.1 | Local users and API tokens. An administrator adds users, resets passwords, disables leavers, and makes, lists and revokes tokens. A password set by an administrator works for one sign-in; each user then chooses their own. | M1 | #16, #57 | Done |
-| R10.2 | Roles: viewer, operator, developer and administrator, plus two grants: deciding holds, and seeing personal data unmasked. | M1 | #16, #57, #36, #83 | Partial: roles built; the two grants are stored but unused |
+| R10.2 | Roles: viewer, operator, developer and administrator, plus two grants: deciding holds, and seeing personal data unmasked. | M1 | #16, #57, #36, #83 | Partial: roles built; the hold-deciding grant used (#36); the unmasking grant unused |
 | R10.3 | Secrets are referenced, never shown. They come from environment variables, files, or the database, encrypted with a key kept outside it. They are never logged or sent to a browser. | M1 | #50, #53 | Partial: secrets never shown or logged; no file or encrypted database source |
 | R10.4 | Every action by a person, an agent or the system leaves a record that can't be changed, and so does every action that was refused. | M1 | #12, #16, #34 | Done |
 | R10.5 | Fields marked as personal data are masked on the dashboard, the API and the command line. Unmasking needs the grant and is recorded. | M1.1 | #83 | Planned: query masking only; no dashboard or API issue |
@@ -319,7 +319,7 @@ The change that closes an issue updates the Issues and Status of its requirement
 | R10.7 | The dashboard uses a secure session, a token on every form against forged requests, and a policy that refuses inline scripts. | M1 | #4, #16 | Done |
 | R10.8 | Sign-in through an organisation's identity provider. | M2 | — | None |
 | R10.9 | Secrets can be read from secret-management services. | M2 | — | None |
-| R10.10 | Error text from other systems is cleaned of secrets before it is stored or shown. | M1 | #12, #53, #36 | Partial: package errors cleaned; delivery answers missing |
+| R10.10 | Error text from other systems is cleaned of secrets before it is stored or shown. | M1 | #12, #53, #36 | Partial: package errors and delivery answers cleaned (#36) |
 | R10.11 | Tokens can expire, and each is limited to a role. | M1 | #57 | Done |
 | R10.12 | Repeated failed sign-ins are slowed, by user and by address. Signing out, or a new password, ends every session of that user. | M1 | #16 | Done |
 | R10.13 | There is always an administrator: the last one cannot lose the role. A token never acts above its user: when a user is demoted, disabled or removed, their tokens follow at once. | M1 | #16, #57 | Done: users are only disabled, never removed |
