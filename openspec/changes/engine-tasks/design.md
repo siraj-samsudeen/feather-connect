@@ -34,7 +34,7 @@ flowchart LR
 succeeded or failed without a person; a delivery's state and its task's move in one transaction;
 `fcon workers` counts waiting work per kind.
 
-**Non-Goals:** planning sliced datasets (question 1 on #82); the scheduler (#44); events and a
+**Non-Goals:** planning sliced datasets (#94, the owner's answer A on #82); the scheduler (#44); events and a
 seal task taking the dataset's newest version (#37); budgets (#46); fault tests (#47).
 
 ## Decisions
@@ -67,8 +67,9 @@ version, get its one slice (`{}`, "All"), add a read task and a seal task of tha
 the plan done. A `Full()` dataset's read is complete, a `Cursor()` one reads changes from its
 position, an event-fed dataset plans no read (its seals come with events, #37). A dataset split
 into slices fails the plan with a lasting error, "planning a dataset split into slices is not
-built yet": the run fails, saying so. That is answer A of question 1, asked on #82; B extends the
-plan without undoing this.
+built yet (issue 94)": the run fails, saying so. The owner's answer A to question 1 on #82
+(7-Dec-2026); planning slices is #94 (slices from a table in the package, each with its own
+connection and schedule, and a route that fans out over the table).
 
 ### 4. The seal and its task's end commit together
 
@@ -193,4 +194,4 @@ tasks once they move.
 
 ## Open Questions
 
-- Question 1 on #82 (sliced datasets), A built until the owner answers.
+None. Question 1 (sliced datasets) was answered A by the owner, 7-Dec-2026; the rest is #94.

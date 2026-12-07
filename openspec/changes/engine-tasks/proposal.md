@@ -18,8 +18,8 @@ sees the waiting work of each kind with `fcon workers`.
 
 - **Plan task**: a worker claims it, starts its run, and adds the run's read and seal tasks, in
   one transaction. In this change a run reads a dataset that is not split into slices, whole; a
-  run of a sliced dataset fails at planning, saying so (question 1 on #82, answer A until the
-  owner says otherwise). An event-fed dataset's run plans no read.
+  run of a sliced dataset fails at planning, saying so (the owner's answer A to question 1 on #82,
+  7-Dec-2026; planning slices is #94). An event-fed dataset's run plans no read.
 - **Read task**: unchanged, except that its read is kept under the task's id, so its seal task
   finds it, and an attempt cleans up what its own earlier, lost attempt left open.
 - **Seal task**: once the run's reads have ended (#43's barrier), a worker seals the done reads
@@ -75,6 +75,6 @@ None.
   kind), `docs/requirements.md` § 7 (convention 18).
 - Undoing it: no data change; a worker of the previous version claims only reads, and leaves
   plan, seal and deliver tasks queued.
-- Not in this change: planning sliced datasets (question 1), the scheduler that queues runs
+- Not in this change: planning sliced datasets (#94), the scheduler that queues runs
   (#44), a seal task taking the dataset's newest package version (events, #37), budgets (#46),
   fault tests (#47).
