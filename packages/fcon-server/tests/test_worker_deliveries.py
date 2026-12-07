@@ -30,6 +30,7 @@ from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.settings import default_settings
 from fcon_server.store.context import Context
+from fcon_server.store.errors import BusyError
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
 from fcon_server.worker.deliveries import ATTEMPT_LEASE_LOST, run_deliver
@@ -608,3 +609,62 @@ def test_an_error_of_the_hubs_own_leaves_the_task_to_the_sweeper(
 
     assert (warehouse.task(claimed.id).state, host.is_spent) == ("claimed", True)
     assert f"task {claimed.id}: given up, an unexpected RuntimeError" in caplog.text
+
+
+class TestADatabaseError:
+    def test_while_recording_a_block_ends_the_attempt_and_queues_the_task_spending_no_try(
+        self, warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
+    ):
+        delivery_id = warehouse.seal(1)
+        claimed = warehouse.claimed()
+
+        def busy(*_: object, **__: object) -> None:
+            raise BusyError
+
+        monkeypatch.setattr("fcon_server.delivery.recording.block_done", busy)
+
+        deliver(warehouse, claimed, host)
+
+        task = warehouse.task(claimed.id)
+        assert (task.state, task.tries_spent) == ("queued", 0)
+        assert warehouse.attempts(delivery_id) == [Attempt("retried", "the database failed: busy, try again")]
+        assert warehouse.state(delivery_id) == "applying"
+
+    def test_before_the_delivery_started_queues_the_task_spending_no_try(
+        self, warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
+    ):
+        delivery_id = warehouse.seal(1)
+        claimed = warehouse.claimed()
+
+        def busy(*_: object) -> None:
+            raise BusyError
+
+        monkeypatch.setattr("fcon_server.delivery.order.start", busy)
+
+        deliver(warehouse, claimed, host)
+
+        task = warehouse.task(claimed.id)
+        assert (task.state, task.tries_spent, warehouse.state(delivery_id)) == ("queued", 0, "waiting")
+        assert warehouse.task_errors(claimed.id) == [Attempt("retried", "the database failed: busy, try again")]
+
+    def test_once_the_attempts_lease_is_lost_too_only_queues_the_task(
+        self, warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch, database_url: str
+    ):
+        delivery_id = warehouse.seal(1)
+        claimed = warehouse.claimed()
+
+        def busy_and_late(*_: object, **__: object) -> None:
+            with psycopg.connect(database_url) as connection:  # the attempt's lease ran out meanwhile
+                connection.execute(
+                    "UPDATE fcon.delivery_attempt SET lease_ends_at = statement_timestamp() - interval '1 second'"
+                    " WHERE delivery_id = %(id)s",
+                    {"id": delivery_id},
+                )
+            raise BusyError
+
+        monkeypatch.setattr("fcon_server.delivery.recording.block_done", busy_and_late)
+
+        deliver(warehouse, claimed, host)
+
+        assert warehouse.attempts(delivery_id) == [Attempt("running", None)]  # its next start ends it crashed
+        assert (warehouse.task(claimed.id).state, warehouse.task(claimed.id).tries_spent) == ("queued", 0)

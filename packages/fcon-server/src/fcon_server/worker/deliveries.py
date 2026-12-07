@@ -47,6 +47,7 @@ from fcon_server.engine.attempts import (
     retry_wait,
 )
 from fcon_server.engine.claims import ClaimedTask
+from fcon_server.engine.errors import LeaseLostError
 from fcon_server.hosting import session
 from fcon_server.hosting.session import DeliverEnding, DeliverRequest, PackageLog
 from fcon_server.store.context import Context
@@ -177,8 +178,10 @@ def run_deliver(  # noqa: PLR0913  # what one deliver task needs, its blocks' ti
     attempt ends with a passing error (engine-tasks, decision 8), so a long delivery that moves
     on block by block is never cut short.
 
-    Raises the engine's `LeaseLostError` when the claim's token is no longer the task's: its end,
-    and what the ledger would have recorded with it, are not written.
+    A database error (busy, out of reach) ends a running attempt with a passing error and queues
+    the task again, spending no try. Raises the engine's `LeaseLostError` when the claim's token
+    is no longer the task's: its end, and what the ledger would have recorded with it, are not
+    written.
     """
     claimed = task.claimed
     delivery_id = _delivery_of(claimed)
@@ -187,8 +190,12 @@ def run_deliver(  # noqa: PLR0913  # what one deliver task needs, its blocks' ti
         request = _request(tx, code, delivery.route_id, reverse=delivery.state == "reversing")
     try:
         ended = _delivered(store, context, task, host, request, _Timing(jitter, block_time_limit_s))
-    except StoreError:
+    except LeaseLostError:
         raise
+    except StoreError as err:  # busy, or out of reach: tried again, as a seal is
+        with store.transaction(context) as tx:
+            error = PassingError(_database_failed(err), spends_try=False)
+            ended = retry(tx, claimed, task.settings, error, jitter)
     except Exception as err:  # noqa: BLE001  # an error of the hub's own: the task is left to the sweeper
         host.is_spent = True  # it may be waiting for an answer that never comes
         ended = _given_up(claimed, f"an unexpected {type(err).__name__}")
@@ -289,7 +296,31 @@ def _send(sending_: _Sending) -> str:
     except (sending.RecordsGoneError, SnapshotError) as err:
         with store.transaction(context) as tx:
             return _failed(tx, sending_, "lasting", str(err), None)
+    except LeaseLostError:
+        raise
+    except StoreError as err:
+        return _after_database_error(sending_, err)
     return "done"
+
+
+def _after_database_error(sending_: _Sending, err: StoreError) -> str:
+    """Ends the attempt with the database's error as a passing one, then the task as the ledger says.
+
+    An attempt whose lease ran out meanwhile is left for the delivery's next start; the task is
+    queued again all the same, spending no try.
+    """
+    reason = _database_failed(err)
+    with sending_.store.transaction(sending_.context) as tx:
+        try:
+            return _failed(tx, sending_, "passing", reason, None)
+        except sending.LeaseLostError:
+            error = PassingError(reason, spends_try=False)
+            return retry(tx, sending_.claimed, sending_.task.settings, error, sending_.jitter)
+
+
+def _database_failed(err: StoreError) -> str:
+    """What a database error says, as an attempt's or a task's reason: the store's own text, never an address."""
+    return f"the database failed: {err}"
 
 
 def _send_block(sending_: _Sending, block: sending.BlockToSend) -> DeliverEnding | None:
