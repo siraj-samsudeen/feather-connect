@@ -215,7 +215,7 @@ def deliveries(tx: Transaction, name: str) -> RouteDeliveries:
         shown = AttemptShown(attempt.number, attempt.state, attempt.error_kind, attempt.error_message)
         attempts.setdefault(attempt.delivery_id, []).append(shown)
     versions = {row.id: row.version for row in rows}
-    needs_approval = routes.route(tx, route.id).setting("approval") == "always"
+    needs_approval = routes.route(tx, route.id).needs_approval
     shown = [
         DeliveryShown(
             id=row.id,

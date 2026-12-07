@@ -5,7 +5,7 @@ lock, so a route being added is either seen by this seal or starts from a commit
 it. Each version stored gets one `live` delivery per route in the code and on (a paused route
 included), `ON CONFLICT DO NOTHING` on (route, version). A route that replaces whole slices gets
 the slice's state, and the state of each slice a record moved out of (`moved_out`). Under the
-route's `approval: always` each delivery is made held, with its hold. Under
+route's `approval: always` (or `per-record`, whole until #92) each delivery is made held, with its hold. Under
 `supersede-automatically: on` a version that holds everything (a complete one, or a state)
 supersedes the route's failed deliveries of its slice, and its delivery is switched to the state.
 
@@ -93,7 +93,7 @@ def _live(tx: Transaction, dataset_id: UUID, route: Route, version: Sealed) -> N
     """
     content: Content = "state" if route.replaces_slices else "changes"
     holds_everything = version.kind == "complete" or content == "state"
-    supersedes = route.setting("supersede-automatically") == "on" and route.setting("approval") != "always"
+    supersedes = route.setting("supersede-automatically") == "on" and not route.needs_approval
     failed = _failed(tx, route, version) if supersedes and holds_everything else []
     if failed:
         content = "state"
@@ -138,7 +138,7 @@ def add_delivery(
     Held, with its hold, when the route needs approval and `may_hold` (not one a decided hold
     released); a state holds a snapshot pin of its own on its commit.
     """
-    held = may_hold and route.setting("approval") == "always"
+    held = may_hold and route.needs_approval
     delivery_id = new_id()
     pin_id = pin(tx, dataset_id, new.commit_number, pin_reason(delivery_id)) if new.content == "state" else None
     key = tx.insert_if_absent(

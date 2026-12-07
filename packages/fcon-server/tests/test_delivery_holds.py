@@ -214,11 +214,12 @@ def test_an_operator_without_the_approver_grant_is_refused_and_audited(needs_app
 # Switching approval.
 
 
-def test_switching_approval_to_always_holds_waiting_and_failed_deliveries(warehouse: Ledger):
+@pytest.mark.parametrize("approval", ["always", "per-record"])  # per-record holds the whole delivery until #92
+def test_switching_approval_on_holds_waiting_and_failed_deliveries(warehouse: Ledger, approval: str):
     waiting = warehouse.seal(an_order(1001))
     other_slice = failed(warehouse, warehouse.seal(an_order(1002, day="2026-10-19")))
 
-    switch_approval(warehouse, "always")
+    switch_approval(warehouse, approval)
 
     assert [one(warehouse, each).state for each in (waiting, other_slice)] == ["held", "held"]
     assert sorted(row.delivery_id for row in hold_rows(warehouse) if row.delivery_id) == sorted([waiting, other_slice])
@@ -548,3 +549,11 @@ def test_a_record_refused_in_a_released_delivery_is_sent_again_when_asked(wareho
 @dataclass(frozen=True)
 class Ids:
     id: UUID
+
+
+def test_switching_from_always_to_per_record_still_needs_approval(needs_approval: Ledger):
+    needs_approval.seal(an_order(1001))
+
+    switch_approval(needs_approval, "per-record")
+
+    assert needs_approval.run(lambda tx: listing.deliveries(tx, name_of(needs_approval))).deliveries[0].reason is None

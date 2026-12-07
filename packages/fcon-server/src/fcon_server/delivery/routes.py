@@ -18,6 +18,9 @@ from fcon_server.store.transaction import Transaction
 _SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}  # a length of time's unit, as `known_settings.Length` spells it
 
 
+HOLDING = frozenset({"always", "per-record"})  # the `approval` values that hold every delivery (#92 splits per-record)
+
+
 @dataclass(frozen=True)
 class Route:
     """A route in the code: its id and name, its package version, its dataset, its write mode and its settings.
@@ -42,6 +45,11 @@ class Route:
     def setting(self, name: str) -> str:
         """The value in force of the route's setting `name`."""
         return self.chosen.get(name, setting_named(Kind.ROUTE, name).default)
+
+    @property
+    def needs_approval(self) -> bool:
+        """Whether an approver lets each delivery go: `approval` is `always`, or `per-record` (whole, until #92)."""
+        return self.setting("approval") in HOLDING
 
     def length(self, name: str) -> timedelta:
         """The value in force of the route's length-of-time setting `name`, such as `time-limit`."""

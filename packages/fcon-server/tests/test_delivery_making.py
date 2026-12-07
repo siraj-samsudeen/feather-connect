@@ -208,11 +208,12 @@ class HoldRow:
     state: str
 
 
+@pytest.mark.parametrize("approval", ["always", "per-record"])  # per-record holds the whole delivery until #92
 def test_a_route_needing_approval_gets_its_delivery_held(
-    store: Store, tenant: Context, new_catalog: NewCatalog, set_setting: SetSetting
+    store: Store, tenant: Context, new_catalog: NewCatalog, set_setting: SetSetting, approval: str
 ):
     dataset_id, routes = new_catalog(tenant, {"warehouse": {}})
-    set_setting(tenant, routes["warehouse"], "approval", "always")
+    set_setting(tenant, routes["warehouse"], "approval", approval)
 
     read_once(store, tenant, dataset_id, [an_order(1001)], None)
 

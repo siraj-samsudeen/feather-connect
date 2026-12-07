@@ -26,6 +26,7 @@ from uuid import UUID
 
 from fcon_server.catalog.known_settings import Kind, Setting, SettingRefusedError, check, setting_named, settings_of
 from fcon_server.delivery.holds import hold_waiting
+from fcon_server.delivery.routes import HOLDING
 from fcon_server.delivery.starting import start_route
 from fcon_server.store.tables import OPERATOR_SETTING
 from fcon_server.store.transaction import Store, Transaction
@@ -300,13 +301,13 @@ def _follow_switch(tx: Transaction, entry: _Entry, setting: str, before: str, af
     """Does what a route's switch changes at once.
 
     Its `on` going off → on restarts it from its dataset's current state (ADR 0034); its
-    `approval` becoming `always` holds its waiting and failed deliveries (round 10).
+    `approval` becoming `always` (or `per-record`, #92) holds its waiting and failed deliveries (round 10).
     """
     if entry.kind != Kind.ROUTE or before == after:
         return
     if entry.is_in_code and setting == "on" and (before, after) == ("off", "on"):
         start_route(tx, entry.id, "restarted")
-    if setting == "approval" and after == "always":
+    if setting == "approval" and after in HOLDING and before not in HOLDING:
         hold_waiting(tx, entry.id)
 
 
