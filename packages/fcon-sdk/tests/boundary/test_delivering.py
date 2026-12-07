@@ -1,0 +1,137 @@
+"""What crosses for a deliver task (engine-tasks, decision 7): a block's changes to the host, its outcomes back.
+
+The changes are one Arrow stream: each change's fields as columns, beside the hub's columns for
+its id, operation, key, idempotency key, known pieces and maybe-sent mark. The outcomes are an
+Arrow stream of change id, status, destination id and reason. Both are validated fully when read.
+"""
+
+# pyarrow ships no type information; the tests build Arrow tables and streams with it.
+# pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
+# pyright: reportUnknownArgumentType=false
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import pyarrow as pa
+import pytest
+
+from fcon_sdk.boundary.delivering import (
+    CrossingOutcome,
+    decode_changes,
+    decode_outcomes,
+    encode_changes,
+    encode_outcomes,
+)
+from fcon_sdk.boundary.frames import ProtocolError
+from fcon_sdk.changes import Change, Outcome, Outcomes
+
+UPSERT = Change(
+    "1001",
+    "upsert",
+    "1001",
+    {"order_id": 1001, "amount": Decimal("12.00"), "at": datetime(2026, 10, 18, 9, 30, tzinfo=UTC), "lines": [1]},
+    "d-1:0:1001",
+    {"1001": "W-1001", "1001#1": None},
+    True,
+)
+DELETE = Change("1002", "delete", "1002", None, "d-1:0:1002")
+
+
+def arrow_stream(table: Any) -> bytes:
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    return sink.getvalue().to_pybytes()
+
+
+def hub(**changed: Any) -> dict[str, Any]:
+    """The hub's columns of one upsert, with `changed` in place of some."""
+    columns: dict[str, Any] = {
+        "_fcon_change_id": pa.array(["1"], pa.string()),
+        "_fcon_op": pa.array(["upsert"], pa.string()),
+        "_fcon_key": pa.array(["1"], pa.string()),
+        "_fcon_idem": pa.array(["d:0:1"], pa.string()),
+        "_fcon_known": pa.array(["{}"], pa.string()),
+        "_fcon_maybe_sent": pa.array([False], pa.bool_()),
+    }
+    return columns | changed
+
+
+class TestChangesCrossing:
+    def test_changes_cross_with_their_hub_fields_unchanged(self) -> None:
+        assert decode_changes(encode_changes([UPSERT, DELETE])) == [UPSERT, DELETE]
+
+    def test_no_changes_make_an_empty_body(self) -> None:
+        assert encode_changes([]) == b""
+        assert decode_changes(b"") == []
+
+    def test_a_field_named_like_the_hubs_columns_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="may not start with _fcon_: _fcon_op"):
+            encode_changes([Change("1", "upsert", "1", {"_fcon_op": "x"}, "k")])
+
+    def test_a_body_that_is_not_arrow_is_refused(self) -> None:
+        with pytest.raises(ProtocolError, match="the block is not Arrow IPC"):
+            decode_changes(b"not arrow")
+
+    def test_a_block_without_a_hub_column_is_refused(self) -> None:
+        columns = hub()
+        del columns["_fcon_maybe_sent"]
+
+        with pytest.raises(ProtocolError, match="the block has no _fcon_maybe_sent column of true or false"):
+            decode_changes(arrow_stream(pa.table(columns)))
+
+    @pytest.mark.parametrize(
+        ("changed", "reason"),
+        [
+            ({"_fcon_op": pa.array(["merge"], pa.string())}, "a change's operation is merge"),
+            ({"_fcon_change_id": pa.array([None], pa.string())}, "a change crossed without its _fcon_change_id"),
+            ({"_fcon_maybe_sent": pa.array([None], pa.bool_())}, "a change crossed without its _fcon_maybe_sent"),
+            ({"_fcon_known": pa.array(["[1]"], pa.string())}, "a change's known pieces are not ids by change"),
+            ({"_fcon_known": pa.array(['{"a": 1}'], pa.string())}, "a change's known pieces are not ids by change"),
+            ({"_fcon_known": pa.array(["{no"], pa.string())}, "a change's known pieces are not ids by change"),
+        ],
+        ids=["operation", "change-id", "maybe-sent", "known-list", "known-number", "known-not-json"],
+    )
+    def test_a_change_the_hub_never_sends_is_refused(self, changed: dict[str, Any], reason: str) -> None:
+        with pytest.raises(ProtocolError, match=reason):
+            decode_changes(arrow_stream(pa.table(hub(**changed))))
+
+
+def outcome_columns(**changed: Any) -> dict[str, Any]:
+    columns: dict[str, Any] = {
+        "change_id": pa.array(["1"], pa.string()),
+        "status": pa.array(["applied"], pa.string()),
+        "dest_id": pa.array([None], pa.string()),
+        "reason": pa.array([None], pa.string()),
+    }
+    return columns | changed
+
+
+class TestOutcomesCrossing:
+    def test_outcomes_cross_unchanged(self) -> None:
+        outcomes = Outcomes({"1": Outcome("applied", dest_id="W-1"), "2": Outcome("refused", reason="no stock")})
+
+        assert decode_outcomes(encode_outcomes(outcomes)) == [
+            CrossingOutcome("1", "applied", "W-1", None),
+            CrossingOutcome("2", "refused", None, "no stock"),
+        ]
+
+    def test_no_outcomes_read_back_as_none(self) -> None:
+        assert decode_outcomes(encode_outcomes(Outcomes())) == []
+
+    def test_a_column_no_host_writes_is_refused(self) -> None:
+        with pytest.raises(ProtocolError, match="the outcomes' column answer is not one a host writes"):
+            decode_outcomes(arrow_stream(pa.table(outcome_columns(answer=pa.array(["x"])))))
+
+    def test_outcomes_without_a_column_are_refused(self) -> None:
+        columns = outcome_columns()
+        del columns["status"]
+
+        with pytest.raises(ProtocolError, match="the block has no status column of texts"):
+            decode_outcomes(arrow_stream(pa.table(columns)))
+
+    @pytest.mark.parametrize("column", ["change_id", "status"])
+    def test_an_outcome_without_its_change_or_status_is_refused(self, column: str) -> None:
+        with pytest.raises(ProtocolError, match=f"an outcome crossed without its {column}"):
+            decode_outcomes(arrow_stream(pa.table(outcome_columns(**{column: pa.array([None], pa.string())}))))
