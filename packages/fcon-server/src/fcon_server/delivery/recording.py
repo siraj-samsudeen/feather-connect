@@ -13,7 +13,8 @@ the sender's masker first.
 
 `finish` applies the delivery once every block is done (the move lets a state delivery's pin go);
 `fail` ends the attempt, counting tries from the delivery's last move to waiting or reversing;
-`gave_up` says whether that attempt gave the delivery up.
+`gave_up` says whether that attempt gave the delivery up. `fail_unstarted` fails a delivery its
+sender could not even start.
 """
 
 import json
@@ -26,7 +27,7 @@ from fcon_sdk.core.keys import block_key
 from fcon_server.data.blocks import BlockRecord, encode_records
 from fcon_server.delivery import ledger, parents, resending
 from fcon_server.delivery.ledger import Delivery, DeliveryState
-from fcon_server.delivery.order import Started
+from fcon_server.delivery.order import Started, lock_slices
 from fcon_server.delivery.routes import route
 from fcon_server.delivery.sending import (
     Change,
@@ -397,3 +398,36 @@ def gave_up(tx: Transaction, attempt: Started) -> bool:
     """Whether the attempt, ended by `fail`, gave the delivery up: it failed, or its reverse is stuck."""
     found = tx.fetch_one(_AttemptState, _ATTEMPT_STATE, {"delivery_id": attempt.delivery_id, "number": attempt.attempt})
     return found is not None and found.state == "failed"
+
+
+@dataclass(frozen=True)
+class _Number:
+    """A number a query gives."""
+
+    number: int
+
+
+_LAST_NUMBER = """
+    SELECT coalesce(max(number), 0) AS number FROM fcon.delivery_attempt
+    WHERE tenant_id = %(tenant_id)s AND delivery_id = %(delivery_id)s
+"""
+
+
+def fail_unstarted(tx: Transaction, delivery_id: UUID, message: str, *, mask: Masker = unmasked) -> None:
+    """Fails, as lasting, a waiting delivery its sender could not start (its slice can no longer be read).
+
+    The ledger has no move from waiting to failed, so the delivery goes through applying, as a
+    start would take it (a delivery in any other state raises `StateMoveError`), with one attempt
+    that failed at once with the message, cleaned by the masker. The route and slice's lock is
+    taken before the delivery's row (#36's order).
+    """
+    found = ledger.read(tx, delivery_id)
+    lock_slices(tx, [(found.route_id, found.partition_id)])
+    ledger.move(tx, ledger.read(tx, delivery_id, held=True), "applying")
+    last = tx.fetch_one(_Number, _LAST_NUMBER, {"delivery_id": delivery_id})
+    if last is None:  # pragma: no cover - an aggregate always gives its one row
+        raise LookupError(delivery_id)
+    number = last.number + 1
+    ended = {"state": "failed", "error_kind": "lasting", "error_message": mask(message), "ended_at": tx.now()}
+    tx.insert(DELIVERY_ATTEMPT, {"delivery_id": delivery_id, "number": number, "started_at": tx.now(), **ended})
+    ledger.move(tx, ledger.read(tx, delivery_id, held=True), "failed")

@@ -531,7 +531,7 @@ class TestALostLease:
 
 
 class TestWhatCannotBeRead:
-    def test_a_slice_that_can_no_longer_be_read_fails_the_task(
+    def test_a_slice_that_can_no_longer_be_read_fails_the_delivery_and_the_task(
         self, warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
     ):
         delivery_id = warehouse.seal(1)
@@ -545,7 +545,8 @@ class TestWhatCannotBeRead:
         deliver(warehouse, claimed, host)
 
         assert warehouse.task_errors(claimed.id) == [Attempt("failed", "the base of commit 1 expired")]
-        assert warehouse.state(delivery_id) == "waiting"
+        assert warehouse.state(delivery_id) == "failed"  # so the route and slice do not wait behind it for ever
+        assert warehouse.attempts(delivery_id) == [Attempt("failed", "the base of commit 1 expired")]
 
     def test_records_that_can_no_longer_be_read_fail_the_attempt_and_the_task(
         self, warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch

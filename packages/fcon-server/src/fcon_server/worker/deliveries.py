@@ -175,15 +175,17 @@ def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the 
 ) -> str:
     """Starts the task's delivery and sends it, or ends the task as the ledger's answer says; gives its state after.
 
-    A slice that can no longer be read fails the task as lasting, as `fcon data deliver` fails it.
+    A slice that can no longer be read fails the delivery and the task as lasting, as `fcon data
+    deliver` fails it.
     """
     try:
         with store.transaction(context) as tx:
             answer = _start(tx, task.claimed)
     except StateMoveError:
         return _not_startable(store, context, task, jitter)
-    except SnapshotError as err:
+    except SnapshotError as err:  # the delivery fails too, so its route and slice do not wait behind it
         with store.transaction(context) as tx:
+            recording.fail_unstarted(tx, _delivery_of(task.claimed), str(err))
             fail(tx, task.claimed, LastingError(str(err)))
         return "failed"
     if isinstance(answer, Started):
