@@ -4,9 +4,9 @@ It adds the worker's row and starts the heartbeat on a thread of its own. Until 
 stop signal sets, its main thread claims tasks across tenants while it runs fewer than its tasks
 at once, and runs each on a thread of its own, its lease renewed (`renewal.py`). Plan and seal
 tasks run no package code, so any worker claims them and runs them here, against the store alone
-(`plans.py`, `seals.py`; engine-tasks, decision 1). A read task, only of a package version the
-worker hosts, runs in a host of its version taken from the worker's pool (`pool.py`), its read
-written by `reads.py`. Each kind is run by its entry in `_SUPERVISED` or `_HOSTED`, and the
+(`plans.py`, `seals.py`; engine-tasks, decision 1). A read or deliver task, only of a package
+version the worker hosts, runs in a host of its version taken from the worker's pool (`pool.py`),
+its read written by `reads.py`, its delivery sent by `deliveries.py`. Each kind is run by its entry in `_SUPERVISED` or `_HOSTED`, and the
 worker claims the kinds those name. Once stopped, it lets the tasks it is running end, stops its
 hosts, and marks its row stopped.
 """
@@ -23,6 +23,7 @@ from fcon_server.engine.settings import Settings, default_settings
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
+from fcon_server.worker.deliveries import run_deliver
 from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
 from fcon_server.worker.hosts import Host, HostedCode
 from fcon_server.worker.plans import run_plan
@@ -39,6 +40,7 @@ READ_TIME_LIMIT_S = 3600.0  # an operator's setting, FCON_WORKER_READ_TIME_LIMIT
 # worker settings until the operator settings (#34) take them.
 PLAN_TIME_LIMIT_S = 600.0
 SEAL_TIME_LIMIT_S = 600.0
+DELIVER_TIME_LIMIT_S = 900.0  # a deliver task's host is stopped past it, as a read's (engine-tasks, decision 8)
 TASKS_AT_ONCE = 4  # an operator's setting, FCON_WORKER_TASKS (design decision 3)
 BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
 # On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
@@ -54,6 +56,7 @@ class WorkerSettings:
     read_time_limit_s: float = READ_TIME_LIMIT_S
     plan_time_limit_s: float = PLAN_TIME_LIMIT_S
     seal_time_limit_s: float = SEAL_TIME_LIMIT_S
+    deliver_time_limit_s: float = DELIVER_TIME_LIMIT_S
     beat_every_s: float = BEAT_EVERY_S
     engine: Settings = field(default_factory=default_settings)
 
@@ -92,6 +95,10 @@ _HOSTED: Mapping[str, _HostedKind] = {
     "read": _HostedKind(
         lambda store, context, task, host, code: run_read(store, context, task, host, code),
         lambda settings: settings.read_time_limit_s,
+    ),
+    "deliver": _HostedKind(
+        lambda store, context, task, host, code: run_deliver(store, context, task, host, code),
+        lambda settings: settings.deliver_time_limit_s,
     ),
 }
 CLAIMED_KINDS = (*_SUPERVISED, *_HOSTED)  # the kinds a worker claims
@@ -160,7 +167,7 @@ def _claimed(
 ) -> ClaimedTask | None:
     """The next task the worker runs, claimed; None when there is none, or the database is out of reach.
 
-    Plan and seal tasks whatever the worker hosts, read tasks only of the versions it hosts: a
+    Plan and seal tasks whatever the worker hosts, read and deliver tasks only of the versions it hosts: a
     worker hosting no package still plans and seals (engine-tasks, decision 1).
     """
     hosted = [(each.package, each.version) for each in code_of]

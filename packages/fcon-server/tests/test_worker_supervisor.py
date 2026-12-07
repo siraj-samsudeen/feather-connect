@@ -73,6 +73,18 @@ hung = fc.Dataset("hung", source=Hung([], key="id"), key="id", change=fc.Full())
 hung_flow = fc.Flow("hung-copy", hung, to=[MemoryDestination("hung-copy-destination")])
 slower = fc.Dataset("slower", source=Slow([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
 slower_flow = fc.Flow("slower-copy", slower, to=[MemoryDestination("slower-copy-destination")])
+
+
+class Stuck(MemoryDestination):
+    # A destination that never answers a block.
+
+    def write(self, ctx, block):
+        while True:
+            time.sleep(1)
+
+
+stuck = fc.Dataset("stuck", source=MemorySource([{"id": 1}], key="id"), key="id", change=fc.Full())
+stuck_flow = fc.Flow("stuck-copy", stuck, to=[Stuck("stuck-copy-destination")])
 """
 
 
@@ -302,6 +314,63 @@ def tasks_of_run(store: Store, tenant: Context, run_id: UUID) -> list[str]:
             {"run_id": run_id},
         )
     return [f"{each.kind} {each.state}" for each in found]
+
+
+_DELIVERIES = """
+    SELECT delivery.state FROM fcon.delivery AS delivery
+    JOIN fcon.catalog_entry AS route ON route.tenant_id = delivery.tenant_id AND route.id = delivery.route_id
+    WHERE delivery.tenant_id = %(tenant_id)s AND route.tenant_id = %(tenant_id)s AND route.name = %(name)s
+"""
+_DELIVERY_ATTEMPTS = """
+    SELECT attempt.state, attempt.error_message FROM fcon.delivery_attempt AS attempt
+    JOIN fcon.delivery AS delivery ON delivery.tenant_id = attempt.tenant_id AND delivery.id = attempt.delivery_id
+    JOIN fcon.catalog_entry AS route ON route.tenant_id = delivery.tenant_id AND route.id = delivery.route_id
+    WHERE attempt.tenant_id = %(tenant_id)s AND delivery.tenant_id = %(tenant_id)s AND route.tenant_id = %(tenant_id)s
+        AND route.name = %(name)s
+    ORDER BY attempt.number
+"""
+
+
+def deliveries_of(store: Store, tenant: Context, route: str) -> list[str]:
+    """The states of the deliveries of the route, by its full name."""
+    with store.transaction(tenant) as tx:
+        return [each.state for each in tx.fetch_all(State, _DELIVERIES, {"name": route})]
+
+
+@dataclass(frozen=True)
+class DeliveryAttempt:
+    state: str
+    error_message: str | None
+
+
+def delivery_attempts_of(store: Store, tenant: Context, route: str) -> list[str]:
+    """The route's delivery attempts, as "state: error"."""
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_all(DeliveryAttempt, _DELIVERY_ATTEMPTS, {"name": route})
+    return [f"{each.state}: {each.error_message}" for each in found]
+
+
+def test_a_worker_delivers_what_a_run_sealed(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    queue_run(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant, code):
+        assert wait_for(
+            lambda: deliveries_of(store, tenant, f"{code.hosted.package}.orders-copy-destination") == ["applied"]
+        )
+
+
+def test_a_delivery_past_its_time_limit_is_stopped_to_be_tried_again(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    queue_run(store, tenant, code.hosted.package, "stuck")
+    route = f"{code.hosted.package}.stuck-copy-destination"
+
+    with worker_running(store, tenant, code, settings=replace(QUICK, deliver_time_limit_s=1.0)):
+        assert wait_for(lambda: delivery_attempts_of(store, tenant, route) == ["retried: over its time limit"])
 
 
 @dataclass(frozen=True)

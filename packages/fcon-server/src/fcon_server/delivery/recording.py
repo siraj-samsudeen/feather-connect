@@ -12,7 +12,8 @@ older than the delivery, replaced (HC-10; the review's round 2). Every text stor
 the sender's masker first.
 
 `finish` applies the delivery once every block is done (the move lets a state delivery's pin go);
-`fail` ends the attempt, counting tries from the delivery's last move to waiting or reversing.
+`fail` ends the attempt, counting tries from the delivery's last move to waiting or reversing;
+`gave_up` says whether that attempt gave the delivery up.
 """
 
 import json
@@ -377,3 +378,22 @@ def fail(tx: Transaction, attempt: Started, kind: ErrorKind, message: str, *, ma
         return "reversing"
     ledger.move(tx, delivery, "failed")
     return "failed"
+
+
+@dataclass(frozen=True)
+class _AttemptState:
+    """An attempt's state."""
+
+    state: str
+
+
+_ATTEMPT_STATE = """
+    SELECT state FROM fcon.delivery_attempt
+    WHERE tenant_id = %(tenant_id)s AND delivery_id = %(delivery_id)s AND number = %(number)s
+"""
+
+
+def gave_up(tx: Transaction, attempt: Started) -> bool:
+    """Whether the attempt, ended by `fail`, gave the delivery up: it failed, or its reverse is stuck."""
+    found = tx.fetch_one(_AttemptState, _ATTEMPT_STATE, {"delivery_id": attempt.delivery_id, "number": attempt.attempt})
+    return found is not None and found.state == "failed"

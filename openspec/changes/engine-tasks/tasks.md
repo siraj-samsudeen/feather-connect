@@ -25,12 +25,12 @@
 - [x] 3.3 The plan task (decision 3): the run started at the claim; its read and seal of the slice "All" added and the plan ended done in one transaction; `Full()` complete, `Cursor()` changes-only, events no read; a sliced dataset fails the plan with a lasting error
 - [x] 3.4 The seal task (decision 4): `sealing.seal_in` in the caller's transaction; the run's done reads sealed and the task ended done together, fenced (a lost lease rolls the seal back); an empty slice cleans the reads up and fails the task and the run; the time limit through `statement_timeout`
 - [x] 3.5 Deliver tasks made with deliveries (decision 5): `add_delivery` of a waiting delivery and `ledger.move` to waiting or reversing add one (the route's flow and package version); a second is a no-op; a held one gets none until approved
-- [ ] 3.6 The host's `deliver` frame (decision 7): changes and outcomes as Arrow with hub columns; the host resolves the route's destination and settings, finds, writes or reverses, answers `outcomes` or `end`; secrets masked; a malformed answer breaks the protocol
-- [ ] 3.7 The supervisor's deliver conversation (`fcon_server.hosting.session.run_deliver`): one block per frame, outcomes checked against the block's change ids, answers recorded through the ledger, the attempt's lease kept alive while the host works
-- [ ] 3.8 The deliver task's ending (decision 6): each row of the table, the wait growing with the delivery's tries, a failed delivery of a retried task moved to waiting first, a crash ending the attempt and counted on the task (the third fails both), a lost lease writing nothing
-- [ ] 3.9 Time limits per kind (decision 8): worker settings for plan, seal and deliver beside the read's
+- [x] 3.6 The host's `deliver` frame (decision 7): changes and outcomes as Arrow with hub columns; the host resolves the route's destination and settings, finds, writes or reverses, answers `outcomes` or `end`; secrets masked; a malformed answer breaks the protocol
+- [x] 3.7 The supervisor's deliver conversation (`fcon_server.hosting.session.run_deliver`): one block per frame, outcomes checked against the block's change ids, answers recorded through the ledger, the attempt's lease kept alive while the host works
+- [x] 3.8 The deliver task's ending (decision 6): each row of the table, the wait growing with the delivery's tries, a failed delivery of a retried task moved to waiting first, a crash ending the attempt and counted on the task (the third fails both), a lost lease writing nothing
+- [x] 3.9 Time limits per kind (decision 8): worker settings for plan, seal and deliver beside the read's
 - [ ] 3.10 `fcon workers` (decision 1): the waiting work per kind in the service and the command (text and `--json`); unhosted versions of waiting reads and deliveries
 - [ ] 3.11 `fcon data deliver`'s help says the deliver task does this on workers (decision 9); #36's delivery scenarios still pass
-- [ ] 3.12 Logs: one line per plan, seal and deliver task ending, naming tenant, task, run and kind (and delivery and route), never a token, record or secret (tested)
+- [x] 3.12 Logs: one line per plan, seal and deliver task ending, naming tenant, task, run and kind (and delivery and route), never a token, record or secret (tested)
 - [ ] 3.13 Docs: `docs/architecture.md` (the four kinds on workers), `docs/runbook.md` (waiting work per kind, a deliver task failed), `docs/requirements.md` § 7 rows of #82 (convention 18)
 - [ ] 3.14 `openspec validate engine-tasks --type change --strict` before archive
