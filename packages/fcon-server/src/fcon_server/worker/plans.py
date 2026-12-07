@@ -6,13 +6,17 @@ values `{}`), a read task and a seal task of that slice, and the plan ended done
 dataset's read is complete and a `Cursor()` one's changes-only, as the read task decides; an
 event-fed dataset plans no read (its seals come with events, #37). A dataset split into slices
 fails the plan with a lasting error, and so its run (the owner's answer A to question 1 on #82;
-issue 94 plans such datasets). The plan's end is fenced by its token: a lost lease writes nothing.
+issue 94 plans such datasets). When the slice's open seal task is another run's (a second flow
+on the dataset), the plan is rolled back and tried again later, spending no try: this run's read
+would otherwise be left with no seal of its own. The plan's end is fenced by its token: a lost
+lease writes nothing.
 """
 
+from dataclasses import dataclass
 from uuid import UUID
 
 from fcon_server.data.partitions import ensure_partition
-from fcon_server.engine.attempts import LastingError, fail, finish, finish_cancelled
+from fcon_server.engine.attempts import LastingError, PassingError, fail, finish, finish_cancelled, retry
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.engine.errors import LeaseLostError, StateMoveError
 from fcon_server.engine.runs import start_run
@@ -25,6 +29,21 @@ from fcon_server.worker.reads import RunningTask
 from fcon_server.worker.supervised import limit_time, log_ended, retry_after
 
 SLICED = "planning a dataset split into slices is not built yet (issue 94)"
+ANOTHER_RUNS_SEAL = "another run's seal of the slice is still open"
+
+
+class _SealOfAnotherRun(Exception):
+    """The slice's open seal task is another run's: this run's plan waits for it, its transaction rolled back."""
+
+
+@dataclass(frozen=True)
+class _RunOf:
+    """A task's run."""
+
+    run_id: UUID | None
+
+
+_TASK_RUN = "SELECT run_id FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
 
 
 def run_plan(store: Store, context: Context, task: RunningTask, time_limit_s: float) -> None:
@@ -44,6 +63,9 @@ def run_plan(store: Store, context: Context, task: RunningTask, time_limit_s: fl
             ended = _plan(tx, claimed)
     except LeaseLostError:
         raise
+    except _SealOfAnotherRun:  # a seal that took this run's read would end the other run's
+        with store.transaction(context) as tx:
+            ended = retry(tx, claimed, task.settings, PassingError(ANOTHER_RUNS_SEAL, spends_try=False))
     except StateMoveError:  # its run ended (cancelled) since the claim: it takes no tasks
         with store.transaction(context) as tx:
             finish_cancelled(tx, claimed)
@@ -72,6 +94,9 @@ def _plan(tx: Transaction, claimed: ClaimedTask) -> str:
     partition = ensure_partition(tx, dataset.id, dataset.scheme, {})
     run_id = _run_of(claimed)
     add_task(tx, NewTask("read", claimed.flow_id, claimed.package_version, run_id, partition.id))
-    add_seal_task(tx, NewTask("seal", claimed.flow_id, claimed.package_version, run_id, partition.id))
+    seal_id = add_seal_task(tx, NewTask("seal", claimed.flow_id, claimed.package_version, run_id, partition.id))
+    seal = tx.fetch_one(_RunOf, _TASK_RUN, {"id": seal_id})
+    if seal is None or seal.run_id != run_id:
+        raise _SealOfAnotherRun
     finish(tx, claimed)
     return "done"

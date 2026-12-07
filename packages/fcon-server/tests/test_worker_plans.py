@@ -68,6 +68,15 @@ class State:
 
 
 @dataclass(frozen=True)
+class Tries:
+    state: str
+    tries_spent: int
+
+
+_TRIES = "SELECT state, tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+@dataclass(frozen=True)
 class Attempt:
     outcome: str
     error_message: str | None
@@ -92,13 +101,13 @@ def package(record_package: Callable[[str], HostedCode]) -> str:
 
 
 def claimed_plan(store: Store, tenant: Context, package: str, dataset: str = "orders") -> ClaimedTask:
-    """A run of the dataset's flow, queued, with its plan task on version 1.0, claimed."""
+    """A run of the dataset's flow, queued, with its plan task on version 1.0, claimed (plans only)."""
     with store.transaction(tenant) as tx:
         flow = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}-copy"})
         assert flow is not None
         run_id = add_run(tx, NewRun(flow_id=flow.id, started_by="backfill"))
         add_task(tx, NewTask("plan", flow.id, "1.0", run_id=run_id))
-        claimed = claim(tx, default_settings())
+        claimed = claim(tx, default_settings(), kinds=["plan"])
     assert claimed is not None
     return claimed
 
@@ -244,3 +253,16 @@ def test_a_plan_ending_is_logged_naming_its_tenant_task_run_and_kind(
 
     assert f"tenant {tenant.tenant_id}: plan task {claimed.id} of run {claimed.run_id} done" in caplog.messages
     assert str(claimed.claim_token) not in caplog.text
+
+
+def test_a_plan_whose_slice_has_another_runs_seal_open_waits_for_it(store: Store, tenant: Context, package: str):
+    planned(store, tenant, claimed_plan(store, tenant, package))  # its seal open until its read ends
+    claimed = claimed_plan(store, tenant, package)
+
+    planned(store, tenant, claimed)
+
+    assert [task.kind for task in tasks_of(store, tenant, claimed)] == ["plan"]  # no read without its own seal
+    assert attempts_of(store, tenant, claimed) == [Attempt("retried", "another run's seal of the slice is still open")]
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(Tries, _TRIES, {"id": claimed.id})
+    assert found == Tries("queued", 0)  # waiting for the other run spends no try
