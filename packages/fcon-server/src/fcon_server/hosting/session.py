@@ -124,6 +124,7 @@ class ReadEnding:
     calls: int = 0
     set_aside: tuple[SetAside, ...] = ()
     set_aside_count: int = 0
+    spends_try: bool = True  # False for a passing end that only waits for another read (no failure)
 
 
 LONGEST_REASON = 2_000  # characters of a host's reason that are kept
@@ -367,7 +368,12 @@ def run_read(  # noqa: PLR0913  # what one read task needs: the host, the claim,
     except ReadInProgressError as err:  # a passing error: the other read ends, then this one can go on
         ending = _stopped(
             session,
-            replace(session.done, outcome="passing", reason=f"another read holds a slice of the dataset: {err}"),
+            replace(
+                session.done,
+                outcome="passing",
+                reason=f"another read holds a slice of the dataset: {err}",
+                spends_try=False,
+            ),
         )
     except _Lasting as err:
         ending = _stopped(session, replace(session.done, outcome="lasting", reason=str(err)))

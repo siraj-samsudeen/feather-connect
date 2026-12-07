@@ -108,6 +108,10 @@ hanging = fc.Dataset("hanging", source=Hanging([], key="id"), key="id", change=f
 hanging_flow = fc.Flow("hanging-copy", hanging, to=[MemoryDestination("hanging-copy-destination")])
 moving = fc.Dataset("moving", source=Hanging([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
 moving_flow = fc.Flow("moving-copy", moving, to=[MemoryDestination("moving-copy-destination")])
+changes = fc.Dataset(
+    "changes", source=MemorySource([{"id": 1, "at": 1}, {"id": 2, "at": 2}], key="id"), key="id", change=fc.Cursor("at")
+)
+changes_flow = fc.Flow("changes-copy", changes, to=[MemoryDestination("changes-copy-destination")])
 """
 
 
@@ -360,6 +364,38 @@ def test_a_slice_held_by_the_read_of_an_ended_run_is_cleaned_up_and_read(  # its
     assert found == Ended("done", 3)
     assert versions == [ReadVersion(first.id, "cleaned_up"), ReadVersion(second.id, "open")]
     assert f"read task {first.id} of run {first.run_id}, which has ended" in caplog.text
+
+
+def test_a_changes_read_whose_slice_an_ended_runs_read_holds_cleans_it_up_and_reads(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host, force_run: Callable[..., None]
+):
+    first = claimed_read(store, tenant, recorded.hosted.package, "changes")
+    run_read(store, tenant, RunningTask(first, default_settings()), host, recorded)  # done, never to be sealed:
+    force_run(tenant, first.run_id, state="failed")  # its seal failed on its last try
+    second = claimed_read(store, tenant, recorded.hosted.package, "changes")
+
+    run_read(store, tenant, RunningTask(second, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        assert tx.fetch_one(Ended, _ENDED, {"id": second.id}) == Ended("done", 2)
+
+
+def test_a_changes_read_meeting_a_slice_held_mid_read_waits_spending_no_try(
+    store: Store, tenant: Context, recorded: HostedCode, host: Host
+):
+    first = claimed_read(store, tenant, recorded.hosted.package, "changes", with_seal=True)
+    run_read(store, tenant, RunningTask(first, default_settings()), host, recorded)  # open until its run's seal
+    second = claimed_read(store, tenant, recorded.hosted.package, "changes")
+
+    run_read(store, tenant, RunningTask(second, default_settings()), host, recorded)
+
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(
+            Tries,
+            "SELECT state, tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": second.id},
+        )
+    assert found == Tries("queued", 0)
 
 
 def test_a_slice_held_by_a_read_made_outside_a_task_is_left_to_it(

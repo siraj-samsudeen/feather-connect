@@ -20,7 +20,7 @@ from uuid import UUID
 from fcon_sdk.boundary.frames import ProtocolError
 from fcon_sdk.core.partitions import Values
 from fcon_sdk.values import Partition
-from fcon_server.data.reading import Read, clean_up_in, clean_up_read, start_read
+from fcon_server.data.reading import Read, clean_up_in, start_read
 from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.attempts import (
     LastingError,
@@ -32,10 +32,13 @@ from fcon_server.engine.attempts import (
     retry,
 )
 from fcon_server.engine.claims import ClaimedTask
+from fcon_server.engine.errors import LeaseLostError
+from fcon_server.engine.leases import renew
 from fcon_server.engine.settings import Settings
 from fcon_server.hosting import session
 from fcon_server.hosting.session import DatasetChecks, ReadEnding, ReadRequest
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
 from fcon_server.worker.definitions import PartitionDefinition, change_kind, dataset_of, partition_of
 from fcon_server.worker.hosts import Host, HostedCode
@@ -124,8 +127,12 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read, ending: 
         with store.transaction(context) as tx:
             finish_read(tx, task.claimed, read.counts())
         return
-    read.clean_up()
-    if ending.outcome == "lease_lost" or task.given_up.is_set() or (crash is not None and not crash.caused_by_task):
+    given_up = ending.outcome == "lease_lost" or task.given_up.is_set()
+    if (
+        given_up
+        or (crash is not None and not crash.caused_by_task)
+        or not _fenced_clean_up(store, context, task, read.read_id)
+    ):
         log.warning("task %s: given up, nothing more written; the sweeper returns it", task.claimed.id)
         return
     with store.transaction(context) as tx:
@@ -136,7 +143,8 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read, ending: 
         elif ending.outcome == "cancelled":
             finish_cancelled(tx, task.claimed)
         elif ending.outcome == "passing":
-            retry(tx, task.claimed, task.settings, PassingError(ending.reason or "", ending.retry_after))
+            error = PassingError(ending.reason or "", ending.retry_after, spends_try=ending.spends_try)
+            retry(tx, task.claimed, task.settings, error)
         else:
             fail(tx, task.claimed, LastingError(ending.reason or ""))
 
@@ -155,37 +163,61 @@ _ORPHAN = """
     JOIN fcon.task AS task ON task.tenant_id = version.tenant_id AND task.id = version.read_id AND task.kind = 'read'
     JOIN fcon.run AS run ON run.tenant_id = task.tenant_id AND run.id = task.run_id
     WHERE version.tenant_id = %(tenant_id)s AND task.tenant_id = %(tenant_id)s AND run.tenant_id = %(tenant_id)s
-        AND version.id = %(version_id)s AND version.state = 'open'
-        AND run.state IN ('succeeded', 'failed', 'cancelled')
+        AND (version.id = %(version_id)s OR version.partition_id = %(partition_id)s) AND version.state = 'open'
+        AND task.state <> 'claimed' AND run.state IN ('succeeded', 'failed', 'cancelled')
 """
 
 
-def _cleaned_up_orphan(store: Store, context: Context, version_id: UUID) -> bool:
-    """Cleans up the read holding `version_id` when it is a read task's whose run has ended; whether it did.
+def _cleaned_up_orphans(
+    store: Store, context: Context, *, version_id: UUID | None = None, partition_id: UUID | None = None
+) -> bool:
+    """Cleans up the reads holding `version_id`, or a version of `partition_id`, that are read tasks' whose run ended.
 
-    Its seal failed on its last try, or its run was cancelled between its read and its seal, so
-    nothing will ever seal it. A read made outside a task (`fcon data read`) is never touched.
+    Gives whether it cleaned any. Their seal failed on its last try, or their run was cancelled
+    between its read and its seal, so nothing will ever seal them. A read made outside a task
+    (`fcon data read`), and one whose task is still claimed, is never touched.
     """
     with store.transaction(context) as tx:
-        found = tx.fetch_one(_Orphan, _ORPHAN, {"version_id": version_id})
-        if found is None:
-            return False
-        clean_up_in(tx, found.read_id)
-    log.info("read task %s of run %s, which has ended, held a slice open: cleaned up", found.read_id, found.run_id)
-    return True
+        found = tx.fetch_all(_Orphan, _ORPHAN, {"version_id": version_id, "partition_id": partition_id})
+        for orphan in found:
+            clean_up_in(tx, orphan.read_id)
+    for orphan in found:
+        log.info(
+            "read task %s of run %s, which has ended, held a slice open: cleaned up", orphan.read_id, orphan.run_id
+        )
+    return bool(found)
 
 
-def _started(store: Store, context: Context, dataset: Dataset, slices: list[Values] | None, read_id: UUID) -> Read:
-    """Starts the read under `read_id`; a slice held by the read of a run that has ended is cleaned up first.
+def _started(
+    store: Store, context: Context, dataset: Dataset, partition: PartitionDefinition, task: ClaimedTask
+) -> Read:
+    """Starts the task's read under its id; a slice held by the read of a run that has ended is cleaned up first.
 
-    Raises `ReadInProgressError` when another read, still to be sealed, holds a slice.
+    A changes-only read meets the slice's open version only mid-read, so its orphans are looked
+    for before it starts. Raises `ReadInProgressError` when another read, still to be sealed,
+    holds a slice.
     """
+    complete = _is_complete(partition)
+    slices = [cast(Values, partition.values)] if complete else None
+    if not complete:
+        _cleaned_up_orphans(store, context, partition_id=task.partition_id)
     try:
-        return start_read(store, context, dataset, slices, read_id=read_id)
+        return start_read(store, context, dataset, slices, read_id=task.id)
     except ReadInProgressError as err:
-        if not _cleaned_up_orphan(store, context, err.version_id):
+        if not _cleaned_up_orphans(store, context, version_id=err.version_id):
             raise
-    return start_read(store, context, dataset, slices, read_id=read_id)
+    return start_read(store, context, dataset, slices, read_id=task.id)
+
+
+def _fenced_clean_up(store: Store, context: Context, task: RunningTask, read_id: UUID) -> bool:
+    """Cleans up the read `read_id` in a transaction fenced by the task's lease; False, cleaning nothing, once lost."""
+    try:
+        with store.transaction(context) as tx:
+            renew(tx, task.claimed, task.settings)
+            clean_up_in(tx, read_id)
+    except LeaseLostError:
+        return False
+    return True
 
 
 def run_read(store: Store, context: Context, task: RunningTask, host: Host, code: HostedCode) -> None:
@@ -203,13 +235,12 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host, code
     """
     partition = _partition_of(store, context, task.claimed)
     complete = _is_complete(partition)
-    clean_up_read(
-        store, context, task.claimed.id
-    )  # its earlier attempt's, whose lease was lost (engine-tasks, decision 2)
-    slices = [cast(Values, partition.values)] if complete else None
+    if not _fenced_clean_up(store, context, task, task.claimed.id):  # its earlier attempt's (decision 2)
+        log.warning("task %s: given up, its lease is lost; nothing more written", task.claimed.id)
+        return
     try:
-        read = _started(store, context, _dataset(partition), slices, task.claimed.id)
-    except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
+        read = _started(store, context, _dataset(partition), partition, task.claimed)
+    except (ReadInProgressError, StoreError) as err:  # another read of the slice is open, or the database failed
         with store.transaction(context) as tx:
             retry(tx, task.claimed, task.settings, PassingError(str(err), spends_try=False))  # waiting is no failure
         return
