@@ -5,20 +5,27 @@ name now that a task's delivery is a foreign key (delivery-ledger).
 `a_catalog`: a dataset by day of its own, its flow and the flow's routes, recorded in a package version of their own.
 `Ledger`: one route of such a dataset, with what the ledger's tests do to it: seal records, start
 a delivery, apply it whole, move it, read it.
+`ScriptedHost`: a package host that sends frames written ahead, for a session's tests of a host
+that breaks the rules.
 """
 
+import io
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import IO
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from fcon_sdk.boundary.frames import Frame, read_frame, write_frame
+from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data.reading import ReadSettings, start_read
 from fcon_server.data.versions import Dataset
 from fcon_server.delivery import ledger, order, recording, sending
 from fcon_server.delivery.order import BeingDelivered, Paused, Started, WaitingBehind
+from fcon_server.hosting.process import Crash, StopReason, crash_of
 from fcon_server.store.context import Context
 from fcon_server.store.tables import CATALOG_DEFINITION, CATALOG_ENTRY, DELIVERY, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store, Transaction
@@ -188,3 +195,36 @@ class Ledger:
         """Runs `work` in a transaction of the tenant's own and gives what it gives."""
         with self.store.transaction(self.tenant) as tx:
             return work(tx)
+
+
+class ScriptedHost:
+    """A host that sends frames written ahead, whatever it is told, and keeps what the supervisor sent it."""
+
+    def __init__(self, *frames: tuple[dict[str, object], bytes], broken: bool = False) -> None:
+        self.incoming: IO[bytes] = io.BytesIO()
+        for header, body in frames:
+            write_frame(self.incoming, header, body)
+        self.incoming.seek(0)
+        self.outgoing: IO[bytes] = _BrokenPipe() if broken else io.BytesIO()
+        self.redactor = Redactor()
+        self.stopped_for: StopReason | None = None
+
+    def stop(self, why: StopReason) -> None:
+        """Remembers why it was stopped."""
+        self.stopped_for = why
+
+    def ended(self, timeout_s: float = 10.0) -> Crash:
+        """Its end: exited with status 1, or stopped as it was told."""
+        return crash_of(1, self.stopped_for)
+
+    def told(self) -> list[Frame]:
+        """The frames the supervisor sent it."""
+        self.outgoing.seek(0)
+        return list(iter(lambda: read_frame(self.outgoing), None))
+
+
+class _BrokenPipe(io.BytesIO):
+    """A pipe whose reader has gone."""
+
+    def write(self, data: object) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]  # refuses everything
+        raise BrokenPipeError

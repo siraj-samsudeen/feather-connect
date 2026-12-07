@@ -163,6 +163,35 @@ def _checked(
     return passing, set_aside
 
 
+class _PackageLog:
+    """The lines one task's package logged, logged by the supervisor masked again, up to `LOGGED_LINES`."""
+
+    def __init__(self, claimed: ClaimedTask, redactor: Redactor) -> None:
+        self.claimed = claimed
+        self.redactor = redactor
+        self.logged = 0
+
+    def log(self, frame: Frame) -> None:
+        """Logs a line the package logged, masked again: package code can bypass the host's own masking.
+
+        Past `LOGGED_LINES` in one task, lines are dropped, with one line saying so, so a package
+        that logs without end can't fill the worker's log.
+        """
+        self.logged += 1
+        if self.logged > LOGGED_LINES:
+            if self.logged == LOGGED_LINES + 1:
+                _log.warning("task %s logged more than %d lines; the rest are dropped", self.claimed.id, LOGGED_LINES)
+            return
+        level = logging.getLevelNamesMapping().get(str(frame.header.get("level")), logging.WARNING)
+        _log.log(
+            level,
+            "task %s, %s: %s",
+            self.claimed.id,
+            self.redactor.text(str(frame.header.get("logger"))),
+            self.redactor.text(str(frame.header.get("message"))),
+        )
+
+
 class _Session:
     """The supervisor's half of one read task: its host, its read, its claim, and what it has done so far."""
 
@@ -174,7 +203,7 @@ class _Session:
         self.engine = engine
         self.done = ReadEnding("done")
         self.redactor = Redactor(request.secrets.values())
-        self.logged = 0
+        self.package_log = _PackageLog(claimed, self.redactor)
 
     def send(self, kind: str, body: bytes = b"", /, **fields: object) -> None:
         """Sends the host one frame."""
@@ -232,47 +261,53 @@ class _Session:
         self.send("lookup_result", answer)
 
     def log(self, frame: Frame) -> None:
-        """Logs a line the package logged, masked again: package code can bypass the host's own masking.
-
-        Past `LOGGED_LINES` in one task, lines are dropped, with one line saying so, so a package
-        that logs without end can't fill the worker's log.
-        """
-        self.logged += 1
-        if self.logged > LOGGED_LINES:
-            if self.logged == LOGGED_LINES + 1:
-                _log.warning("task %s logged more than %d lines; the rest are dropped", self.claimed.id, LOGGED_LINES)
-            return
-        level = logging.getLevelNamesMapping().get(str(frame.header.get("level")), logging.WARNING)
-        _log.log(
-            level,
-            "task %s, %s: %s",
-            self.claimed.id,
-            self.redactor.text(str(frame.header.get("logger"))),
-            self.redactor.text(str(frame.header.get("message"))),
-        )
+        """Logs a line the package logged (`_PackageLog`)."""
+        self.package_log.log(frame)
 
     def ended(self, frame: Frame) -> ReadEnding:
         """The task's end as the host said it; raises `ProtocolError` for an outcome it does not know."""
-        outcome, wait = frame.header.get("outcome"), frame.header.get("retry_after_s")
-        if outcome not in _OUTCOMES:
-            raise ProtocolError(f"a task cannot end {outcome}")
-        if wait is not None and not (isinstance(wait, int | float) and 0 <= wait <= _LONGEST_WAIT_S):
-            raise ProtocolError(f"a wait of {wait} seconds is not one a task can ask for")
-        reason = frame.header.get("reason")
+        said = _said_end(frame, _OUTCOMES, "task", self.redactor)
         return replace(
             self.done,
-            outcome=cast(Outcome, outcome),
-            reason=None if reason is None else _storable(self.redactor.text(str(reason))),
-            retry_after=None if wait is None else timedelta(seconds=wait),
+            outcome=cast(Outcome, said.outcome),
+            reason=said.reason,
+            retry_after=said.retry_after,
             complete=frame.header.get("complete") is True,
             calls=self.done.calls + _count(frame.header.get("calls")),
         )
 
 
-def _next_frame(session: _Session, block_cap: int) -> Frame | None:
+@dataclass(frozen=True)
+class _SaidEnd:
+    """How a host said its task, or its block, ended: the outcome, the reason masked, the wait it asked for."""
+
+    outcome: str
+    reason: str | None
+    retry_after: timedelta | None
+
+
+def _said_end(frame: Frame, outcomes: frozenset[str], what: str, redactor: Redactor) -> _SaidEnd:
+    """The end an `end` frame says, its reason masked and cut; raises `ProtocolError` for an outcome not in `outcomes`.
+
+    `what` names what ended in the error: a task, or a block.
+    """
+    outcome, wait = frame.header.get("outcome"), frame.header.get("retry_after_s")
+    if outcome not in outcomes:
+        raise ProtocolError(f"a {what} cannot end {outcome}")
+    if wait is not None and not (isinstance(wait, int | float) and 0 <= wait <= _LONGEST_WAIT_S):
+        raise ProtocolError(f"a wait of {wait} seconds is not one a task can ask for")
+    reason = frame.header.get("reason")
+    return _SaidEnd(
+        outcome,
+        None if reason is None else _storable(redactor.text(str(reason))),
+        None if wait is None else timedelta(seconds=wait),
+    )
+
+
+def _next_frame(host: Host, block_cap: int) -> Frame | None:
     """The host's next frame; None when the host has gone (its stream ended, even inside a frame)."""
     try:
-        return read_frame(session.host.incoming, block_cap)
+        return read_frame(host.incoming, block_cap)
     except StreamEndedError:
         return None
 
@@ -281,7 +316,7 @@ def _converse(
     session: _Session, request: ReadRequest, dataset: Dataset, checks: DatasetChecks, lookups: Lookups
 ) -> ReadEnding:
     """Answers the host frame by frame until the task ends; raises `ProtocolError`, `LeaseLostError` and `_Lasting`."""
-    while (frame := _next_frame(session, request.block_cap)) is not None:
+    while (frame := _next_frame(session.host, request.block_cap)) is not None:
         match frame.type:
             case "block":
                 session.write_block(dataset, checks, frame)

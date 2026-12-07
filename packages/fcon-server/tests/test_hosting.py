@@ -19,15 +19,12 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import IO
 from uuid import UUID
 
 import pytest
-from server_kit import a_delivery
+from server_kit import ScriptedHost, a_delivery
 
 from fcon_sdk.boundary.blocks import CrossingRecord, encode_block
-from fcon_sdk.boundary.frames import Frame, read_frame, write_frame
-from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.core.shape import read_shape
 from fcon_sdk.values import Partition
 from fcon_server.data.blocks import decode_records
@@ -487,34 +484,6 @@ def test_a_host_that_stops_talking_but_runs_on_is_killed_when_its_end_is_awaited
     host.close()
 
     assert crash.caused_by_task
-
-
-class ScriptedHost:
-    """A host that sends frames written ahead, whatever it is told, and keeps what the supervisor sent it."""
-
-    def __init__(self, *frames: tuple[dict[str, object], bytes], broken: bool = False) -> None:
-        self.incoming: IO[bytes] = io.BytesIO()
-        for header, body in frames:
-            write_frame(self.incoming, header, body)
-        self.incoming.seek(0)
-        self.outgoing: IO[bytes] = _BrokenPipe() if broken else io.BytesIO()
-        self.redactor = Redactor()
-        self.stopped_for: StopReason | None = None
-
-    def stop(self, why: StopReason) -> None:
-        self.stopped_for = why
-
-    def ended(self, timeout_s: float = 10.0) -> Crash:
-        return crash_of(1, self.stopped_for)
-
-    def told(self) -> list[Frame]:
-        self.outgoing.seek(0)
-        return list(iter(lambda: read_frame(self.outgoing), None))
-
-
-class _BrokenPipe(io.BytesIO):
-    def write(self, data: object) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]  # refuses everything
-        raise BrokenPipeError
 
 
 def block(*records: CrossingRecord, **header: object) -> tuple[dict[str, object], bytes]:

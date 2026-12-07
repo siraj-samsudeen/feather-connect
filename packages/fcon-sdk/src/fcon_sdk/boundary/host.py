@@ -23,12 +23,14 @@ from typing import IO, cast
 
 from fcon_sdk.boundary.blocks import CrossingRecord, encode_block
 from fcon_sdk.boundary.context import HostContext, Wire, cut, masked_record
-from fcon_sdk.boundary.frames import BLOCK_CAP, ProtocolError, read_frame
+from fcon_sdk.boundary.delivering import decode_changes, encode_outcomes
+from fcon_sdk.boundary.frames import BLOCK_CAP, Frame, ProtocolError, read_frame
 from fcon_sdk.boundary.secrets import Redactor
-from fcon_sdk.changes import Block, Fail, Record, Retry, SourceChange
+from fcon_sdk.changes import Block, BlockKind, ChangeBlock, Fail, Outcome, Outcomes, Record, Retry, SourceChange
 from fcon_sdk.contract import check_contract
+from fcon_sdk.core.sending import outcomes_of
 from fcon_sdk.core.shape import invalid_reasons
-from fcon_sdk.declarations import Dataset
+from fcon_sdk.declarations import Dataset, Route
 from fcon_sdk.engine.delivering import PROGRAMMING_ERRORS
 from fcon_sdk.engine.reading import transformed
 from fcon_sdk.errors import FlowCodeError
@@ -57,24 +59,68 @@ class ReadTask:
     def from_header(cls, header: Mapping[str, JsonValue]) -> ReadTask:
         """The task a `read` frame's header describes."""
         spelled = cast(dict[str, JsonValue] | None, header.get("partition"))
-        partition = None
-        if spelled is not None:
-            starts, ends = (cast(str | None, spelled.get(name)) for name in ("starts_at", "ends_at"))
-            partition = Partition(
-                cast(dict[str, JsonValue], spelled["values"]),
-                None if starts is None else datetime.fromisoformat(starts),
-                None if ends is None else datetime.fromisoformat(ends),
-            )
         return cls(
             package=cast(str, header["package"]),
             contract=cast(int, header["contract"]),
             modules=tuple(cast(list[str], header["modules"])),
             dataset=cast(str, header["dataset"]),
             position=header.get("position"),
-            partition=partition,
+            partition=None if spelled is None else _partition(spelled),
             settings=cast(dict[str, dict[str, object]], header.get("settings") or {}),
             secrets=cast(dict[str, str], header.get("secrets") or {}),
             block_cap=cast(int, header.get("block_cap") or BLOCK_CAP),
+        )
+
+
+def _partition(spelled: Mapping[str, JsonValue]) -> Partition:
+    """A partition as the supervisor spells it: its values, and its range in ISO 8601."""
+    starts, ends = (cast(str | None, spelled.get(name)) for name in ("starts_at", "ends_at"))
+    return Partition(
+        cast(dict[str, JsonValue], spelled["values"]),
+        None if starts is None else datetime.fromisoformat(starts),
+        None if ends is None else datetime.fromisoformat(ends),
+    )
+
+
+@dataclass(frozen=True)
+class DeliverTask:
+    """A `deliver` task as the supervisor sends it: whose package, which route, its settings and secrets, and the block.
+
+    The block's changes come in the frame's body; the header describes the block: its delivery,
+    number, slice, kind and key, and whether the delivery is being reversed.
+    """
+
+    package: str
+    contract: int
+    modules: tuple[str, ...]
+    route: str  # its name in the package
+    settings: Mapping[str, Mapping[str, object]]  # by layer: "project", "environment"
+    secrets: Mapping[str, str]
+    block_cap: int
+    delivery_id: str
+    block_no: int
+    partition: Partition
+    kind: BlockKind
+    block_key: str
+    reverse: bool
+
+    @classmethod
+    def from_header(cls, header: Mapping[str, JsonValue]) -> DeliverTask:
+        """The task a `deliver` frame's header describes."""
+        return cls(
+            package=cast(str, header["package"]),
+            contract=cast(int, header["contract"]),
+            modules=tuple(cast(list[str], header["modules"])),
+            route=cast(str, header["route"]),
+            settings=cast(dict[str, dict[str, object]], header.get("settings") or {}),
+            secrets=cast(dict[str, str], header.get("secrets") or {}),
+            block_cap=cast(int, header.get("block_cap") or BLOCK_CAP),
+            delivery_id=cast(str, header["delivery_id"]),
+            block_no=cast(int, header["block_no"]),
+            partition=_partition(cast(dict[str, JsonValue], header["partition"])),
+            kind=cast(BlockKind, header["kind"]),
+            block_key=cast(str, header["block_key"]),
+            reverse=header.get("reverse") is True,
         )
 
 
@@ -164,9 +210,8 @@ def _dataset(task: ReadTask) -> Dataset:
     return found
 
 
-def _settings(task: ReadTask, dataset: Dataset) -> Settings | None:
-    """The source's settings in force for this task: the claim's values and the handed-over secrets."""
-    settings_class = dataset.source.settings
+def _settings(task: ReadTask | DeliverTask, settings_class: type[Settings] | None) -> Settings | None:
+    """A connector's settings in force for this task: the claim's values and the handed-over secrets."""
     if settings_class is None:
         return None
     return settings_class.resolve(
@@ -183,41 +228,110 @@ def _run_read(task: ReadTask, wire: Wire) -> dict[str, object] | None:
     """
     try:
         dataset = _dataset(task)
-        with HostContext(_settings(task, dataset), dataset.name, wire) as ctx:
+        with HostContext(_settings(task, dataset.source.settings), dataset.name, wire) as ctx:
             ending = _read(task, dataset, ctx, wire)
             return None if ending is None else ending | {"calls": ctx.http.take_calls()}
-    except ProtocolError, MemoryError:
+    except MemoryError:
         raise
-    except Retry as err:
+    except Exception as err:  # noqa: BLE001  # every error of the package's classed, as `_ended` says
+        return _ended(err, "the source asked to try again")
+
+
+def _ended(err: Exception, asked: str) -> dict[str, object]:
+    """How a task its package's error stopped ended, as the `end` frame's fields.
+
+    `Retry` is passing with its wait (`asked` its reason when it gives none); `Fail`, a package
+    that cannot be used and a programming error are lasting; any other error is passing (#49
+    round 2 fix 1). A traceback is the reason of the last two.
+    """
+    if isinstance(err, Retry):
         wait = None if err.after is None else err.after.total_seconds()
-        return {"outcome": "passing", "reason": err.reason or "the source asked to try again", "retry_after_s": wait}
-    except Fail as err:
+        return {"outcome": "passing", "reason": err.reason or asked, "retry_after_s": wait}
+    if isinstance(err, Fail):
         return {"outcome": "lasting", "reason": err.reason}
-    except FlowCodeError as err:
+    if isinstance(err, FlowCodeError):
         return {"outcome": "lasting", "reason": f"{err.code}: {err}"}
-    except PROGRAMMING_ERRORS as err:
-        return {"outcome": "lasting", "reason": "".join(traceback.format_exception(err)).strip()}
-    except Exception as err:  # noqa: BLE001  # an unclassified error is a passing one (#49 round 2 fix 1)
-        return {"outcome": "passing", "reason": "".join(traceback.format_exception(err)).strip()}
+    traceback_text = "".join(traceback.format_exception(err)).strip()
+    return {"outcome": "lasting" if isinstance(err, PROGRAMMING_ERRORS) else "passing", "reason": traceback_text}
+
+
+def _route(task: DeliverTask) -> Route:
+    """The task's route, from the package's declarations; raises `FlowCodeError` when it is not declared."""
+    check_contract(task.package, task.contract)
+    found = next((each for each in import_declarations(*task.modules).routes if each.local_name == task.route), None)
+    if found is None:
+        raise FlowCodeError(
+            "route-not-declared",
+            task.package,
+            f"the package declares no route {task.route}",
+            "Install the package version that declares it.",
+        )
+    return found
+
+
+def _masked_outcomes(redactor: Redactor, outcomes: Outcomes) -> Outcomes:
+    """The outcomes with every secret masked in their destination ids and reasons, each cut to a header's text."""
+    return Outcomes(
+        {
+            change_id: Outcome(
+                each.status,
+                None if each.dest_id is None else cut(redactor.text(each.dest_id)),
+                reason=None if each.reason is None else cut(redactor.text(each.reason)),
+            )
+            for change_id, each in outcomes.items()
+        }
+    )
+
+
+def _run_deliver(task: DeliverTask, body: bytes, wire: Wire) -> tuple[str, bytes, dict[str, object]]:
+    """Sends the block to the route's destination and gives the frame that answers: `outcomes`, or `end`.
+
+    Raises `ProtocolError` for a body the hub never sends, and `MemoryError`.
+    """
+    changes = tuple(decode_changes(body))
+    block = ChangeBlock(task.delivery_id, task.block_no, task.partition, task.kind, task.block_key, changes)
+    try:
+        route = _route(task)
+        with HostContext(_settings(task, route.destination.settings), route.local_name, wire) as ctx:
+            outcomes = outcomes_of(route.destination, ctx, block, reversing=task.reverse)
+    except MemoryError:
+        raise
+    except Exception as err:  # noqa: BLE001  # every error of the package's classed, as `_ended` says
+        return "end", b"", _ended(err, "the destination asked to try again")
+    return "outcomes", encode_outcomes(_masked_outcomes(wire.redactor, outcomes)), {}
+
+
+def _run(frame: Frame, wire: Wire) -> tuple[str, bytes, dict[str, object]] | None:
+    """Runs the task the frame asks for, and gives the frame that ends it; None for a read the supervisor stopped.
+
+    Raises `ProtocolError` for a frame that is not a task.
+    """
+    if frame.type == "read":
+        task = ReadTask.from_header(frame.header)
+        wire.body_cap, wire.redactor = task.block_cap, Redactor(task.secrets.values())
+        ending = _run_read(task, wire)
+        return None if ending is None else ("end", b"", ending)
+    if frame.type == "deliver":
+        task = DeliverTask.from_header(frame.header)
+        wire.body_cap, wire.redactor = task.block_cap, Redactor(task.secrets.values())
+        return _run_deliver(task, frame.body, wire)
+    raise ProtocolError(f"the host was asked for {frame.type}, not a task")
 
 
 def serve(incoming: IO[bytes], outgoing: IO[bytes]) -> None:
-    """Serves `read` tasks one after another until the supervisor closes the wire.
+    """Serves `read` and `deliver` tasks one after another until the supervisor closes the wire.
 
     Raises `ProtocolError` for a frame that is not a task or an answer it expects, and
     `SystemExit` after reporting that it ran out of memory.
     """
     wire = Wire(incoming, outgoing)
     while (frame := read_frame(incoming)) is not None:
-        if frame.type != "read":
-            raise ProtocolError(f"the host was asked for {frame.type}, not a task")
-        task = ReadTask.from_header(frame.header)
-        wire.body_cap, wire.redactor = task.block_cap, Redactor(task.secrets.values())
         try:
-            ending = _run_read(task, wire)
-            if ending is not None:
-                reason = ending.get("reason")
-                wire.send("end", **ending | ({} if reason is None else {"reason": cut(str(reason))}))
+            answer = _run(frame, wire)
+            if answer is not None:
+                kind, body, fields = answer
+                reason = fields.get("reason")
+                wire.send(kind, body, **fields | ({} if reason is None else {"reason": cut(str(reason))}))
         except MemoryError:
             wire.send("crash", kind="out_of_memory")
             raise SystemExit(OUT_OF_MEMORY_EXIT) from None
