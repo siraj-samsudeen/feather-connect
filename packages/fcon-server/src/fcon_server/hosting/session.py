@@ -1,4 +1,4 @@
-"""One read task through a package host: hand it over, check each block again, write it fenced, class how it ended.
+"""One read task, or one block of a deliver task, through a package host: hand it over, check what comes back, class how it ended.
 
 Host-boundary decisions 3, 5, 6 and 7. The supervisor sends the host the task with the settings
 values read at the claim and the secrets chosen for it, then answers frame by frame: a log line
@@ -8,6 +8,11 @@ with its reason, and the rest written through #35's `Read.add_block` in a transa
 renews the task's lease (#42 round 2: fencing covers every write), whose cancel flag goes back
 in the `ack`. The task's end is given to the caller, the workers (#45), as a `ReadEnding` to turn
 into the engine's finish, retry, fail or cancel.
+
+A deliver task's block (engine-tasks, decision 7) goes in one `deliver` frame with its changes
+as Arrow; the host answers with the destination's outcomes, which `run_deliver` checks against
+the block's change ids and statuses (a host could lie), or with an `end`. The deliver task
+(`fcon_server.worker.deliveries`) records each block's answers through the ledger.
 """
 
 import json
@@ -15,12 +20,15 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import IO, Literal, Protocol, cast
+from typing import IO, Literal, Protocol, cast, get_args
 
+from fcon_sdk import changes as sdk
 from fcon_sdk.boundary.blocks import CrossingRecord, decode_block, encode_block
 from fcon_sdk.boundary.context import masked_record
+from fcon_sdk.boundary.delivering import decode_outcomes, encode_changes
 from fcon_sdk.boundary.frames import BLOCK_CAP, Frame, ProtocolError, StreamEndedError, read_frame, write_frame
 from fcon_sdk.boundary.secrets import Redactor
+from fcon_sdk.changes import ChangeBlock, Outcomes, Status
 from fcon_sdk.core.keys import record_key
 from fcon_sdk.core.partitions import slice_values
 from fcon_sdk.core.shape import Shape, invalid_reasons
@@ -422,3 +430,133 @@ def _log_ending(claimed: ClaimedTask, request: ReadRequest, ending: ReadEnding) 
         ending.set_aside_count,
         ending.calls,
     )
+
+
+@dataclass(frozen=True)
+class DeliverRequest:
+    """What the host is handed for each block of a deliver task: the package, the route, the settings and secrets.
+
+    `route` is the route's name in the package; `reverse` says the delivery is being reversed.
+    """
+
+    package: str
+    contract: int
+    modules: tuple[str, ...]
+    route: str
+    reverse: bool = False
+    settings: Mapping[str, Mapping[str, object]] = field(default_factory=dict[str, Mapping[str, object]])
+    secrets: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
+    block_cap: int = BLOCK_CAP
+
+
+type DeliverOutcome = Literal["done", "passing", "lasting", "crashed"]
+_BLOCK_ENDS = frozenset({"passing", "lasting"})  # how a host may say a block could not be sent
+_STATUSES = frozenset(get_args(Status.__value__))
+
+
+@dataclass(frozen=True)
+class DeliverEnding:
+    """How one block's delivery ended: done with the destination's outcomes by change id, or why not.
+
+    `retry_after` is the wait a passing end asked for; `crash` says how a host that ended without
+    saying so ended.
+    """
+
+    outcome: DeliverOutcome
+    outcomes: Outcomes = field(default_factory=Outcomes)
+    reason: str | None = None
+    retry_after: timedelta | None = None
+    crash: Crash | None = None
+
+
+def _checked_outcomes(block: ChangeBlock, body: bytes, cap: int, redactor: Redactor) -> Outcomes:
+    """The host's outcomes, when they answer each change of the block once, with a status the SDK knows.
+
+    Destination ids and reasons are masked and cut. Raises `ProtocolError` otherwise, and for a
+    body that does not decode.
+    """
+    asked = [change.change_id for change in block.changes]
+    known = set(asked)
+    answered = Outcomes()
+    for each in decode_outcomes(body, DECODED_PER_BODY * cap):
+        if each.change_id not in known:
+            raise ProtocolError(f"an outcome answers {each.change_id}, a change the block does not have")
+        if each.change_id in answered:
+            raise ProtocolError(f"the change {each.change_id} was answered twice")
+        if each.status not in _STATUSES:
+            raise ProtocolError(f"a change cannot be {each.status}")
+        answered[each.change_id] = sdk.Outcome(
+            cast(Status, each.status),
+            None if each.dest_id is None else _storable(redactor.text(each.dest_id)),
+            reason=None if each.reason is None else _storable(redactor.text(each.reason)),
+        )
+    if missing := [change_id for change_id in asked if change_id not in answered]:
+        raise ProtocolError(f"{len(missing)} change(s) of the block were not answered, the first {missing[0]}")
+    return answered
+
+
+def _deliver_fields(request: DeliverRequest, block: ChangeBlock) -> dict[str, object]:
+    """The `deliver` frame's fields: the request's, and the block's description."""
+    return {
+        "package": request.package,
+        "contract": request.contract,
+        "modules": list(request.modules),
+        "route": request.route,
+        "settings": {layer: dict(values) for layer, values in request.settings.items()},
+        "secrets": dict(request.secrets),
+        "block_cap": request.block_cap,
+        "delivery_id": block.delivery_id,
+        "block_no": block.block_no,
+        "partition": _spelled(block.partition),
+        "kind": block.kind,
+        "block_key": block.block_key,
+        "reverse": request.reverse,
+    }
+
+
+def _block_answer(host: Host, request: DeliverRequest, block: ChangeBlock, package_log: _PackageLog) -> DeliverEnding:
+    """Answers the host's log lines until it answers the block; raises `ProtocolError` for anything else it sends."""
+    while (frame := _next_frame(host, request.block_cap)) is not None:
+        match frame.type:
+            case "log":
+                package_log.log(frame)
+            case "outcomes":
+                outcomes = _checked_outcomes(block, frame.body, request.block_cap, package_log.redactor)
+                return DeliverEnding("done", outcomes)
+            case "end":
+                said = _said_end(frame, _BLOCK_ENDS, "block", package_log.redactor)
+                return DeliverEnding(
+                    cast(DeliverOutcome, said.outcome), reason=said.reason, retry_after=said.retry_after
+                )
+            case "crash":
+                return DeliverEnding("crashed", crash=host.ended())
+            case other:
+                raise ProtocolError(f"the host sent {other}")
+    return DeliverEnding("crashed", crash=host.ended())
+
+
+def run_deliver(host: Host, claimed: ClaimedTask, request: DeliverRequest, block: ChangeBlock) -> DeliverEnding:
+    """Sends one block of the claimed deliver task through `host`, and gives how it ended.
+
+    The block goes in one `deliver` frame; the host answers with the destination's outcomes,
+    checked against the block's change ids, or an `end` saying why it could not. A host that
+    breaks the protocol is stopped and the block ends lasting; one that went has crashed. Reasons
+    and destination ids are cut and masked of the request's secrets.
+    """
+    redactor = Redactor(request.secrets.values())
+    host.redactor = host.redactor.joined(request.secrets.values())
+    try:
+        write_frame(
+            host.outgoing,
+            {"type": "deliver", **_deliver_fields(request, block)},
+            encode_changes(block.changes),
+            request.block_cap,
+        )
+        ending = _block_answer(host, request, block, _PackageLog(claimed, redactor))
+    except ProtocolError as err:
+        host.stop("protocol")
+        reason = _storable(redactor.text(f"the package host broke the protocol: {err}"))
+        ending = DeliverEnding("lasting", reason=reason)
+    except OSError:  # the host went while the supervisor was talking to it (a broken pipe; on Windows, errno 22)
+        ending = DeliverEnding("crashed", crash=host.ended())
+    return ending
