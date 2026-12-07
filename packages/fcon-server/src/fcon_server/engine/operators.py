@@ -17,14 +17,26 @@ from fcon_server.store.transaction import Transaction
 
 @dataclass(frozen=True)
 class _Task:
-    """A task's state, kind and run, as an operator's action reads it."""
+    """A task's state, kind, run and delivery, as an operator's action reads it."""
 
     state: str
     kind: str
     run_id: UUID | None
+    delivery_id: UUID | None
 
 
-_TASK = "SELECT state, kind, run_id FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+_TASK = "SELECT state, kind, run_id, delivery_id FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+_OPEN_OF_DELIVERY = """
+    SELECT 1 AS found FROM fcon.task
+    WHERE tenant_id = %(tenant_id)s AND delivery_id = %(delivery_id)s AND state IN ('queued', 'claimed', 'waiting')
+"""
+
+
+@dataclass(frozen=True)
+class _Found:
+    """A row a query found."""
+
+    found: int
 
 
 @dataclass(frozen=True)
@@ -70,7 +82,8 @@ def retry_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
     its host crashes (engine-workers, design decision 4).
 
     A failed run is final (#42 round 3 fix 5): its plan, read and seal tasks are retried by a new
-    run started by hand. Raises `StateMoveError` for any other task, `NotFoundError` for none, and
+    run started by hand. Raises `StateMoveError` for any other task, or a deliver task whose
+    delivery has an open task already (one per delivery), `NotFoundError` for none, and
     `ChangedBySomeoneElseError` when it is no longer at `row_version`.
     """
     task = _read_task(tx, task_id)
@@ -79,6 +92,8 @@ def retry_task(tx: Transaction, task_id: UUID, row_version: int) -> None:
             f"only a failed deliver task, or a failed seal task of a day's run still open, is retried: "
             f"this is a {task.state} {task.kind} task"
         )
+    if task.delivery_id is not None and tx.fetch_one(_Found, _OPEN_OF_DELIVERY, {"delivery_id": task.delivery_id}):
+        raise StateMoveError("the delivery has an open task already")  # `fcon data retry <delivery>` added one
     tx.update(
         TASK,
         {"id": task_id},
