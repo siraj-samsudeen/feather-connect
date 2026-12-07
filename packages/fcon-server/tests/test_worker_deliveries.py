@@ -668,3 +668,33 @@ class TestADatabaseError:
 
         assert warehouse.attempts(delivery_id) == [Attempt("running", None)]  # its next start ends it crashed
         assert (warehouse.task(claimed.id).state, warehouse.task(claimed.id).tries_spent) == ("queued", 0)
+
+
+def test_a_retried_task_whose_failed_deliverys_slice_cannot_be_read_fails_again(
+    warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch, force_task: Callable[..., None]
+):
+    delivery_id = warehouse.seal(1)
+    warehouse.switch("refuse")
+    claimed = warehouse.claimed()
+    deliver(warehouse, claimed, host)
+    force_task(warehouse.tenant, claimed.id, state="queued")  # an operator's `fcon retry`
+
+    def unreadable(*_: object) -> None:
+        raise SnapshotError("the base of commit 1 expired")
+
+    monkeypatch.setattr("fcon_server.delivery.order.start", unreadable)
+
+    deliver(warehouse, warehouse.claimed(), host)
+
+    assert (warehouse.state(delivery_id), warehouse.task(claimed.id).state) == ("failed", "failed")
+    assert warehouse.task_errors(claimed.id)[-1] == Attempt("failed", "the base of commit 1 expired")
+
+
+def test_the_hosts_output_is_counted_afresh_for_each_deliver_task(warehouse: Warehouse, host: Host):
+    warehouse.seal(1)
+    claimed = warehouse.claimed()
+    host.process.lines_logged = 99  # what an earlier task's package printed
+
+    deliver(warehouse, claimed, host)
+
+    assert host.process.lines_logged == 0

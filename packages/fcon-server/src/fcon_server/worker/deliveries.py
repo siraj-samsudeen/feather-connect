@@ -25,7 +25,7 @@ claim's token or a record.
 import logging
 import random
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from uuid import UUID
 
@@ -119,15 +119,17 @@ def _delivery_of(claimed: ClaimedTask) -> UUID:
     return claimed.delivery_id
 
 
-def _request(tx: Transaction, code: HostedCode, route_id: UUID, *, reverse: bool) -> DeliverRequest:
-    """What the host is handed for each block: the package, the route by its name in the package, whether to reverse.
+def _request(tx: Transaction, code: HostedCode, route_id: UUID) -> DeliverRequest:
+    """What the host is handed for each block: the package and the route by its name in the package.
+
+    Whether to reverse is set once the delivery has started, from the state it started in.
 
     Settings values and secrets are an environment's (area 2): none are handed yet, as for reads.
     """
     found = tx.fetch_one(_Route, _ROUTE, {"id": route_id})
     assert found is not None  # noqa: S101 - a delivery's route is in its tenant's catalog (a foreign key)
     local = found.name.removeprefix(f"{found.package}.")
-    return DeliverRequest(code.hosted.package, code.contract, (code.module,), local, reverse=reverse)
+    return DeliverRequest(code.hosted.package, code.contract, (code.module,), local)
 
 
 @dataclass(frozen=True)
@@ -185,9 +187,9 @@ def run_deliver(  # noqa: PLR0913  # what one deliver task needs, its blocks' ti
     """
     claimed = task.claimed
     delivery_id = _delivery_of(claimed)
+    host.process.lines_logged = 0  # the host's output is capped per task, as a read's is
     with store.transaction(context) as tx:
-        delivery = ledger.read(tx, delivery_id)
-        request = _request(tx, code, delivery.route_id, reverse=delivery.state == "reversing")
+        request = _request(tx, code, ledger.read(tx, delivery_id).route_id)
     try:
         ended = _delivered(store, context, task, host, request, _Timing(jitter, block_time_limit_s))
     except LeaseLostError:
@@ -213,15 +215,18 @@ def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the 
     try:
         with store.transaction(context) as tx:
             answer = _start(tx, task.claimed)
+            started_state = ledger.read(tx, _delivery_of(task.claimed)).state
     except StateMoveError:
         return _not_startable(store, context, task, timing.jitter)
     except SnapshotError as err:  # the delivery fails too, so its route and slice do not wait behind it
         with store.transaction(context) as tx:
-            recording.fail_unstarted(tx, _delivery_of(task.claimed), str(err))
+            if ledger.read(tx, _delivery_of(task.claimed)).state == "waiting":  # a retried one is failed already
+                recording.fail_unstarted(tx, _delivery_of(task.claimed), str(err))
             fail(tx, task.claimed, LastingError(str(err)))
         return "failed"
     if isinstance(answer, Started):
         package_log = PackageLog(task.claimed, Redactor(request.secrets.values()))
+        request = replace(request, reverse=started_state == "reversing")  # as it started, not as first read
         return _send(_Sending(store, context, task, host, request, answer, timing, package_log))
     return _wait(store, context, task, answer, timing.jitter)
 
@@ -236,7 +241,7 @@ def _not_startable(store: Store, context: Context, task: RunningTask, jitter: Ji
     was added) is tried again, spending no try.
     """
     with store.transaction(context) as tx:
-        state = ledger.read(tx, _delivery_of(task.claimed)).state
+        state = ledger.read(tx, _delivery_of(task.claimed), held=True).state  # a move racing this one waits for it
         if state in _ENDED_BY_ITS_SENDER:
             finish(tx, task.claimed)
             return "done"
