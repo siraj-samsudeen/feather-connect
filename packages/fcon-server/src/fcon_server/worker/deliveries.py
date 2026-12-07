@@ -15,9 +15,10 @@ A failed delivery whose task an operator retried (`fcon retry`) is moved to wait
 fresh tries. Each block not done is marked started, its changes read (children split out, unless
 reversing), sent in one `deliver` frame (`session.run_deliver`) while a timer keeps the attempt's
 lease alive, and its answers recorded. A host crash ends the attempt with a passing error and is
-counted on the task, the third failing both; a host over its time limit is a passing error. A
-lost lease, the task's or the attempt's, writes nothing more: the delivery's next start ends the
-attempt. One line is logged per ending, naming the tenant, task, delivery and route, never the
+counted on the task, the third failing both; a host over its time limit is a passing error; a
+slice or records that can no longer be read fail both as lasting. A lost task lease writes
+nothing more; a lost attempt lease queues the task again, and the delivery's next start ends the
+attempt. An error of the hub's own leaves the task to the sweeper. One line is logged per ending, naming the tenant, task, delivery and route, never the
 claim's token or a record.
 """
 
@@ -30,6 +31,7 @@ from uuid import UUID
 
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Outcomes
+from fcon_server.data.snapshot import SnapshotError
 from fcon_server.delivery import ledger, operating, order, outgoing, parents, recording, sending
 from fcon_server.delivery.ledger import StateMoveError
 from fcon_server.delivery.order import BeingDelivered, Paused, Started, WaitingBehind
@@ -48,6 +50,7 @@ from fcon_server.engine.claims import ClaimedTask
 from fcon_server.hosting import session
 from fcon_server.hosting.session import DeliverEnding, DeliverRequest
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store, Transaction
 from fcon_server.worker.hosts import Host, HostedCode
 from fcon_server.worker.reads import CRASHED, OVER_TIME, RunningTask
@@ -57,6 +60,7 @@ log = logging.getLogger("fcon.worker")
 type Jitter = Callable[[], float]
 _ENDED_BY_ITS_SENDER = frozenset({"applied", "reversed"})  # a delivery that cannot start, ended meanwhile
 GIVEN_UP = "given up"
+ATTEMPT_LEASE_LOST = "the delivery's attempt lease was lost"
 
 
 @dataclass(frozen=True)
@@ -131,16 +135,34 @@ def run_deliver(  # noqa: PLR0913  # what one deliver task needs, and the jitter
         delivery = ledger.read(tx, delivery_id)
         request = _request(tx, code, delivery.route_id, reverse=delivery.state == "reversing")
     try:
-        with store.transaction(context) as tx:
-            answer = _start(tx, delivery_id)
-    except StateMoveError:
-        _log_ended(claimed, delivery_id, request.route, _not_startable(store, context, task))
-        return
-    if isinstance(answer, Started):
-        ended = _send(_Sending(store, context, task, host, request, answer, jitter))
-    else:
-        ended = _wait(store, context, task, answer, jitter)
+        ended = _delivered(store, context, task, host, request, jitter)
+    except StoreError:
+        raise
+    except Exception as err:  # noqa: BLE001  # an error of the hub's own: the task is left to the sweeper
+        host.is_spent = True  # it may be waiting for an answer that never comes
+        ended = _given_up(claimed, f"an unexpected {type(err).__name__}")
     _log_ended(claimed, delivery_id, request.route, ended)
+
+
+def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the host is handed, its waits' jitter
+    store: Store, context: Context, task: RunningTask, host: Host, request: DeliverRequest, jitter: Jitter
+) -> str:
+    """Starts the task's delivery and sends it, or ends the task as the ledger's answer says; gives its state after.
+
+    A slice that can no longer be read fails the task as lasting, as `fcon data deliver` fails it.
+    """
+    try:
+        with store.transaction(context) as tx:
+            answer = _start(tx, _delivery_of(task.claimed))
+    except StateMoveError:
+        return _not_startable(store, context, task)
+    except SnapshotError as err:
+        with store.transaction(context) as tx:
+            fail(tx, task.claimed, LastingError(str(err)))
+        return "failed"
+    if isinstance(answer, Started):
+        return _send(_Sending(store, context, task, host, request, answer, jitter))
+    return _wait(store, context, task, answer, jitter)
 
 
 def _not_startable(store: Store, context: Context, task: RunningTask) -> str:
@@ -171,7 +193,9 @@ def _wait(
 def _send(sending_: _Sending) -> str:
     """Sends the started delivery's blocks not done and ends it with the task; gives the task's state after.
 
-    A lost attempt lease writes nothing more and gives `GIVEN_UP`.
+    Records that can no longer be read fail the attempt and the task as lasting. A lost attempt
+    lease records nothing more of the attempt, whose next start ends it crashed; the task is
+    queued again, spending no try.
     """
     store, context, attempt = sending_.store, sending_.context, sending_.attempt
     try:
@@ -188,7 +212,12 @@ def _send(sending_: _Sending) -> str:
                 recording.finish(tx, attempt)
             finish(tx, sending_.claimed)
     except sending.LeaseLostError:
-        return _given_up(sending_.claimed, "the delivery attempt's lease was lost")
+        with store.transaction(context) as tx:
+            error = PassingError(ATTEMPT_LEASE_LOST, spends_try=False)
+            return retry(tx, sending_.claimed, sending_.task.settings, error, sending_.jitter)
+    except (sending.RecordsGoneError, SnapshotError) as err:
+        with store.transaction(context) as tx:
+            return _failed(tx, sending_, "lasting", str(err), None)
     return "done"
 
 

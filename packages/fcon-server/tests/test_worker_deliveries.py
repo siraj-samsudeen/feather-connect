@@ -21,15 +21,17 @@ import pytest
 from server_kit import Ledger
 
 from fcon_server.data.reading import start_read
+from fcon_server.data.snapshot import SnapshotError
 from fcon_server.data.versions import Dataset
 from fcon_server.delivery import order
+from fcon_server.delivery.sending import RecordsGoneError
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.settings import default_settings
 from fcon_server.store.context import Context
 from fcon_server.store.ids import new_id
 from fcon_server.store.transaction import Store
-from fcon_server.worker.deliveries import run_deliver
+from fcon_server.worker.deliveries import ATTEMPT_LEASE_LOST, run_deliver
 from fcon_server.worker.hosts import Host, HostedCode, start_host
 from fcon_server.worker.reads import RunningTask
 
@@ -461,7 +463,9 @@ class TestALostLease:
         assert warehouse.attempts(delivery_id) == [Attempt("running", None)]
         assert warehouse.task(claimed.id).state == "claimed"
 
-    def test_an_attempt_whose_lease_was_lost_writes_nothing(self, warehouse: Warehouse, host: Host, database_url: str):
+    def test_an_attempt_whose_lease_was_lost_queues_the_task_spending_no_try(
+        self, warehouse: Warehouse, host: Host, database_url: str
+    ):
         delivery_id = warehouse.seal(1)
         warehouse.switch("hang")
         claimed = warehouse.claimed()
@@ -482,6 +486,58 @@ class TestALostLease:
 
         deliver(warehouse, claimed, host)
 
-        assert warehouse.attempts(delivery_id) == [Attempt("running", None)]
-        assert warehouse.task(claimed.id).state == "claimed"
-        assert warehouse.received() != []  # sent, so the next start finds the block maybe sent
+        assert warehouse.attempts(delivery_id) == [Attempt("running", None)]  # its next start ends it crashed
+        assert (warehouse.task(claimed.id).state, warehouse.task(claimed.id).tries_spent) == ("queued", 0)
+        assert warehouse.task_errors(claimed.id) == [Attempt("retried", ATTEMPT_LEASE_LOST)]
+
+
+class TestWhatCannotBeRead:
+    def test_a_slice_that_can_no_longer_be_read_fails_the_task(
+        self, warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
+    ):
+        delivery_id = warehouse.seal(1)
+        claimed = warehouse.claimed()
+
+        def unreadable(*_: object) -> None:
+            raise SnapshotError("the base of commit 1 expired")
+
+        monkeypatch.setattr("fcon_server.delivery.order.start", unreadable)
+
+        deliver(warehouse, claimed, host)
+
+        assert warehouse.task_errors(claimed.id) == [Attempt("failed", "the base of commit 1 expired")]
+        assert warehouse.state(delivery_id) == "waiting"
+
+    def test_records_that_can_no_longer_be_read_fail_the_attempt_and_the_task(
+        self, warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
+    ):
+        delivery_id = warehouse.seal(1)
+        claimed = warehouse.claimed()
+
+        def gone(*_: object) -> None:
+            raise RecordsGoneError("the record 1 is in version 1, which is lost")
+
+        monkeypatch.setattr("fcon_server.delivery.sending.block_changes", gone)
+
+        deliver(warehouse, claimed, host)
+
+        assert warehouse.attempts(delivery_id) == [Attempt("failed", "the record 1 is in version 1, which is lost")]
+        assert (warehouse.state(delivery_id), warehouse.task(claimed.id).state) == ("failed", "failed")
+
+
+def test_an_error_of_the_hubs_own_leaves_the_task_to_the_sweeper(
+    warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    warehouse.seal(1)
+    claimed = warehouse.claimed()
+
+    def broken(*_: object) -> None:
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr("fcon_server.delivery.outgoing.change_block", broken)
+
+    with caplog.at_level(logging.INFO, logger="fcon.worker"):
+        deliver(warehouse, claimed, host)
+
+    assert (warehouse.task(claimed.id).state, host.is_spent) == ("claimed", True)
+    assert f"task {claimed.id}: given up, an unexpected RuntimeError" in caplog.text
