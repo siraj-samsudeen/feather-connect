@@ -14,12 +14,11 @@ import logging
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
-from uuid import UUID
+from typing import cast
 
 from fcon_sdk.boundary.frames import ProtocolError
-from fcon_sdk.core.partitions import Field, Scheme, Values
-from fcon_sdk.values import JsonValue, Partition
+from fcon_sdk.core.partitions import Values
+from fcon_sdk.values import Partition
 from fcon_server.data.reading import Read, clean_up_read, start_read
 from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.attempts import (
@@ -37,6 +36,7 @@ from fcon_server.hosting import session
 from fcon_server.hosting.session import DatasetChecks, ReadEnding, ReadRequest
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store
+from fcon_server.worker.definitions import PartitionDefinition, change_kind, dataset_of, partition_of
 from fcon_server.worker.hosts import Host, HostedCode
 
 log = logging.getLogger("fcon.worker")
@@ -52,36 +52,6 @@ class NoLookups:
     def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
         """Refuses the lookup, which ends the read with a lasting error (the host broke no rule, but nothing can answer)."""
         raise ProtocolError(f"looking up {dataset} is not built yet")
-
-
-@dataclass(frozen=True)
-class _Partition:
-    """The task's partition, with its dataset's catalog entry and definition at the task's version."""
-
-    dataset_id: UUID
-    dataset_name: str
-    package: str
-    values: dict[str, JsonValue]
-    position: JsonValue
-    definition: dict[str, object]
-    package_version_id: UUID
-
-
-_PARTITION = """
-    SELECT dataset.id AS dataset_id, dataset.name AS dataset_name, dataset.package, partition."values",
-        partition.position, definition.definition, version.id AS package_version_id
-    FROM fcon.partition AS partition
-    JOIN fcon.catalog_entry AS dataset
-        ON dataset.tenant_id = partition.tenant_id AND dataset.id = partition.dataset_id
-    JOIN fcon.package_version AS version
-        ON version.tenant_id = dataset.tenant_id AND version.package = dataset.package AND version.version = %(version)s
-    JOIN fcon.catalog_definition AS definition
-        ON definition.tenant_id = version.tenant_id AND definition.package_version_id = version.id
-            AND definition.entry_id = dataset.id
-    WHERE partition.tenant_id = %(tenant_id)s AND dataset.tenant_id = %(tenant_id)s
-        AND version.tenant_id = %(tenant_id)s AND definition.tenant_id = %(tenant_id)s
-        AND partition.id = %(partition_id)s
-"""
 
 
 @dataclass(frozen=True)
@@ -102,26 +72,14 @@ def package_of(store: Store, context: Context, claimed: ClaimedTask) -> str:
     return found.package
 
 
-def _dataset(partition: _Partition) -> Dataset:
+def _dataset(partition: PartitionDefinition) -> Dataset:
     """What the read needs to know of the dataset, from its definition."""
-    definition = partition.definition
-    shape = cast(dict[str, object] | None, definition["shape"])
-    # Any: each a Field's own attributes, as the catalog wrote them
-    fields = cast(list[dict[str, Any]], definition["partition"])
-    return Dataset(
-        id=partition.dataset_id,
-        key_field=str(definition["key"]),
-        scheme=Scheme(tuple(Field(**each) for each in fields), str(definition["time_zone"])),
-        shape=None if shape is None else tuple(shape),
-        allows_empty=bool(definition["allow_empty"]),
-        package_version_id=partition.package_version_id,
-    )
+    return dataset_of(partition.dataset_id, partition.definition, partition.package_version_id)
 
 
-def _is_complete(partition: _Partition) -> bool:
+def _is_complete(partition: PartitionDefinition) -> bool:
     """Whether the dataset's change is found by reading it whole (`Full()`), so its read is complete."""
-    change = cast(dict[str, object] | None, partition.definition["change"])
-    return change is not None and change["kind"] == "full"
+    return change_kind(partition.definition) == "full"
 
 
 @dataclass(frozen=True)
@@ -133,16 +91,13 @@ class RunningTask:
     given_up: threading.Event = field(default_factory=threading.Event)
 
 
-def _partition_of(store: Store, context: Context, claimed: ClaimedTask) -> _Partition:
+def _partition_of(store: Store, context: Context, claimed: ClaimedTask) -> PartitionDefinition:
     """The claimed task's partition, with its dataset's entry and definition at the task's version."""
-    params = {"partition_id": claimed.partition_id, "version": claimed.package_version}
     with store.transaction(context) as tx:
-        partition = tx.fetch_one(_Partition, _PARTITION, params)
-    assert partition is not None  # noqa: S101 - a read task's partition and version are in its tenant's catalog
-    return partition
+        return partition_of(tx, claimed)
 
 
-def _request(code: HostedCode, partition: _Partition, complete: bool) -> ReadRequest:
+def _request(code: HostedCode, partition: PartitionDefinition, complete: bool) -> ReadRequest:
     """What the host is handed: the package, the dataset by its name in the package, and the slice or the position.
 
     Settings values and secrets are an environment's (area 2): none are handed yet.
