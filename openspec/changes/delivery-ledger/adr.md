@@ -6,7 +6,7 @@
 ## Review Summary
 
 The choices of this change that are hard to undo once deliveries exist are two new ADRs, both
-**proposed** until the owner decides at the merge. The rest are in `design.md`.
+**accepted** by the owner at the merge (7-Dec-2026). The rest are in `design.md`.
 
 ## In-Force ADRs Reviewed
 

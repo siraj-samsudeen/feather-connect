@@ -1,8 +1,8 @@
 # 0033. The delivery ledger: a delivery per route, slice and commit, each block marked done once
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-06
-- Decision-makers: the project owner (to decide at the merge of issue #36)
+- Decision-makers: the project owner (accepted 7-Dec-2026)
 - Decided in: issue #36 (build c of issue #31, points 6, 7, 9, 14 and 15)
 
 ## Context and Problem Statement

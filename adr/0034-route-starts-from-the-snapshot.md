@@ -1,8 +1,8 @@
 # 0034. A route starts, and restarts, from the snapshot as of the dataset's last commit
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-06
-- Decision-makers: the project owner (to decide at the merge of issue #36)
+- Decision-makers: the project owner (accepted 7-Dec-2026)
 - Decided in: issue #36 (issue #31 point 7 and round 2, fix 4)
 
 ## Context and Problem Statement
