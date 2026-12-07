@@ -74,3 +74,41 @@ def change_kind(definition: dict[str, object]) -> str | None:
     """How the dataset's change is found, as its definition says: "full", "cursor" or "events"."""
     change = cast(dict[str, object] | None, definition["change"])
     return None if change is None else str(change["kind"])
+
+
+@dataclass(frozen=True)
+class FlowDataset:
+    """A plan task's flow's dataset: its catalog entry, and its definition at the task's package version."""
+
+    dataset_id: UUID
+    definition: dict[str, object]
+    package_version_id: UUID
+
+
+# The flow's definition at the task's version names its dataset by its full name, in its package.
+_FLOW_DATASET = """
+    SELECT dataset.id AS dataset_id, definition.definition, version.id AS package_version_id
+    FROM fcon.catalog_entry AS flow
+    JOIN fcon.package_version AS version
+        ON version.tenant_id = flow.tenant_id AND version.package = flow.package AND version.version = %(version)s
+    JOIN fcon.catalog_definition AS flow_definition
+        ON flow_definition.tenant_id = version.tenant_id AND flow_definition.package_version_id = version.id
+            AND flow_definition.entry_id = flow.id
+    JOIN fcon.catalog_entry AS dataset
+        ON dataset.tenant_id = flow.tenant_id AND dataset.kind = 'dataset'
+            AND dataset.name = flow_definition.definition ->> 'dataset'
+    JOIN fcon.catalog_definition AS definition
+        ON definition.tenant_id = version.tenant_id AND definition.package_version_id = version.id
+            AND definition.entry_id = dataset.id
+    WHERE flow.tenant_id = %(tenant_id)s AND version.tenant_id = %(tenant_id)s
+        AND flow_definition.tenant_id = %(tenant_id)s AND dataset.tenant_id = %(tenant_id)s
+        AND definition.tenant_id = %(tenant_id)s AND flow.id = %(flow_id)s
+"""
+
+
+def flow_dataset_of(tx: Transaction, claimed: ClaimedTask) -> FlowDataset:
+    """The claimed plan task's flow's dataset, with its definition at the task's version."""
+    params = {"flow_id": claimed.flow_id, "version": claimed.package_version}
+    found = tx.fetch_one(FlowDataset, _FLOW_DATASET, params)
+    assert found is not None  # noqa: S101 - a task's flow and version are in its tenant's catalog, with its dataset
+    return found
