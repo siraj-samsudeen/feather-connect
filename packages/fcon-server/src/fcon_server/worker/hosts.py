@@ -3,9 +3,12 @@
 `start_host` starts `python -m fcon_sdk.boundary` with the package's `src` folder on its path and
 nothing of the worker's environment. The worker's `Host` adds whether the host is spent: once it
 crashed, was stopped or broke the protocol it is never given another task, so a crash is always
-one task's (engine-workers, design decision 3).
+one task's (engine-workers, design decision 3). `stopped_past` stops a host past a time limit.
 """
 
+import threading
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,3 +54,21 @@ class Host:
 def start_host(code: HostedCode) -> Host:
     """Starts a host of the package version's code."""
     return Host(process.start_host([str(code.source)]))
+
+
+@contextmanager
+def stopped_past(host: Host, limit_s: float | None) -> Generator[None]:
+    """Stops the host for its time limit once `limit_s` seconds pass before the block ends; None never stops it.
+
+    On leaving, a stop already under way ends first, so the host is never handed on mid-stop.
+    """
+    if limit_s is None:
+        yield
+        return
+    timer = threading.Timer(limit_s, lambda: host.stop("time_limit"))
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+        timer.join()

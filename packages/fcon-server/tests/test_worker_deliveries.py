@@ -74,6 +74,8 @@ class Warehouse(fc.Destination):
             raise fc.Retry(reason="the warehouse is busy")
         if _switched("crash"):
             os._exit(70)
+        if _switched("slow"):
+            time.sleep(1.0)
         while _switched("hang"):
             (FOLDER / "writing").touch()
             time.sleep(0.1)
@@ -204,10 +206,24 @@ def host(warehouse: Warehouse) -> Iterator[Host]:
     started.close()
 
 
-def deliver(warehouse: Warehouse, claimed: ClaimedTask, host: Host, task: RunningTask | None = None) -> None:
+def deliver(
+    warehouse: Warehouse,
+    claimed: ClaimedTask,
+    host: Host,
+    task: RunningTask | None = None,
+    block_time_limit_s: float = 900.0,
+) -> None:
     """Runs the claimed deliver task with no jitter in its waits."""
     running = task if task is not None else RunningTask(claimed, ENGINE)
-    run_deliver(warehouse.store, warehouse.tenant, running, host, warehouse.code, jitter=lambda: 0.0)
+    run_deliver(
+        warehouse.store,
+        warehouse.tenant,
+        running,
+        host,
+        warehouse.code,
+        jitter=lambda: 0.0,
+        block_time_limit_s=block_time_limit_s,
+    )
 
 
 class TestTheLedgerSaysApplied:
@@ -463,16 +479,27 @@ class TestAHostThatCrashes:
 
         assert (warehouse.task(claimed.id).state, warehouse.state(delivery_id)) == ("failed", "failed")
 
-    def test_a_host_over_its_time_limit_is_a_passing_error(self, warehouse: Warehouse, host: Host):
+    def test_a_block_over_its_time_limit_is_a_passing_error(self, warehouse: Warehouse, host: Host):
         delivery_id = warehouse.seal(1)
         warehouse.switch("hang")
         claimed = warehouse.claimed()
-        threading.Timer(1.0, host.stop, args=("time_limit",)).start()
 
-        deliver(warehouse, claimed, host)
+        deliver(warehouse, claimed, host, block_time_limit_s=1.0)
 
         assert warehouse.attempts(delivery_id) == [Attempt("retried", "over its time limit")]
         assert (warehouse.task(claimed.id).state, warehouse.task(claimed.id).host_crash_count) == ("queued", 0)
+
+    def test_the_time_limit_is_each_blocks_so_a_delivery_of_many_blocks_goes(
+        self, warehouse: Warehouse, host: Host, set_setting: Callable[[Context, UUID, str, str], None]
+    ):
+        set_setting(warehouse.tenant, warehouse.entry("warehouse"), "batch-size", "1")
+        delivery_id = warehouse.seal(1, 2, 3)
+        warehouse.switch("slow")
+        claimed = warehouse.claimed()
+
+        deliver(warehouse, claimed, host, block_time_limit_s=2.5)  # 3 blocks of 1 s each
+
+        assert (warehouse.state(delivery_id), len(warehouse.received())) == ("applied", 3)
 
 
 class TestALostLease:

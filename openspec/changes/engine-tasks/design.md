@@ -152,8 +152,9 @@ One frame per block keeps the host between blocks waiting, with nothing of the d
 
 ### 8. Time limits per kind
 
-A read keeps its hour; a deliver task 15 minutes, both kills of the host (#45 decision 3); plan
-and seal 10 minutes through `statement_timeout`, since no host runs them. The route's own
+A read keeps its hour for the whole task; a deliver task 15 minutes for each block, so a long
+delivery that moves on block by block is never cut short; both kill the host (#45 decision 3).
+Plan and seal take 10 minutes through `statement_timeout`, since no host runs them. The route's own
 `time-limit` still ends a delivery's attempt when its lease is no longer renewed (#36). All four
 are worker settings until the operator settings (#34) take them.
 

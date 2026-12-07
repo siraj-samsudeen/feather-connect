@@ -25,7 +25,7 @@ from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
 from fcon_server.worker.deliveries import run_deliver
 from fcon_server.worker.heartbeats import Hosted, beat, start_worker, stop_worker
-from fcon_server.worker.hosts import Host, HostedCode
+from fcon_server.worker.hosts import Host, HostedCode, stopped_past
 from fcon_server.worker.plans import run_plan
 from fcon_server.worker.pool import HostPool
 from fcon_server.worker.reads import RunningTask, package_of, run_read
@@ -40,7 +40,7 @@ READ_TIME_LIMIT_S = 3600.0  # an operator's setting, FCON_WORKER_READ_TIME_LIMIT
 # worker settings until the operator settings (#34) take them.
 PLAN_TIME_LIMIT_S = 600.0
 SEAL_TIME_LIMIT_S = 600.0
-DELIVER_TIME_LIMIT_S = 900.0  # a deliver task's host is stopped past it, as a read's (engine-tasks, decision 8)
+DELIVER_TIME_LIMIT_S = 900.0  # each block's: its host is stopped past it (engine-tasks, decision 8)
 TASKS_AT_ONCE = 4  # an operator's setting, FCON_WORKER_TASKS (design decision 3)
 BEAT_EVERY_S = 10.0  # a heartbeat's period (#42 round 3): three missed, and the worker is shown as gone
 # On Windows a wait with no timeout keeps the main thread from running a signal handler, so the
@@ -75,15 +75,18 @@ def _beat_until(store: Store, context: Context, worker_id: UUID, stop: threading
 
 
 type _Supervised = Callable[[Store, Context, RunningTask, WorkerSettings], None]
-type _Hosted = Callable[[Store, Context, RunningTask, Host, HostedCode], None]
+type _Hosted = Callable[[Store, Context, RunningTask, Host, HostedCode, WorkerSettings], None]
 
 
 @dataclass(frozen=True)
 class _HostedKind:
-    """How the supervisor runs a kind of task in a host: its effect, and its time limit, past which the host is stopped."""
+    """How the supervisor runs a kind of task in a host: its effect, and the task's time limit, past which the host is stopped.
+
+    None for a kind that times its own steps: a deliver task holds each block to its limit.
+    """
 
     run: _Hosted
-    time_limit_s: Callable[[WorkerSettings], float]
+    time_limit_s: Callable[[WorkerSettings], float] | None
 
 
 # Each a lambda, so the module's function is looked up when the task runs.
@@ -93,12 +96,14 @@ _SUPERVISED: Mapping[str, _Supervised] = {
 }
 _HOSTED: Mapping[str, _HostedKind] = {
     "read": _HostedKind(
-        lambda store, context, task, host, code: run_read(store, context, task, host, code),
+        lambda store, context, task, host, code, _: run_read(store, context, task, host, code),
         lambda settings: settings.read_time_limit_s,
     ),
     "deliver": _HostedKind(
-        lambda store, context, task, host, code: run_deliver(store, context, task, host, code),
-        lambda settings: settings.deliver_time_limit_s,
+        lambda store, context, task, host, code, settings: run_deliver(
+            store, context, task, host, code, block_time_limit_s=settings.deliver_time_limit_s
+        ),
+        None,
     ),
 }
 CLAIMED_KINDS = (*_SUPERVISED, *_HOSTED)  # the kinds a worker claims
@@ -147,16 +152,14 @@ def _run_hosted(
     try:
         renewal = Renewal(store, context, claimed, settings.engine, lambda: host.stop("lease_lost"))
         task = RunningTask(claimed, settings.engine, renewal.given_up)
-        time_limit = threading.Timer(kind.time_limit_s(settings), lambda: host.stop("time_limit"))
+        limit_s = None if kind.time_limit_s is None else kind.time_limit_s(settings)
         renewal.start()
-        time_limit.start()
         try:
-            kind.run(store, context, task, host, hosts.code(hosted))
+            with stopped_past(host, limit_s):
+                kind.run(store, context, task, host, hosts.code(hosted), settings)
         except StoreError as err:
             log.warning("task %s: given up: %s", claimed.id, err)
         finally:
-            time_limit.cancel()
-            time_limit.join()  # a stop already under way ends before the host goes back
             renewal.finish()
     finally:
         hosts.give_back(claimed.tenant_id, hosted, host)

@@ -142,7 +142,7 @@ version the catalog recorded, then claims tasks of four kinds (across tenants), 
 
 Plan and seal run no package code, so a worker with no package still plans and seals; their
 transactions are held to 10 minutes by `statement_timeout`. A read's host is stopped past an
-hour, a deliver task's past 15 minutes. A host runs one task at a time and never two tenants,
+hour, a deliver task's past 15 minutes on one block (the limit is each block's). A host runs one task at a time and never two tenants,
 and goes back to an idle pool when its task ends, unless it crashed or was stopped. The worker
 turns each ending into the engine's finish, retry, fail or cancel; a crash is counted on the
 task, and a third fails it. A deliver task follows its delivery: the ledger counts the tries,

@@ -52,7 +52,7 @@ from fcon_server.hosting.session import DeliverEnding, DeliverRequest
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store, Transaction
-from fcon_server.worker.hosts import Host, HostedCode
+from fcon_server.worker.hosts import Host, HostedCode, stopped_past
 from fcon_server.worker.reads import CRASHED, OVER_TIME, RunningTask
 
 log = logging.getLogger("fcon.worker")
@@ -62,6 +62,7 @@ _ENDED_BY_ITS_SENDER = frozenset({"applied", "reversed"})  # a delivery that can
 _FOR_A_PERSON = frozenset({"failed", "held"})  # an earlier delivery that waits for an operator or an approver
 GIVEN_UP = "given up"
 ATTEMPT_LEASE_LOST = "the delivery's attempt lease was lost"
+BLOCK_TIME_LIMIT_S = 900.0  # a block's, past which its host is stopped: the worker's setting overrides it
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,14 @@ _ROUTE = "SELECT name, package FROM fcon.catalog_entry WHERE tenant_id = %(tenan
 
 
 @dataclass(frozen=True)
+class _Timing:
+    """How a deliver task is timed: the jitter of its waits, and each block's time limit."""
+
+    jitter: Jitter
+    block_time_limit_s: float
+
+
+@dataclass(frozen=True)
 class _Sending:
     """A deliver task under way: where it runs, its claim, its host, what the host is handed, its started attempt."""
 
@@ -85,12 +94,17 @@ class _Sending:
     host: Host
     request: DeliverRequest
     attempt: Started
-    jitter: Jitter
+    timing: _Timing
 
     @property
     def claimed(self) -> ClaimedTask:
         """The task's claim."""
         return self.task.claimed
+
+    @property
+    def jitter(self) -> Jitter:
+        """The jitter of the task's waits."""
+        return self.timing.jitter
 
     def mask(self, text: str) -> str:
         """The text with the task's secrets masked."""
@@ -147,10 +161,20 @@ def _start(tx: Transaction, claimed: ClaimedTask) -> Started | WaitingBehind | P
     return order.start(tx, delivery.id)
 
 
-def run_deliver(  # noqa: PLR0913  # what one deliver task needs, and the jitter of its waits for the tests
-    store: Store, context: Context, task: RunningTask, host: Host, code: HostedCode, jitter: Jitter = random.random
+def run_deliver(  # noqa: PLR0913  # what one deliver task needs, its blocks' time limit, its waits' jitter
+    store: Store,
+    context: Context,
+    task: RunningTask,
+    host: Host,
+    code: HostedCode,
+    jitter: Jitter = random.random,
+    block_time_limit_s: float = BLOCK_TIME_LIMIT_S,
 ) -> None:
     """Runs the claimed deliver task with the host of its route's package version's `code`, and ends it.
+
+    Each block is held to `block_time_limit_s`: past it the host is stopped and the block's
+    attempt ends with a passing error (engine-tasks, decision 8), so a long delivery that moves
+    on block by block is never cut short.
 
     Raises the engine's `LeaseLostError` when the claim's token is no longer the task's: its end,
     and what the ledger would have recorded with it, are not written.
@@ -161,7 +185,7 @@ def run_deliver(  # noqa: PLR0913  # what one deliver task needs, and the jitter
         delivery = ledger.read(tx, delivery_id)
         request = _request(tx, code, delivery.route_id, reverse=delivery.state == "reversing")
     try:
-        ended = _delivered(store, context, task, host, request, jitter)
+        ended = _delivered(store, context, task, host, request, _Timing(jitter, block_time_limit_s))
     except StoreError:
         raise
     except Exception as err:  # noqa: BLE001  # an error of the hub's own: the task is left to the sweeper
@@ -170,8 +194,8 @@ def run_deliver(  # noqa: PLR0913  # what one deliver task needs, and the jitter
     _log_ended(claimed, delivery_id, request.route, ended)
 
 
-def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the host is handed, its waits' jitter
-    store: Store, context: Context, task: RunningTask, host: Host, request: DeliverRequest, jitter: Jitter
+def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the host is handed, its timing
+    store: Store, context: Context, task: RunningTask, host: Host, request: DeliverRequest, timing: _Timing
 ) -> str:
     """Starts the task's delivery and sends it, or ends the task as the ledger's answer says; gives its state after.
 
@@ -182,15 +206,15 @@ def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the 
         with store.transaction(context) as tx:
             answer = _start(tx, task.claimed)
     except StateMoveError:
-        return _not_startable(store, context, task, jitter)
+        return _not_startable(store, context, task, timing.jitter)
     except SnapshotError as err:  # the delivery fails too, so its route and slice do not wait behind it
         with store.transaction(context) as tx:
             recording.fail_unstarted(tx, _delivery_of(task.claimed), str(err))
             fail(tx, task.claimed, LastingError(str(err)))
         return "failed"
     if isinstance(answer, Started):
-        return _send(_Sending(store, context, task, host, request, answer, jitter))
-    return _wait(store, context, task, answer, jitter)
+        return _send(_Sending(store, context, task, host, request, answer, timing))
+    return _wait(store, context, task, answer, timing.jitter)
 
 
 _TO_GO = frozenset({"waiting", "applying", "reversing"})  # a delivery a sender may start
@@ -280,8 +304,9 @@ def _send_block(sending_: _Sending, block: sending.BlockToSend) -> DeliverEnding
         to_send = outgoing.change_block(tx, delivery, block.number, block.maybe_sent, changes)
     outcomes = Outcomes()
     if to_send.changes:
-        with sending.KeptAlive(store, context, attempt):
-            ending = session.run_deliver(sending_.host.process, sending_.claimed, sending_.request, to_send)
+        host = sending_.host
+        with stopped_past(host, sending_.timing.block_time_limit_s), sending.KeptAlive(store, context, attempt):
+            ending = session.run_deliver(host.process, sending_.claimed, sending_.request, to_send)
         if ending.crash is not None or sending_.host.process.stopped_for is not None:
             sending_.host.is_spent = True  # it ended, or the session stopped it
         if ending.outcome != "done":
