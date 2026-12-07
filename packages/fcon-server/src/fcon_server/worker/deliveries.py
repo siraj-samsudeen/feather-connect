@@ -48,7 +48,7 @@ from fcon_server.engine.attempts import (
 )
 from fcon_server.engine.claims import ClaimedTask
 from fcon_server.hosting import session
-from fcon_server.hosting.session import DeliverEnding, DeliverRequest
+from fcon_server.hosting.session import DeliverEnding, DeliverRequest, PackageLog
 from fcon_server.store.context import Context
 from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store, Transaction
@@ -95,6 +95,7 @@ class _Sending:
     request: DeliverRequest
     attempt: Started
     timing: _Timing
+    package_log: PackageLog  # one per task, so the cap on its package's lines counts across its blocks
 
     @property
     def claimed(self) -> ClaimedTask:
@@ -213,7 +214,8 @@ def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the 
             fail(tx, task.claimed, LastingError(str(err)))
         return "failed"
     if isinstance(answer, Started):
-        return _send(_Sending(store, context, task, host, request, answer, timing))
+        package_log = PackageLog(task.claimed, Redactor(request.secrets.values()))
+        return _send(_Sending(store, context, task, host, request, answer, timing, package_log))
     return _wait(store, context, task, answer, timing.jitter)
 
 
@@ -306,7 +308,9 @@ def _send_block(sending_: _Sending, block: sending.BlockToSend) -> DeliverEnding
     if to_send.changes:
         host = sending_.host
         with stopped_past(host, sending_.timing.block_time_limit_s), sending.KeptAlive(store, context, attempt):
-            ending = session.run_deliver(host.process, sending_.claimed, sending_.request, to_send)
+            ending = session.run_deliver(
+                host.process, sending_.claimed, sending_.request, to_send, sending_.package_log
+            )
         if ending.crash is not None or sending_.host.process.stopped_for is not None:
             sending_.host.is_spent = True  # it ended, or the session stopped it
         if ending.outcome != "done":

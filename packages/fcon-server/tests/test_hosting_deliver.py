@@ -25,13 +25,15 @@ from server_kit import ScriptedHost, a_delivery
 
 from fcon_sdk.boundary.blocks import arrow_stream
 from fcon_sdk.boundary.delivering import CrossingOutcome, decode_changes
+from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Change, ChangeBlock, Outcome, Outcomes
 from fcon_sdk.values import Partition
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.hosting import session
 from fcon_server.hosting.process import Crash, HostProcess, start_host
-from fcon_server.hosting.session import DeliverEnding, DeliverRequest, run_deliver
+from fcon_server.hosting.session import DeliverEnding, DeliverRequest, PackageLog, run_deliver
 from fcon_server.store.context import Context
 from fcon_server.store.transaction import Store
 
@@ -274,3 +276,19 @@ class TestAHostThatBreaksTheRules:
         self, claimed: ClaimedTask, package: Package
     ) -> None:
         assert run_deliver(ScriptedHost(broken=True), claimed, package.request(), BLOCK).outcome == "crashed"
+
+
+def test_the_cap_on_a_packages_log_lines_counts_across_a_tasks_blocks(
+    claimed: ClaimedTask, package: Package, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(session, "LOGGED_LINES", 2)
+    header: dict[str, object] = {"type": "log", "level": "INFO", "logger": "fcon.flow.warehouse", "message": "writing"}
+    line = (header, b"")
+    package_log = PackageLog(claimed, Redactor())
+
+    with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+        for _ in range(2):
+            run_deliver(ScriptedHost(line, line, outcomes(*BOTH)), claimed, package.request(), BLOCK, package_log)
+
+    assert f"task {claimed.id} logged more than 2 lines; the rest are dropped" in caplog.text
+    assert caplog.text.count("fcon.flow.warehouse: writing") == 2

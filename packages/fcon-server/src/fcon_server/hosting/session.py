@@ -171,7 +171,7 @@ def _checked(
     return passing, set_aside
 
 
-class _PackageLog:
+class PackageLog:
     """The lines one task's package logged, logged by the supervisor masked again, up to `LOGGED_LINES`."""
 
     def __init__(self, claimed: ClaimedTask, redactor: Redactor) -> None:
@@ -211,7 +211,7 @@ class _Session:
         self.engine = engine
         self.done = ReadEnding("done")
         self.redactor = Redactor(request.secrets.values())
-        self.package_log = _PackageLog(claimed, self.redactor)
+        self.package_log = PackageLog(claimed, self.redactor)
 
     def send(self, kind: str, body: bytes = b"", /, **fields: object) -> None:
         """Sends the host one frame."""
@@ -269,7 +269,7 @@ class _Session:
         self.send("lookup_result", answer)
 
     def log(self, frame: Frame) -> None:
-        """Logs a line the package logged (`_PackageLog`)."""
+        """Logs a line the package logged (`PackageLog`)."""
         self.package_log.log(frame)
 
     def ended(self, frame: Frame) -> ReadEnding:
@@ -514,7 +514,7 @@ def _deliver_fields(request: DeliverRequest, block: ChangeBlock) -> dict[str, ob
     }
 
 
-def _block_answer(host: Host, request: DeliverRequest, block: ChangeBlock, package_log: _PackageLog) -> DeliverEnding:
+def _block_answer(host: Host, request: DeliverRequest, block: ChangeBlock, package_log: PackageLog) -> DeliverEnding:
     """Answers the host's log lines until it answers the block; raises `ProtocolError` for anything else it sends."""
     while (frame := _next_frame(host, request.block_cap)) is not None:
         match frame.type:
@@ -535,8 +535,17 @@ def _block_answer(host: Host, request: DeliverRequest, block: ChangeBlock, packa
     return DeliverEnding("crashed", crash=host.ended())
 
 
-def run_deliver(host: Host, claimed: ClaimedTask, request: DeliverRequest, block: ChangeBlock) -> DeliverEnding:
+def run_deliver(
+    host: Host,
+    claimed: ClaimedTask,
+    request: DeliverRequest,
+    block: ChangeBlock,
+    package_log: PackageLog | None = None,
+) -> DeliverEnding:
     """Sends one block of the claimed deliver task through `host`, and gives how it ended.
+
+    `package_log` logs the package's lines; give the task's one for each of its blocks, so its
+    cap counts across them. Without one, the block gets its own.
 
     The block goes in one `deliver` frame; the host answers with the destination's outcomes,
     checked against the block's change ids, or an `end` saying why it could not. A host that
@@ -552,7 +561,7 @@ def run_deliver(host: Host, claimed: ClaimedTask, request: DeliverRequest, block
             encode_changes(block.changes),
             request.block_cap,
         )
-        ending = _block_answer(host, request, block, _PackageLog(claimed, redactor))
+        ending = _block_answer(host, request, block, package_log or PackageLog(claimed, redactor))
     except ProtocolError as err:
         host.stop("protocol")
         reason = _storable(redactor.text(f"the package host broke the protocol: {err}"))
