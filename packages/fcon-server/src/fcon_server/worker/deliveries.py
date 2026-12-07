@@ -59,6 +59,7 @@ log = logging.getLogger("fcon.worker")
 
 type Jitter = Callable[[], float]
 _ENDED_BY_ITS_SENDER = frozenset({"applied", "reversed"})  # a delivery that cannot start, ended meanwhile
+_FOR_A_PERSON = frozenset({"failed", "held"})  # an earlier delivery that waits for an operator or an approver
 GIVEN_UP = "given up"
 ATTEMPT_LEASE_LOST = "the delivery's attempt lease was lost"
 
@@ -113,12 +114,37 @@ def _request(tx: Transaction, code: HostedCode, route_id: UUID, *, reverse: bool
     return DeliverRequest(code.hosted.package, code.contract, (code.module,), local, reverse=reverse)
 
 
-def _start(tx: Transaction, delivery_id: UUID) -> Started | WaitingBehind | Paused | BeingDelivered:
-    """Starts the delivery; a failed one, whose task an operator retried, is moved to waiting first (fresh tries)."""
-    delivery = ledger.read(tx, delivery_id)
-    if delivery.state == "failed":
-        ledger.move(tx, delivery, "waiting")
-    return order.start(tx, delivery_id)
+@dataclass(frozen=True)
+class _LastAttempt:
+    """How a task's last attempt ended."""
+
+    outcome: str
+
+
+_LAST_ATTEMPT = """
+    SELECT outcome FROM fcon.task_attempt WHERE tenant_id = %(tenant_id)s AND task_id = %(task_id)s
+    ORDER BY attempt DESC LIMIT 1
+"""
+
+
+def _was_retried(tx: Transaction, claimed: ClaimedTask) -> bool:
+    """Whether the task failed and an operator queued it again (`fcon retry`): its last attempt failed."""
+    last = tx.fetch_one(_LastAttempt, _LAST_ATTEMPT, {"task_id": claimed.id})
+    return last is not None and last.outcome == "failed"
+
+
+def _start(tx: Transaction, claimed: ClaimedTask) -> Started | WaitingBehind | Paused | BeingDelivered:
+    """Starts the task's delivery; a failed one goes back to waiting first (fresh tries) only when the task was retried.
+
+    A delivery failed by another sender while this task waited is not sent again: the ledger
+    refuses to start it, and the task ends cancelled. The route and slice's lock is taken before
+    the delivery's row, as every path takes them (#36).
+    """
+    delivery = ledger.read(tx, _delivery_of(claimed))
+    if delivery.state == "failed" and _was_retried(tx, claimed):
+        order.lock_slices(tx, [(delivery.route_id, delivery.partition_id)])
+        ledger.move(tx, ledger.read(tx, delivery.id, held=True), "waiting")
+    return order.start(tx, delivery.id)
 
 
 def run_deliver(  # noqa: PLR0913  # what one deliver task needs, and the jitter of its waits for the tests
@@ -153,9 +179,9 @@ def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the 
     """
     try:
         with store.transaction(context) as tx:
-            answer = _start(tx, _delivery_of(task.claimed))
+            answer = _start(tx, task.claimed)
     except StateMoveError:
-        return _not_startable(store, context, task)
+        return _not_startable(store, context, task, jitter)
     except SnapshotError as err:
         with store.transaction(context) as tx:
             fail(tx, task.claimed, LastingError(str(err)))
@@ -165,12 +191,23 @@ def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the 
     return _wait(store, context, task, answer, jitter)
 
 
-def _not_startable(store: Store, context: Context, task: RunningTask) -> str:
-    """Ends the task of a delivery the ledger will not start: done when it was applied or reversed, else cancelled."""
+_TO_GO = frozenset({"waiting", "applying", "reversing"})  # a delivery a sender may start
+
+
+def _not_startable(store: Store, context: Context, task: RunningTask, jitter: Jitter) -> str:
+    """Ends the task of a delivery the ledger would not start: done when it was applied or reversed, else cancelled.
+
+    One that may start again by now (held when asked, approved since, its task still open so none
+    was added) is tried again, spending no try.
+    """
     with store.transaction(context) as tx:
-        if ledger.read(tx, _delivery_of(task.claimed)).state in _ENDED_BY_ITS_SENDER:
+        state = ledger.read(tx, _delivery_of(task.claimed)).state
+        if state in _ENDED_BY_ITS_SENDER:
             finish(tx, task.claimed)
             return "done"
+        if state in _TO_GO:
+            error = PassingError(f"the delivery became {state} as it was started", spends_try=False)
+            return retry(tx, task.claimed, task.settings, error, jitter)
         finish_cancelled(tx, task.claimed)
         return "cancelled"
 
@@ -178,10 +215,16 @@ def _not_startable(store: Store, context: Context, task: RunningTask) -> str:
 def _wait(
     store: Store, context: Context, task: RunningTask, answer: WaitingBehind | Paused | BeingDelivered, jitter: Jitter
 ) -> str:
-    """Queues the task again, spending no try: after a minute behind an earlier delivery, the pause, or a lease."""
+    """Queues the task again, spending no try: after the pause, or a lease, or behind an earlier delivery.
+
+    Behind one that is failed or held, which waits for a person, it waits the longest wait;
+    behind one still to go, a minute.
+    """
     with store.transaction(context) as tx:
         if isinstance(answer, WaitingBehind):
-            error = PassingError(f"waiting behind delivery {answer.delivery_id}, {answer.state}", spends_try=False)
+            wait = task.settings.longest_wait if answer.state in _FOR_A_PERSON else None
+            reason = f"waiting behind delivery {answer.delivery_id}, {answer.state}"
+            error = PassingError(reason, wait, spends_try=False)
         elif isinstance(answer, Paused):
             until = answer.until - tx.now()
             error = PassingError(f"the route is paused until {answer.until}", until, spends_try=False)

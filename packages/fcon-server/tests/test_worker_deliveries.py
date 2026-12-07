@@ -24,6 +24,7 @@ from fcon_server.data.reading import start_read
 from fcon_server.data.snapshot import SnapshotError
 from fcon_server.data.versions import Dataset
 from fcon_server.delivery import order
+from fcon_server.delivery.ledger import StateMoveError
 from fcon_server.delivery.sending import RecordsGoneError
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.errors import LeaseLostError
@@ -301,6 +302,18 @@ class TestTheLedgerSaysFailed:
 
         assert (warehouse.state(delivery_id), warehouse.task(claimed.id).state) == ("applied", "done")
 
+    def test_a_delivery_failed_by_another_sender_while_its_task_waited_is_not_sent_again(
+        self, warehouse: Warehouse, host: Host
+    ):
+        delivery_id = warehouse.seal(1)
+        warehouse.ledger.move(delivery_id, "applying", "failed")  # as `fcon data deliver` would
+        claimed = warehouse.claimed()
+
+        deliver(warehouse, claimed, host)
+
+        assert (warehouse.state(delivery_id), warehouse.task(claimed.id).state) == ("failed", "cancelled")
+        assert warehouse.received() == []
+
 
 class TestTheLedgerSaysTriedAgain:
     def test_a_passing_error_queues_the_task_spending_no_try(self, warehouse: Warehouse, host: Host):
@@ -331,7 +344,7 @@ class TestTheLedgerSaysTriedAgain:
 
 
 class TestTheLedgerSaysWait:
-    def test_a_delivery_behind_an_earlier_one_waits_a_minute(self, warehouse: Warehouse, host: Host):
+    def test_a_delivery_behind_a_failed_one_waits_the_longest_wait(self, warehouse: Warehouse, host: Host):
         warehouse.seal(1)
         warehouse.switch("refuse")
         deliver(warehouse, warehouse.claimed(), host)
@@ -342,7 +355,17 @@ class TestTheLedgerSaysWait:
 
         task = warehouse.task(claimed.id)
         assert (task.state, task.tries_spent, warehouse.state(later)) == ("queued", 0, "waiting")
-        assert 55 < task.wait_s <= 60
+        assert 14 * 60 < task.wait_s <= 15 * 60
+
+    def test_a_delivery_behind_one_still_to_go_waits_a_minute(self, warehouse: Warehouse, host: Host):
+        warehouse.seal(1)
+        warehouse.claimed()  # the earlier delivery's task, claimed and not yet run
+        warehouse.seal(1, 2)
+        claimed = warehouse.claimed()
+
+        deliver(warehouse, claimed, host)
+
+        assert 55 < warehouse.task(claimed.id).wait_s <= 60
 
     def test_a_paused_route_waits_until_the_pause_ends_at_most_the_longest_wait(
         self, warehouse: Warehouse, host: Host, set_setting: Callable[[Context, UUID, str, str], None]
@@ -385,6 +408,22 @@ class TestTheLedgerSaysItCannotStart:
         deliver(warehouse, claimed, host)
 
         assert (warehouse.task(claimed.id).state, warehouse.received()) == ("done", [])
+
+    def test_a_delivery_back_to_waiting_after_its_start_was_refused_is_tried_again(
+        self, warehouse: Warehouse, host: Host, monkeypatch: pytest.MonkeyPatch
+    ):
+        delivery_id = warehouse.seal(1)
+        claimed = warehouse.claimed()
+
+        def refused(*_: object) -> None:  # held when it was asked to start, approved before the task ended
+            raise StateMoveError("a held delivery cannot start")
+
+        monkeypatch.setattr("fcon_server.delivery.order.start", refused)
+
+        deliver(warehouse, claimed, host)
+
+        task = warehouse.task(claimed.id)
+        assert (warehouse.state(delivery_id), task.state, task.tries_spent) == ("waiting", "queued", 0)
 
 
 class TestAHostThatCrashes:
