@@ -687,3 +687,33 @@ class TestHowADeliveryEnds:
 
         outgoing.seek(0)
         assert read_frame(outgoing) == Frame({"type": "crash", "kind": "out_of_memory"})
+
+
+class TestABrokenWireEndsTheHost:
+    """A broken wire is never answered with an `end` frame, which would put the stream out of step."""
+
+    def test_in_a_delivery(self, package: WritePackage) -> None:
+        module = package(
+            failing_destination("fc.Retry()").replace(
+                "raise fc.Retry()", 'ctx.lookup("customers").get("c1")  # asks the supervisor, who has gone'
+            )
+        )
+
+        with pytest.raises(ProtocolError, match="the supervisor closed the wire"):
+            host(deliver_task(module))
+
+    def test_in_a_read_whose_source_catches_every_error(self, package: WritePackage) -> None:
+        module = package("""
+            import fcon_sdk as fc
+            class Shop(fc.Source):
+                def read(self, ctx, pos, partition=None):
+                    try:
+                        ctx.lookup("customers").get("c1")
+                    except Exception:
+                        pass
+                    yield fc.Block([], last=True)
+            orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
+        """)
+
+        with pytest.raises(ProtocolError, match="the supervisor closed the wire"):
+            host(read_task(module))

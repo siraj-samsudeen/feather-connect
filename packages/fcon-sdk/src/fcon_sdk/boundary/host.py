@@ -231,7 +231,7 @@ def _run_read(task: ReadTask, wire: Wire) -> dict[str, object] | None:
         with HostContext(_settings(task, dataset.source.settings), dataset.name, wire) as ctx:
             ending = _read(task, dataset, ctx, wire)
             return None if ending is None else ending | {"calls": ctx.http.take_calls()}
-    except MemoryError:
+    except ProtocolError, MemoryError:  # a broken wire, or no memory left, ends the host (never an `end` frame)
         raise
     except Exception as err:  # noqa: BLE001  # every error of the package's classed, as `_ended` says
         return _ended(err, "the source asked to try again")
@@ -294,7 +294,7 @@ def _run_deliver(task: DeliverTask, body: bytes, wire: Wire) -> tuple[str, bytes
         route = _route(task)
         with HostContext(_settings(task, route.destination.settings), route.local_name, wire) as ctx:
             outcomes = outcomes_of(route.destination, ctx, block, reversing=task.reverse)
-    except MemoryError:
+    except ProtocolError, MemoryError:  # a broken wire, or no memory left, ends the host (never an `end` frame)
         raise
     except Exception as err:  # noqa: BLE001  # every error of the package's classed, as `_ended` says
         return "end", b"", _ended(err, "the destination asked to try again")
