@@ -11,8 +11,10 @@ does. A flow's test writes what it saw (what each route received and the ids
 its destination gave, what was set aside, the holds, the ledger, the
 deliveries, the clock) as JSON to a file; a connector-kit test passes or fails
 with the kit's own message. A route can shape what it sends with one of the
-route transforms written below. Every code text and phrase the steps rely on
-lives here.
+route transforms written below, record by record or a block at a time as an
+Arrow table, and a transform can look up another dataset the test gives the run
+(`fcon_engine.run(..., lookups={dataset: {key: record}})`). Every code text and
+phrase the steps rely on lives here.
 """
 
 import json
@@ -110,6 +112,27 @@ def under_the_crm_key(change, ctx):
     return replace(change, record={**record, "%(field)s": f"{record['customer_id']}-{record['order_id']}"})
 '''
 MADE_KEY_FIELD = "crm_key"  # where the made key travels in what the route sends
+_WHOLE_TOTALS = '''
+
+import pyarrow as pa
+import pyarrow.compute as pc
+
+
+@flow.route("%(route)s").transform_table
+def whole_totals(table, ctx=None):
+    at = table.schema.get_field_index("total")
+    whole = pc.cast(pc.round(table["total"], round_mode="half_up"), pa.int64())
+    return table.set_column(at, "total", whole)
+'''
+_ADDS_CUSTOMER_NAME = '''
+
+@flow.route("%(route)s").transform
+def with_customer_name(change, ctx):
+    customer = ctx.lookup("%(dataset)s").get(str(change.record["customer_id"]))
+    return replace(change, record={**change.record, "%(field)s": customer["name"]})
+'''
+CUSTOMERS = "customers"  # the dataset the CRM's transform looks up
+CUSTOMER_NAME_FIELD = "customer_name"  # where the looked-up name travels in what the route sends
 
 # A flow's test: memory records in, the runs the scenario asks for, what it saw out.
 _FLOW_TEST = '''"""The test of the flow, with the kit's memory source and warehouse."""
@@ -131,6 +154,7 @@ def test_orders_sync(fcon_engine, fcon_clock):
     source = MemorySource([%(orders)s], key="order_id"%(cursor)s)
     destinations = {%(destinations)s}
     runs = []
+    run_with = {%(run_with)s}  # what else the test gives each run, such as other datasets' records
     started_at, started = time.monotonic(), fcon_clock.now()
 %(steps)s
     seen = {
@@ -159,7 +183,7 @@ def test_orders_sync(fcon_engine, fcon_clock):
 '''
 
 _RUN = (
-    '    result = fcon_engine.run(flow, sources={"orders": source}, destinations=destinations)\n'
+    '    result = fcon_engine.run(flow, sources={"orders": source}, destinations=destinations, **run_with)\n'
     "    runs.append(result)\n"
 )
 
@@ -248,6 +272,7 @@ class FlowTests:
         self.items = {}  # each order's items, by order number, when it has some
         self.whole = False
         self.delete_cap = None
+        self.lookups = {}  # other datasets' records the test gives the run: {dataset: {key: record}}
         self.faults = []
         self.steps = []  # the test's lines before it writes what it saw
         self.result = None
@@ -295,6 +320,19 @@ class FlowTests:
     def route_sends_under_made_key(self, route):
         """The route's transform sends each order under a key of its own, "<customer>-<order>"."""
         self.transforms.append(_UNDER_MADE_KEY % {"route": route, "field": MADE_KEY_FIELD})
+
+    def route_rounds_totals_as_table(self, route):
+        """The route's table transform rounds every total of a block to a whole number, half up."""
+        self.transforms.append(_WHOLE_TOTALS % {"route": route})
+
+    def dataset_holds_customer(self, dataset, customer, name):
+        """The test gives the run another dataset's record: the customer, by its number, with its name."""
+        self.lookups.setdefault(dataset, {})[str(customer)] = {"customer_id": customer, "name": name}
+
+    def route_adds_customer_name(self, route):
+        """The route's transform looks up each order's customer and adds the customer's name."""
+        names = {"route": route, "dataset": CUSTOMERS, "field": CUSTOMER_NAME_FIELD}
+        self.transforms.append(_ADDS_CUSTOMER_NAME % names)
 
     def refuses(self, order, reason):
         self.faults.append("refuse={%r: %r}" % (str(order), reason))
@@ -367,6 +405,7 @@ class FlowTests:
             "cursor": "" if self.whole else ', cursor="updated_at"',
             "destination": self.destination,
             "destinations": destinations,
+            "run_with": '"lookups": %r' % self.lookups if self.lookups else "",
             "steps": "".join(self.steps),
             "seen": SEEN_FILE,
         }
@@ -426,6 +465,12 @@ class FlowTests:
         got = [record for op, key, _, record in self._received(route) if op == "upsert" and key == str(order)]
         totals = [str(record.get("total")) for record in got]
         return None if totals == [total] else "expected order %s with a total of %s, got %r" % (order, total, got)
+
+    def received_customer_name(self, route, order, name):
+        """Why the route did not receive the order once, with that looked-up customer name, if it did not."""
+        got = [record for op, key, _, record in self._received(route) if op == "upsert" and key == str(order)]
+        names = [record.get(CUSTOMER_NAME_FIELD) for record in got]
+        return None if names == [name] else "expected order %s with the customer name %r, got %r" % (order, name, got)
 
     def received_lines(self, route, lines):
         """Why the route did not receive exactly those lines ("<order> <item>"), each with its own change and id."""

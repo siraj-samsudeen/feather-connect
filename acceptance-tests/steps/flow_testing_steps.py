@@ -84,6 +84,37 @@ def step_gives_customer_order_read_whole(context, flow, order, customer, share, 
     pages.gives_orders(flow, [order_given], destination, whole=True, delete_cap=_SHARES[share])
 
 
+@given('the developer\'s test gives the flow "{flow:Code}" the orders {first:d} with a total of {first_total:Total} '
+       'and {second:d} with a total of {second_total:Total} from memory, sent to the destination '
+       '"{destination:Code}"')  # fmt: skip
+def step_gives_orders_with_totals(context, flow, first, first_total, second, second_total, destination):
+    pages = context.flow_tests
+    orders = [pages.an_order(first, total=first_total), pages.an_order(second, total=second_total)]
+    pages.gives_orders(flow, orders, destination)
+
+
+@given('the developer\'s test gives the flow "{flow:Code}" the order {order:d} of customer {customer:d} from memory, '
+       'sent to the destination "{destination:Code}"')  # fmt: skip
+def step_gives_customer_order(context, flow, order, customer, destination):
+    pages = context.flow_tests
+    pages.gives_orders(flow, [pages.an_order(order, customer=customer)], destination)
+
+
+@given('the dataset "{dataset:Code}" holds customer {customer:d} named "{name:Code}"')
+def step_dataset_holds_customer(context, dataset, customer, name):
+    context.flow_tests.dataset_holds_customer(dataset, customer, name)
+
+
+@given('the route "{route:Code}" rounds every total in a block to whole numbers, as a table')
+def step_route_rounds_as_table(context, route):
+    context.flow_tests.route_rounds_totals_as_table(route)
+
+
+@given('the route "{route:Code}" adds the customer\'s name to each order')
+def step_route_adds_customer_name(context, route):
+    context.flow_tests.route_adds_customer_name(route)
+
+
 @given('the route "{route:Code}" turns each order\'s total into cents')
 def step_route_to_cents(context, route):
     context.flow_tests.route_turns_total_into_cents(route)
@@ -213,6 +244,18 @@ def step_received_only(context, destination, order):
 @then('"{destination:Code}" received order {order:d} with a total of {total:Total}')
 def step_received_total(context, destination, order, total):
     _ok(context.flow_tests.received_total(destination, order, total))
+
+
+@then('"{destination:Code}" received order {first:d} with a total of {first_total:Total} and order {second:d} with a '
+      'total of {second_total:Total}')  # fmt: skip
+def step_received_two_totals(context, destination, first, first_total, second, second_total):
+    _ok(context.flow_tests.received_total(destination, first, first_total))
+    _ok(context.flow_tests.received_total(destination, second, second_total))
+
+
+@then('"{destination:Code}" received order {order:d} with the customer name "{name:Code}"')
+def step_received_customer_name(context, destination, order, name):
+    _ok(context.flow_tests.received_customer_name(destination, order, name))
 
 
 @then('"{destination:Code}" received the lines "{first:Code}" and "{second:Code}", each with its own id')
