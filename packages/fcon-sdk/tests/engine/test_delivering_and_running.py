@@ -3,6 +3,7 @@
 Complete blocks, skipped deletes, the last try, unclassified errors, settings in `ctx`, connectors replaced by name.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import ClassVar
@@ -201,3 +202,43 @@ def test_a_destinations_settings_error_stops_the_run_before_anything_is_read() -
         engine.run(flow, destinations={"dw": dw})
     fixed = _flow(source, MemoryDestination("crm"), MemoryDestination("dw"))
     assert _sent(engine.run(fixed, destinations={"dw": dw})) == [("upsert", "1001"), ("upsert", "1002")]
+
+
+# -- route transforms (spec route-transforms) ------------------------------------------------------
+
+
+def _routes_with(transform: fc.declarations.Transform) -> fc.Flow:
+    flow = _flow(_source(), MemoryDestination("dw"), MemoryDestination("crm"))
+    flow.route("crm").transform(transform)
+    return flow
+
+
+def _in_cents(change: fc.Change, ctx: fc.Context) -> fc.Change:
+    return replace(change, record={**(change.record or {}), "total": 1200})
+
+
+def _no_1002(change: fc.Change, ctx: fc.Context) -> object:
+    return fc.Skip if change.key == "1002" else change
+
+
+def _two_lines(change: fc.Change, ctx: fc.Context) -> list[fc.Change]:
+    return [replace(change, record={"order_id": change.key, "line": line}) for line in (1, 2)]
+
+
+def test_a_routes_transform_shapes_what_that_route_takes_only() -> None:
+    result = MemoryEngine(ControlledClock()).run(_routes_with(_in_cents))
+    assert [each.record["total"] for each in result.received("crm") if each.record] == [1200, 1200]
+    assert [each.record["total"] for each in result.received("dw") if each.record] == [Decimal("12.00")] * 2
+
+
+def test_a_change_a_routes_transform_skips_is_not_sent() -> None:
+    result = MemoryEngine(ControlledClock()).run(_routes_with(_no_1002))
+    assert (_sent(result, "crm"), [each.key for each in result.ledger("crm")]) == ([("upsert", "1001")], ["1001"])
+
+
+def test_each_piece_of_a_split_gets_its_own_outcome_and_destination_id() -> None:
+    engine = MemoryEngine(ControlledClock())
+    result = engine.run(_routes_with(_two_lines))
+    ledger = [(each.change_id, each.status, each.dest_id) for each in result.ledger("crm")]
+    assert ledger == [(f"{key}#{n}", "applied", f"{key}#{n}") for key in ("1001", "1002") for n in (0, 1)]
+    assert engine.store.pieces(("orders-sync", "crm"), "1001") == {"1001#0": "1001#0", "1001#1": "1001#1"}
