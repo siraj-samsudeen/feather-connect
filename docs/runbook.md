@@ -93,6 +93,9 @@ while down": the servers were down, as `catch-up` says. A flow with no run at al
 skipped one: look for "schedule cannot be read" in the leader's log (a time zone or schedule the
 product doesn't know).
 
+When the clocks go back, a local time that happens twice starts once, at its first occurrence
+(#42): a schedule every minute or every hour has no starts during the repeated hour.
+
 ### A deliver task failed
 
 A deliver task fails with its delivery: a lasting error from the destination, the route's last
