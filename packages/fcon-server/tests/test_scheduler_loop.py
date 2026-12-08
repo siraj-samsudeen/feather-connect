@@ -239,3 +239,18 @@ def test_a_loop_never_started_stops_at_once(store: Store, leaderships: Callable[
     loop.stop()
 
     assert not loop.running()
+
+
+def test_each_sweeper_job_runs_whatever_the_tick_and_the_other_jobs_did(
+    leaderships: Callable[[str], Leadership], caplog: pytest.LogCaptureFixture
+):
+    loop = SchedulerLoop(Store(Broken(), SystemClock(), new_id), leaderships("host-a:1"), LOOP)
+
+    with caplog.at_level(logging.ERROR, logger="fcon.scheduler"):
+        loop.step()
+
+    failed = [record.getMessage() for record in caplog.records if "sweeper's job" in record.getMessage()]
+    assert failed == [
+        f"the sweeper's job {job} failed; it runs again in 30 s"
+        for job in ("reclaim_expired_leases", "catch_missed_wakes", "close_ended_day_runs")
+    ]

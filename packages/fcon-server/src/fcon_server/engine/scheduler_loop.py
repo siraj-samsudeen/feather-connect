@@ -2,9 +2,9 @@
 
 Each step holds the leadership (`fcon_server.engine.leader`): a follower tries to take over, a
 leader ticks (`fcon_server.engine.scheduler`) and, every 30 seconds, runs the sweeper's three
-jobs (#43). A leader whose term has passed steps down and follows again. An error that is not
-the store's is logged and the loop goes on at the next step; the tick already logs and skips
-an entry it can't read or write.
+jobs (#43). A leader whose term has passed steps down and follows again. The tick and each job
+fail alone: an error is logged and the loop goes on; the tick already logs and skips an entry
+that fails. A stopping loop's tick stops between entries.
 """
 
 import logging
@@ -52,20 +52,27 @@ class SchedulerLoop:
         self._thread: threading.Thread | None = None
 
     def step(self) -> None:
-        """Leads or follows once: a leader ticks, and sweeps when 30 seconds have passed since it last did."""
+        """Leads or follows once: a leader ticks, then sweeps when 30 seconds have passed since it last did.
+
+        The tick and each sweeper job fail alone: each is logged, and the others still run.
+        """
         term = self._leadership.hold()
         if term is None:
             return
         try:
-            tick(self._store, self._context, term)
-            if self._swept_at is None or self._timer() - self._swept_at >= SWEEP_EVERY_S:
-                self._swept_at = self._timer()
-                for job in _SWEEPER_JOBS:
-                    job(self._store, self._context)
+            tick(self._store, self._context, term, should_stop=self._stopped.is_set)
         except LostLeadershipError:
             self._leadership.step_down()
+            return
         except Exception:
             logger.exception("the scheduler's tick failed; it goes on at the next tick")
+        if self._swept_at is None or self._timer() - self._swept_at >= SWEEP_EVERY_S:
+            self._swept_at = self._timer()
+            for job in _SWEEPER_JOBS:
+                try:
+                    job(self._store, self._context)
+                except Exception:
+                    logger.exception("the sweeper's job %s failed; it runs again in 30 s", job.__name__)
 
     def _run(self) -> None:
         """Steps every `tick_every_s` until stopped, then steps down, which frees the lock."""
