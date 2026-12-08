@@ -3,11 +3,16 @@
 Complete blocks, skipped deletes, the last try, unclassified errors, settings in `ctx`, connectors replaced by name.
 """
 
+# pyarrow ships no type information, so pyright cannot follow its calls.
+# pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
+# pyright: reportUnknownArgumentType=false
+
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import ClassVar
+from typing import Any, ClassVar
 
+import pyarrow as pa
 import pytest
 
 import fcon_sdk as fc
@@ -292,3 +297,27 @@ def test_a_delete_a_routes_transform_skips_is_not_sent() -> None:
 def test_a_routes_transform_that_splits_a_delete_fails_the_delivery() -> None:
     result = _run_then_delete_1001(_split_deletes_too)
     assert "a delete cannot be split" in (result.deliveries("crm")[-1].reason or "")
+
+
+def _rows_in_block(table: Any, ctx: fc.Context) -> Any:
+    return table.append_column("rows", pa.array([table.num_rows] * table.num_rows))
+
+
+def _without_key(table: Any, ctx: fc.Context) -> Any:
+    return table.drop(["order_id"])
+
+
+def test_a_routes_table_transform_gets_the_blocks_pieces_at_once() -> None:
+    flow = _routes_with(_two_lines)
+    flow.route("crm").transform_table(_rows_in_block)
+    received = MemoryEngine(ControlledClock()).run(flow).received("crm")
+    assert [(each.change_id, (each.record or {})["rows"]) for each in received] == [
+        (f"{key}#{n}", 4) for key in ("1001", "1002") for n in (0, 1)
+    ]
+
+
+def test_a_routes_table_transform_without_the_key_fails_the_delivery() -> None:
+    flow = _flow(_source(), MemoryDestination("crm"))
+    flow.route("crm").transform_table(_without_key)
+    result = MemoryEngine(ControlledClock()).run(flow)
+    assert "a table without order_id" in (result.deliveries("crm")[-1].reason or "")
