@@ -630,3 +630,106 @@ def test_a_start_the_leader_before_made_meanwhile_is_left_alone(
     ticking.join(timeout=10)
 
     assert runs_of(database_url, flow_id) == [Shown("12:00", "skipped", "paused", None)]
+
+
+def test_any_error_on_one_flow_is_logged_and_the_others_go_on(
+    store: Store,
+    timed_store: Store,
+    scheduler: Context,
+    tenant: Context,
+    term: int,
+    scheduled_flow: ScheduledFlow,
+    database_url: str,
+    caplog: pytest.LogCaptureFixture,
+):
+    """A definition recorded with a schedule that is not text (a bug's): the error is no store's, and no schedule's."""
+    broken = scheduled_flow("none")
+    with store.transaction(tenant) as tx:
+        tx.execute(
+            "UPDATE fcon.operator_setting SET value = NULL"
+            " WHERE tenant_id = %(tenant_id)s AND entry_id = %(id)s AND setting = 'schedule'",
+            {"id": broken},
+        )
+        version = tx.fetch_one(
+            VersionId,
+            "SELECT package_version_id FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": broken},
+        )
+        assert version is not None
+        tx.insert(
+            CATALOG_DEFINITION,
+            {
+                "package_version_id": version.package_version_id,
+                "entry_id": broken,
+                "name": "flows.daily",
+                "definition": Jsonb({"settings": {"schedule": 5}}),
+            },
+        )
+    other = scheduled_flow()
+
+    with caplog.at_level(logging.ERROR, logger="fcon.scheduler"):
+        tick(timed_store, scheduler, term)
+
+    assert f"tenant {tenant.tenant_id}: flow {broken}: not scheduled, tried again next tick" in caplog.text
+    assert len(runs_of(database_url, other)) == 1
+
+
+def test_a_tick_makes_at_most_its_share_of_starts_of_a_flow_carrying_on_at_the_next(
+    store: Store,
+    timed_store: Store,
+    clock: FixedClock,
+    scheduler: Context,
+    tenant: Context,
+    term: int,
+    scheduled_flow: ScheduledFlow,
+    database_url: str,
+):
+    flow_id = scheduled_flow("0 * * * *")
+    made_before(store, tenant, flow_id, "06:00", skipped=True)
+    clock.at = at("12:20")
+
+    tick(timed_store, scheduler, term, starts_per_tick=2)
+    after_one = len(runs_of(database_url, flow_id))
+    for _ in range(3):
+        tick(timed_store, scheduler, term, starts_per_tick=2)
+
+    assert after_one == 3
+    assert runs_of(database_url, flow_id)[1:] == [
+        *(Shown(f"{hour:02}:00", "skipped", "caught up as one run", None) for hour in range(7, 12)),
+        Shown("12:00", "queued", None, "queued"),
+    ]
+
+
+def test_the_catch_up_cap_counts_every_missed_start_across_ticks(
+    store: Store,
+    timed_store: Store,
+    clock: FixedClock,
+    scheduler: Context,
+    tenant: Context,
+    term: int,
+    scheduled_flow: ScheduledFlow,
+    database_url: str,
+):
+    flow_id = scheduled_flow("0 * * * *", catch_up="each")
+    made_before(store, tenant, flow_id, "08:00", skipped=True)
+    clock.at = at("12:20")
+
+    for _ in range(4):
+        tick(timed_store, scheduler, term, catch_up_cap=2, starts_per_tick=1)
+
+    assert [(run.at, run.reason) for run in runs_of(database_url, flow_id)[1:]] == [
+        ("09:00", "over the catch-up cap"),
+        ("10:00", "over the catch-up cap"),
+        ("11:00", None),
+        ("12:00", None),
+    ]
+
+
+def test_a_tick_asked_to_stop_starts_no_more_flows(
+    timed_store: Store, scheduler: Context, term: int, scheduled_flow: ScheduledFlow, database_url: str
+):
+    flow_id = scheduled_flow()
+
+    tick(timed_store, scheduler, term, should_stop=lambda: True)
+
+    assert runs_of(database_url, flow_id) == []

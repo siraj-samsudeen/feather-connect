@@ -11,18 +11,18 @@ work: no audit record (ADR 0030); one log line under `fcon.scheduler` per start.
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
 from fcon_server.catalog.known_settings import NONE, Kind, setting_named
 from fcon_server.engine.errors import StateMoveError
-from fcon_server.engine.leader import check_term
+from fcon_server.engine.leader import LostLeadershipError, check_term
 from fcon_server.engine.runs import NewRun, add_run, cancel_run
 from fcon_server.engine.schedules import UnreadableScheduleError, starts_between
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.context import Context
-from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store, Transaction
 
 logger = logging.getLogger("fcon.scheduler")
@@ -30,6 +30,7 @@ logger = logging.getLogger("fcon.scheduler")
 CATCH_UP_CAP = 1000  # `catch-up: each` runs at most the newest 1,000 missed starts (#42 round 1)
 LATE_AFTER = timedelta(minutes=1)  # a start reached later than this after its time was missed
 FIRST_LOOK_BACK = timedelta(minutes=1)  # a flow with no scheduled run yet starts from this long ago
+STARTS_PER_TICK = 1000  # a flow back after months catches up over several ticks, never starving the others
 
 
 @dataclass(frozen=True)
@@ -94,46 +95,68 @@ def scheduled_entries(tx: Transaction) -> list[ScheduleEntry]:
     return tx.fetch_across_tenants(ScheduleEntry, "scheduled_flows")
 
 
-def tick(store: Store, scheduler: Context, term: int, *, catch_up_cap: int = CATCH_UP_CAP) -> None:
-    """Decides and records every due start of every scheduled flow, in the leader's `term`.
+def tick(  # noqa: PLR0913  # keyword-only numbers with defaults: tests name the one they change
+    store: Store,
+    scheduler: Context,
+    term: int,
+    *,
+    catch_up_cap: int = CATCH_UP_CAP,
+    starts_per_tick: int = STARTS_PER_TICK,
+    should_stop: Callable[[], bool] = lambda: False,
+) -> None:
+    """Decides and records the due starts of every scheduled flow, in the leader's `term`.
 
     `scheduler` is the loop's context: the scan runs in it, and each start in it with the entry's
-    tenant. An entry whose schedule, time zone or pause can't be read, or whose start fails in
-    the store, is logged and left for the next tick. Raises `LostLeadershipError` once another
-    server has taken over: nothing more is written.
+    tenant. At most `starts_per_tick` starts of one flow, oldest first: the next tick carries on
+    from the last one made. An entry that fails in any way (a schedule, time zone or pause that
+    can't be read, the store, a bug) is logged and left for the next tick. `should_stop` is asked
+    before each entry, so a server stopping doesn't wait for the whole tick. Raises
+    `LostLeadershipError` once another server has taken over: nothing more is written.
     """
     with store.transaction(scheduler) as tx:
         now = tx.now()
         entries = scheduled_entries(tx)
     for entry in entries:
+        if should_stop():
+            return
         context = replace(scheduler, tenant_id=entry.tenant_id)
         named = f"tenant {entry.tenant_id}: flow {entry.flow_id}"
         try:
-            starts = _due_starts(store, context, entry, now, catch_up_cap)
-            for start in starts:
+            for start in _due_starts(store, context, entry, now, catch_up_cap, starts_per_tick):
                 with store.transaction(context) as tx:
                     check_term(tx, term)
                     _decide(tx, entry, start)
+        except LostLeadershipError:
+            raise
         except UnreadableScheduleError as err:
             logger.warning("%s: schedule cannot be read, skipped: %s", named, err)
-        except StoreError as err:
-            logger.warning("%s: not scheduled, tried again next tick: %s: %s", named, type(err).__name__, err)
+        except Exception:
+            logger.exception("%s: not scheduled, tried again next tick", named)
 
 
-def _due_starts(store: Store, context: Context, entry: ScheduleEntry, now: datetime, cap: int) -> list[_Start]:
-    """The entry's starts after its latest scheduled run (or one minute ago) up to `now`, oldest first.
+def _due_starts(  # noqa: PLR0913  # the entry and the tick's numbers
+    store: Store, context: Context, entry: ScheduleEntry, now: datetime, cap: int, most: int
+) -> list[_Start]:
+    """The entry's first `most` starts after its latest scheduled run (or one minute ago) up to `now`.
 
-    Raises `UnreadableScheduleError` for a schedule, a time zone or a pause's end that can't be read.
+    Each is judged against all the due starts, not only those taken this tick, so the newest
+    missed start, and the catch-up cap, are the same whichever tick reaches them. Raises
+    `UnreadableScheduleError` for a schedule, a time zone or a pause's end that can't be read.
     """
     _paused_until(entry)
     with store.transaction(context) as tx:
         latest = tx.fetch_one(_Latest, _LATEST, {"flow_id": entry.flow_id})
     after = latest.scheduled_at if latest is not None and latest.scheduled_at is not None else now - FIRST_LOOK_BACK
-    times = list(starts_between(entry.setting("schedule"), entry.setting("time-zone"), after, now))
-    late = sum(1 for at in times if now - at > LATE_AFTER)
+    first: list[datetime] = []
+    late = 0
+    for at in starts_between(entry.setting("schedule"), entry.setting("time-zone"), after, now):
+        if len(first) < most:
+            first.append(at)
+        if now - at > LATE_AFTER:
+            late += 1
     return [
         _Start(at, is_late=index < late, is_newest_late=index == late - 1, is_over_cap=index < late - cap)
-        for index, at in enumerate(times)
+        for index, at in enumerate(first)
     ]
 
 
@@ -172,6 +195,7 @@ def _decide(tx: Transaction, entry: ScheduleEntry, start: _Start) -> None:
     """
     reason = _skip_reason(entry, start)
     going = [] if reason is not None else tx.fetch_all(_Going, _GOING, {"flow_id": entry.flow_id})
+    # `catch-up: each` never skips a missed start for an overlap: each queues behind the one before (decision 6).
     overlap = "queue" if start.is_late and entry.setting("catch-up") == "each" else entry.setting("overlap")
     if going and overlap == "skip":
         reason = "previous run still going"
