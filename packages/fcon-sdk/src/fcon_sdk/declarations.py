@@ -17,7 +17,7 @@ from typing import Literal, cast
 from fcon_sdk.change_detection import ChangeDetection, Cursor, Events, Full
 from fcon_sdk.connectors import DELETES, REPEAT_SAFE, Destination, Source, implements
 from fcon_sdk.core.partitions import Scheme
-from fcon_sdk.core.schedules import TOO_SHORT, WHAT_A_SCHEDULE_IS, ScheduleError, read_schedule
+from fcon_sdk.core.schedules import TOO_LONG, TOO_SHORT, WHAT_A_SCHEDULE_IS, ScheduleError, read_schedule
 from fcon_sdk.core.shape import Shape, read_shape
 from fcon_sdk.errors import FlowCodeError
 from fcon_sdk.partitioning import ByKeyHash, Split, scheme_of, splits_of
@@ -279,7 +279,7 @@ class Route:
 
 
 def _check_schedule(where: str, schedule: str) -> None:
-    """Raises `FlowCodeError` unless `schedule` is five cron fields or an interval of a minute or more."""
+    """Raises `FlowCodeError` unless `schedule` is five cron fields or an interval of a minute to 366 days."""
     try:
         read_schedule(schedule)
     except ScheduleError as err:
@@ -289,6 +289,13 @@ def _check_schedule(where: str, schedule: str) -> None:
                 "schedule-too-short",
                 f"the schedule {schedule} is too short: {TOO_SHORT}",
                 "Give every 1m or longer.",
+            ) from None
+        if err.too_long:
+            raise _refuse(
+                where,
+                "schedule-too-long",
+                f"the schedule {schedule} is too long: {TOO_LONG}",
+                "Give every 366d or shorter.",
             ) from None
         raise _refuse(
             where, "bad-schedule", f"the schedule {schedule!r} is not a schedule", f"Give {WHAT_A_SCHEDULE_IS}."

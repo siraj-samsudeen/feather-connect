@@ -105,3 +105,18 @@ def test_anything_else_is_refused(schedule: str):
         read_schedule(schedule)
 
     assert not refused.value.too_short
+
+
+def test_an_interval_of_366_days_is_the_longest_taken():
+    interval = read_schedule("every 366d")
+
+    assert isinstance(interval, Interval)
+    assert interval.seconds == 366 * 86400
+
+
+@pytest.mark.parametrize("schedule", ["every 367d", "every 9999999d", "every 999999999s"])
+def test_an_interval_over_366_days_is_refused_as_too_long(schedule: str):
+    with pytest.raises(ScheduleError) as refused:
+        read_schedule(schedule)
+
+    assert refused.value.too_long

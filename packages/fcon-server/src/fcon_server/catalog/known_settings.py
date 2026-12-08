@@ -15,7 +15,7 @@ from enum import StrEnum
 from functools import cache
 from zoneinfo import available_timezones
 
-from fcon_sdk.core.schedules import TOO_SHORT, WHAT_A_SCHEDULE_IS, ScheduleError, read_schedule
+from fcon_sdk.core.schedules import TOO_LONG, TOO_SHORT, WHAT_A_SCHEDULE_IS, ScheduleError, read_schedule
 
 NONE = "none"
 
@@ -157,12 +157,14 @@ class Schedule(ValueType):
         return WHAT_A_SCHEDULE_IS
 
     def expected_for(self, text: str) -> str:
-        """What a schedule is; for an interval under a minute, that those come later (the owner, #44)."""
+        """What a schedule is; for an interval under a minute, that those come later (the owner, #44); over 366 days, not taken."""
         try:
             read_schedule(text)
         except ScheduleError as err:
             if err.too_short:
                 return f"an interval of a minute or more: {TOO_SHORT}"
+            if err.too_long:
+                return f"an interval of at most 366 days: {TOO_LONG}"
         return self.expected
 
 

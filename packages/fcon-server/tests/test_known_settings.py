@@ -234,6 +234,16 @@ def test_an_interval_under_a_minute_is_refused_saying_it_comes_later():
     )
 
 
+def test_an_interval_over_366_days_is_refused_saying_so():
+    with pytest.raises(BadValueError) as refused:
+        check(Kind.FLOW, "schedule", "every 9999999d")
+
+    assert (
+        refused.value.expected
+        == "A schedule is an interval of at most 366 days: intervals over 366 days are not taken."
+    )
+
+
 @pytest.mark.parametrize("typed", ["0 6 * *", "0 6 * * * *", "daily", "0 6 * * MON", "", "60 * * * *", "every 15"])
 def test_anything_but_five_cron_fields_or_an_interval_is_refused_for_a_schedule(typed: str):
     with pytest.raises(BadValueError):

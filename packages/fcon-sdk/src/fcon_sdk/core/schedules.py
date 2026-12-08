@@ -15,6 +15,8 @@ from dataclasses import dataclass
 WHAT_A_SCHEDULE_IS = "five cron fields, such as 0 6 * * *, or an interval of a minute or more, such as every 15m"
 TOO_SHORT = "intervals under a minute come later"
 SHORTEST_INTERVAL_S = 60
+TOO_LONG = "intervals over 366 days are not taken"
+LONGEST_INTERVAL_S = 366 * 86400  # a year and a day at most: anything longer is a typing mistake, and overflows
 
 _UNIT_S = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _INTERVAL = re.compile(r"every\s+(\d{1,9})([smhd])")
@@ -25,13 +27,13 @@ _SUNDAY_TOO = 7
 
 
 class ScheduleError(ValueError):
-    """A text that is not a schedule; `too_short` when it is an interval under a minute."""
+    """A text that is not a schedule; `too_short` for an interval under a minute, `too_long` for one over 366 days."""
 
-    def __init__(self, text: str, *, too_short: bool = False) -> None:
-        super().__init__(
-            f"{text!r} is not a schedule: {TOO_SHORT if too_short else 'a schedule is ' + WHAT_A_SCHEDULE_IS}"
-        )
+    def __init__(self, text: str, *, too_short: bool = False, too_long: bool = False) -> None:
+        why = TOO_SHORT if too_short else TOO_LONG if too_long else "a schedule is " + WHAT_A_SCHEDULE_IS
+        super().__init__(f"{text!r} is not a schedule: {why}")
         self.too_short = too_short
+        self.too_long = too_long
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,8 @@ def _interval(text: str) -> Interval:
     seconds = int(found[1]) * _UNIT_S[found[2]]
     if seconds < SHORTEST_INTERVAL_S:
         raise ScheduleError(text, too_short=True)
+    if seconds > LONGEST_INTERVAL_S:
+        raise ScheduleError(text, too_long=True)
     return Interval(f"every {int(found[1])}{found[2]}", seconds)
 
 

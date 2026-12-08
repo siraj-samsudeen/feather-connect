@@ -293,3 +293,9 @@ def test_asking_a_flow_for_a_route_it_has_not_says_which_it_has(orders: fc.Datas
     error = refused("no-such-route", flow.route, "erp")
 
     assert error.fix == "Use one of: crm."
+
+
+def test_a_flow_on_an_interval_over_366_days_is_refused(orders: fc.Dataset, crm: fc.Destination):
+    error = refused("schedule-too-long", fc.Flow, "orders-sync", orders, to=[crm], schedule="every 400d")
+
+    assert "intervals over 366 days are not taken" in error.message
