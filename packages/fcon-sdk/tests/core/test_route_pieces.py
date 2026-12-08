@@ -1,5 +1,6 @@
 """The core's route transform rule: what a route sends for one source change (`fcon_sdk.core.route_pieces`; spec route-transforms)."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 
 import pytest
@@ -12,10 +13,19 @@ from fcon_sdk.core.route_pieces import route_pieces
 BLOCK = "d1:0"
 ITEMS = ("pen", "ink")
 
+# The destination's ids of an order sent as two lines.
+STORED: dict[str, str | None] = {"1001#0": "line-0", "1001#1": "line-1"}
 
-def order(op: Op = "upsert") -> fc.Change:
-    record = None if op == "delete" else {"order_id": "1001", "total": 12.5}
-    return fc.Change(change_id("1001"), op, "1001", record, idem_key(BLOCK, change_id("1001")))
+
+def order(op: Op = "upsert", stored: Mapping[str, str | None] | None = None) -> fc.Change:
+    """Order 1001's change; a delete carries the order's last stored content, as the hub sends it."""
+    record = {"order_id": "1001", "customer_id": "7", "total": 12.5}
+    return fc.Change(change_id("1001"), op, "1001", record, idem_key(BLOCK, change_id("1001")), stored or {})
+
+
+def sent(pieces: list[fc.Change]) -> list[tuple[str, str, str]]:
+    """The operation, `change_id` and idempotency key of each piece sent."""
+    return [(piece.op, piece.change_id, piece.idem_key) for piece in pieces]
 
 
 def to_cents(change: fc.Change, ctx: fc.Context) -> fc.Change:
@@ -24,6 +34,11 @@ def to_cents(change: fc.Change, ctx: fc.Context) -> fc.Change:
 
 def one_line_per_item(change: fc.Change, ctx: fc.Context) -> list[fc.Change]:
     return [replace(change, record={"order_id": change.key, "item": item}) for item in ITEMS]
+
+
+def under_the_crm_key(change: fc.Change, ctx: fc.Context) -> fc.Change:
+    record = change.record or {}
+    return replace(change, record={**record, "crm_key": f"{record['customer_id']}-{record['order_id']}"})
 
 
 def leave_out(change: fc.Change, ctx: fc.Context) -> object:
@@ -58,7 +73,9 @@ def test_each_transform_runs_on_every_piece_the_one_before_made(ctx: fc.Context)
 
 
 def test_a_list_for_a_delete_is_refused(ctx: fc.Context):
-    with pytest.raises(TypeError, match="1001: a route transform returned a list for a delete, which cannot be split"):
+    with pytest.raises(
+        TypeError, match="1001: a route transform returned a list for a delete, and a delete cannot be split"
+    ):
         route_pieces(order("delete"), [one_line_per_item], ctx, BLOCK)
 
 
@@ -67,3 +84,34 @@ def test_a_value_that_is_not_a_change_is_refused(ctx: fc.Context):
         TypeError, match="1001: a route transform returned 'oops', not a change, a list of changes or Skip"
     ):
         route_pieces(order(), [oops], ctx, BLOCK)
+
+
+def test_a_piece_the_record_no_longer_makes_gets_a_delete(ctx: fc.Context):
+    pieces = route_pieces(order(stored=STORED), [], ctx, BLOCK)
+    assert sent(pieces) == [
+        ("upsert", "1001#0", idem_key(BLOCK, "1001#0")),
+        ("delete", "1001#1", idem_key(BLOCK, "1001#1")),
+    ]
+
+
+def test_a_piece_delete_bypasses_the_transform(ctx: fc.Context):
+    pieces = route_pieces(order(stored=STORED), [to_cents], ctx, BLOCK)
+    assert [piece.record for piece in pieces if piece.op == "delete"] == [None]
+
+
+def test_a_delete_reaches_the_transform_with_the_keys_last_content(ctx: fc.Context):
+    pieces = route_pieces(order("delete", {"1001#0": "c-1"}), [under_the_crm_key], ctx, BLOCK)
+    assert [(piece.op, (piece.record or {}).get("crm_key")) for piece in pieces] == [("delete", "7-1001")]
+
+
+def test_a_mapped_delete_becomes_one_delete_per_stored_piece(ctx: fc.Context):
+    pieces = route_pieces(order("delete", STORED), [to_cents], ctx, BLOCK)
+    assert sent(pieces) == [("delete", piece, idem_key(BLOCK, piece)) for piece in STORED]
+
+
+def test_a_delete_of_a_key_never_sent_sends_nothing(ctx: fc.Context):
+    assert route_pieces(order("delete"), [], ctx, BLOCK) == []
+
+
+def test_a_delete_the_transform_skips_skips_every_piece(ctx: fc.Context):
+    assert route_pieces(order("delete", STORED), [leave_out], ctx, BLOCK) == []
