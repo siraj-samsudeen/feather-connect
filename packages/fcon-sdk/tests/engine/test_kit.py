@@ -102,22 +102,30 @@ def test_a_memory_source_without_a_cursor_resumes_from_its_offset() -> None:
     assert [len(each.records) for each in source.read(_ctx(), {"offset": "x"})] == [1, 1]
 
 
+def test_a_memory_destination_keeps_each_piece_of_a_key_under_its_own_id() -> None:
+    ledger = MemoryDestination("ledger")
+    pieces = [fc.Change(f"1001#{n}", "upsert", "1001", {"item": item}, "k") for n, item in enumerate(["pen", "ink"])]
+    outcomes = [ledger.apply(piece) for piece in pieces]
+    assert [each.dest_id for each in outcomes] == ["1001#0", "1001#1"]
+    assert ledger.records == {"1001#0": {"item": "pen"}, "1001#1": {"item": "ink"}}
+
+
 def test_a_search_first_destination_finds_a_delete_already_done() -> None:
     dw = SearchFirstDestination("dw")
     gone = fc.Change("1001#0", "delete", "1001", None, "k", maybe_sent=True)
     assert dw.find(_ctx(), gone) == fc.Outcome("already_current")
-    dw.records["1001"] = ORDERS[0]
+    dw.records["1001#0"] = ORDERS[0]
     assert dw.find(_ctx(), gone) is None
 
 
 def test_the_crash_check_passes_a_destination_that_updates_by_key() -> None:
     dw = MemoryDestination("crm")
-    check_resend_after_crash(dw, ORDERS, lambda: list(dw.records), key="order_id")
+    check_resend_after_crash(dw, ORDERS, lambda: [each["order_id"] for each in dw.records.values()], key="order_id")
 
 
 def test_the_checks_count_keys_read_back_as_their_values() -> None:
     dw = MemoryDestination("crm")
-    check_resend_after_crash(dw, ORDERS, lambda: [int(key) for key in dw.records], key="order_id")
+    check_resend_after_crash(dw, ORDERS, lambda: [each["order_id"] for each in dw.records.values()], key="order_id")
 
 
 def test_the_crash_check_catches_a_second_copy() -> None:
@@ -134,7 +142,7 @@ def test_the_retry_check_catches_a_second_copy() -> None:
 
 def test_the_checks_ask_find_first_for_a_search_first_destination() -> None:
     dw = SearchFirstDestination("crm")
-    check_resend_after_retry(dw, ORDERS[:1], lambda: list(dw.records), key="order_id")
+    check_resend_after_retry(dw, ORDERS[:1], lambda: [each["order_id"] for each in dw.records.values()], key="order_id")
     assert dw.found == ["1001#0"]
 
 

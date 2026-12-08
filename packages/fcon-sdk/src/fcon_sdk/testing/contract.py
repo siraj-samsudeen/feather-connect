@@ -105,7 +105,7 @@ def new_records_are_sent(make: EngineFactory) -> None:
     result = make(ControlledClock()).run(_flow(source), destinations={"dw": dw})
     _expect("what dw took", _sent(result), [("upsert", "1001"), ("upsert", "1002")])
     _expect("orders added", result.counts.added, 2)
-    _expect("orders at dw", sorted(dw.records), ["1001", "1002"])
+    _expect("orders at dw", sorted(dw.records), ["1001#0", "1002#0"])
 
 
 def only_changes_are_sent_again(make: EngineFactory) -> None:
@@ -127,7 +127,7 @@ def a_source_delete_is_sent(make: EngineFactory) -> None:
     source.delete("1002")
     result = engine.run(flow, destinations={"dw": dw})
     _expect("what dw took", _sent(result), [("delete", "1002")])
-    _expect("orders at dw", sorted(dw.records), ["1001"])
+    _expect("orders at dw", sorted(dw.records), ["1001#0"])
 
 
 def a_full_read_deletes_what_it_no_longer_finds(make: EngineFactory) -> None:
@@ -311,7 +311,7 @@ def a_retry_after_a_partial_write_leaves_no_duplicate(make: EngineFactory) -> No
     result = make(ControlledClock()).run(_flow(_source()), destinations={"dw": dw})
     second = [(each.key, each.status) for each in result.ledger("dw") if each.attempt == 2]
     _expect("the second attempt", second, [("1001", "already_current"), ("1002", "applied")])
-    _expect("orders at dw", sorted(dw.records), ["1001", "1002"])
+    _expect("orders at dw", sorted(dw.records), ["1001#0", "1002#0"])
 
 
 def three_crashes_fail_the_delivery(make: EngineFactory) -> None:
