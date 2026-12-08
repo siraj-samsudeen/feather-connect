@@ -1,6 +1,7 @@
 """Steps of the running-work capability: workers started with `fcon worker`,
 stopped or killed, and seen with `fcon workers`; reads waiting for them, run,
-hung, crashed or stopped (pages/workers.py). Also the deployment step that
+hung, crashed or stopped; runs of a flow, from waiting to their deliveries,
+and the waiting work by kind (pages/workers.py). Also the deployment step that
 starts the standard setup and lists its worker (pages/standard_setup.py).
 
 Every quoted value is a Quoted: text with no quote in it, so a step's line
@@ -15,6 +16,10 @@ from pages.workers import (
     HANGS,
     LOOKS_AROUND,
     MOMENTS_S,
+    PLAN,
+    REFUSES,
+    RETURNED_NOTHING,
+    TASK_KINDS,
     SLOW,
     SLOW_RECORDS,
     other_dataset,
@@ -82,7 +87,50 @@ def step_only_worker_hosts(context, package, version):
 
 @given('the source of the dataset "{dataset:Quoted}" holds {count:d} orders')
 def step_source_holds(context, dataset, count):
-    _ok(_workers(context).in_catalog(package_of(dataset), DEFAULT_VERSION, records={dataset: count}))
+    _workers(context).hold(dataset, count)
+
+
+@given('the source of the dataset "{dataset:Quoted}" holds no orders')
+def step_source_holds_none(context, dataset):
+    _workers(context).hold(dataset, 0)
+
+
+@given('the dataset "{dataset:Quoted}" may not be empty')
+def step_may_not_be_empty(context, dataset):
+    _workers(context).may_not_be_empty(dataset)
+
+
+@given('the flow "{flow:Quoted}" sends the dataset "{dataset:Quoted}" to the route "{route:Quoted}"')
+def step_sends_to_route(context, flow, dataset, route):
+    assert flow == dataset, "the test packages' flows are named by the dataset they send"
+    _workers(context).send_to(dataset, route)
+
+
+@given('the flow "{flow:Quoted}" sends the dataset "{dataset:Quoted}" to the routes "{route:Quoted}" and '
+       '"{other:Quoted}"')  # fmt: skip
+def step_sends_to_routes(context, flow, dataset, route, other):
+    assert flow == dataset, "the test packages' flows are named by the dataset they send"
+    _workers(context).send_to(dataset, route, other)
+
+
+@given("the route \"{route:Quoted}\" looks for the product's database address and secret key")
+def step_route_looks_around(context, route):
+    _workers(context).switch_route(route, LOOKS_AROUND)
+
+
+@given('the route "{route:Quoted}" refuses every block, saying "{reason:Quoted}"')
+def step_route_refuses(context, route, reason):
+    _workers(context).switch_route(route, REFUSES, reason)
+
+
+@given('a run of the flow "{flow:Quoted}" is waiting')
+def step_run_waiting(context, flow):
+    _workers(context).queue_run(flow)
+
+
+@given("no worker is running")
+def step_no_worker(context):
+    _ok(_workers(context).no_live_worker())
 
 
 @given('a worker hosts "{package:Quoted}" version "{first:Quoted}" and "{other:Quoted}" version "{second:Quoted}"')
@@ -286,6 +334,53 @@ def step_read_doing_done(context):
 @then("the worker is no longer listed")
 def step_no_longer_listed(context):
     _ok(_workers(context).no_longer_listed())
+
+
+@then("the run succeeds")
+def step_run_succeeds(context):
+    _ok(_workers(context).run_succeeded(_workers(context).last_run()))
+
+
+@then('the run fails, saying the read of "{dataset:Quoted}" returned nothing')
+def step_run_fails_empty(context, dataset):
+    _ok(_workers(context).run_failed_saying(_workers(context).last_run(), RETURNED_NOTHING, dataset))
+
+
+@then('the dataset "{dataset:Quoted}" has version {number:d}, with {count:d} records added')
+def step_dataset_version(context, dataset, number, count):
+    versions = _workers(context).sealed_versions(dataset)
+    assert (number, count) in versions, "the sealed versions of %s, (number, added): %r" % (dataset, versions)
+
+
+@then('the route "{route:Quoted}" received the {count:d} orders')
+def step_route_received(context, route, count):
+    _ok(_workers(context).received_records(route, count))
+
+
+@then('the route "{route:Quoted}" received the {count:d} orders, recording that it found neither')
+def step_route_received_found_neither(context, route, count):
+    workers = _workers(context)
+    _ok(workers.received_records(route, count))
+    found = workers.found_by_destination(route)
+    assert found == (False, False), "the destination's code found (a database address, a secret key): %r" % (found,)
+
+
+@then('the route "{route:Quoted}" received nothing')
+def step_route_received_nothing(context, route):
+    _ok(_workers(context).received_nothing(route))
+
+
+@then('the delivery of version {version:d} to "{route:Quoted}" fails, saying "{reason:Quoted}"')
+def step_delivery_fails(context, version, route, reason):
+    _ok(_workers(context).delivery_failed_saying(route, version, reason))
+
+
+@then("it says {count:d} piece of planning waits, and no reading, sealing or delivering")
+def step_planning_waits(context, count):
+    waiting = _workers(context).waiting_by_kind()
+    expected = {kind: 0 for kind in TASK_KINDS} | {PLAN: count}
+    assert waiting == expected, "the list's waiting work is %r, not %r: %r" % (
+        waiting, expected, _workers(context).listing)  # fmt: skip
 
 
 @then("the worker does not start")

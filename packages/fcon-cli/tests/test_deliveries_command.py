@@ -25,6 +25,7 @@ from fcon_cli.project.layout import importing, load
 from fcon_sdk import import_declarations
 from fcon_sdk.catalog import catalog_definitions
 from fcon_sdk.changes import Change, ChangeBlock
+from fcon_sdk.core.sending import outcomes_of
 from fcon_sdk.values import Partition
 from fcon_server.catalog.definitions import read_definitions
 from fcon_server.catalog.recording import record
@@ -258,7 +259,7 @@ def test_a_change_a_search_first_destination_finds_is_not_written_again(fcon: Fc
     change = Change("1001#0", "upsert", "1001", {}, "k", {}, maybe_sent=True)
     block = ChangeBlock("d", 0, Partition({}), "changes", "d:0", (change,))
 
-    outcomes = delivering._sent(sender, block, reversing=False)  # pyright: ignore[reportPrivateUsage]
+    outcomes = outcomes_of(sender.destination, sender.ctx, block, reversing=False)
 
     assert outcomes["1001#0"].dest_id == "W-found" and sent(project) == []
 
@@ -541,25 +542,6 @@ def test_a_failed_delivery_superseded_says_so(fcon: Fcon, project: Path, monkeyp
     assert code == 0 and f"superseded by {later}" in out
 
 
-def test_a_destination_is_told_what_each_block_is():
-    from uuid import uuid4
-
-    from fcon_server.delivery.ledger import Delivery
-
-    def kind_of(kind: Any, content: Any) -> str:
-        delivery = Delivery(
-            uuid4(), uuid4(), uuid4(), uuid4(), None, 1, kind, content, "applying", None, 5, None, 1, None, 1
-        )
-        return delivery_kind(delivery)
-
-    delivery_kind = delivering._block_kind  # pyright: ignore[reportPrivateUsage]
-    assert [kind_of("starting", "state"), kind_of("live", "state"), kind_of("live", "changes")] == [
-        "starting",
-        "complete",
-        "changes",
-    ]
-
-
 def test_a_destination_with_no_settings_gets_none(project: Path):
     from fcon_sdk.testing import MemoryDestination
 
@@ -722,3 +704,11 @@ def test_a_delivery_whose_blocks_cannot_be_listed_fails_as_lasting(
     code, out, err = fcon("data", "deliver", WAREHOUSE)
 
     assert code == delivering.SOME_FAILED and ": failed" in out and "Traceback" not in err
+
+
+def test_the_help_says_workers_deliver_and_this_command_sends_without_one(capsys: pytest.CaptureFixture[str]):
+    with pytest.raises(SystemExit):
+        main(["data", "deliver", "--help"])
+
+    text = " ".join(capsys.readouterr().out.split())
+    assert "without a worker" in text and "On workers, the deliver task does this" in text

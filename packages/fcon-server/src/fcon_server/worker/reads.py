@@ -14,13 +14,13 @@ import logging
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import cast
 from uuid import UUID
 
 from fcon_sdk.boundary.frames import ProtocolError
-from fcon_sdk.core.partitions import Field, Scheme, Values
-from fcon_sdk.values import JsonValue, Partition
-from fcon_server.data.reading import Read, start_read
+from fcon_sdk.core.partitions import Values
+from fcon_sdk.values import Partition
+from fcon_server.data.reading import Read, clean_up_in, start_read
 from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.attempts import (
     LastingError,
@@ -32,11 +32,15 @@ from fcon_server.engine.attempts import (
     retry,
 )
 from fcon_server.engine.claims import ClaimedTask
+from fcon_server.engine.errors import LeaseLostError
+from fcon_server.engine.leases import renew
 from fcon_server.engine.settings import Settings
 from fcon_server.hosting import session
 from fcon_server.hosting.session import DatasetChecks, ReadEnding, ReadRequest
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store
+from fcon_server.worker.definitions import PartitionDefinition, change_kind, dataset_of, partition_of
 from fcon_server.worker.hosts import Host, HostedCode
 
 log = logging.getLogger("fcon.worker")
@@ -52,36 +56,6 @@ class NoLookups:
     def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
         """Refuses the lookup, which ends the read with a lasting error (the host broke no rule, but nothing can answer)."""
         raise ProtocolError(f"looking up {dataset} is not built yet")
-
-
-@dataclass(frozen=True)
-class _Partition:
-    """The task's partition, with its dataset's catalog entry and definition at the task's version."""
-
-    dataset_id: UUID
-    dataset_name: str
-    package: str
-    values: dict[str, JsonValue]
-    position: JsonValue
-    definition: dict[str, object]
-    package_version_id: UUID
-
-
-_PARTITION = """
-    SELECT dataset.id AS dataset_id, dataset.name AS dataset_name, dataset.package, partition."values",
-        partition.position, definition.definition, version.id AS package_version_id
-    FROM fcon.partition AS partition
-    JOIN fcon.catalog_entry AS dataset
-        ON dataset.tenant_id = partition.tenant_id AND dataset.id = partition.dataset_id
-    JOIN fcon.package_version AS version
-        ON version.tenant_id = dataset.tenant_id AND version.package = dataset.package AND version.version = %(version)s
-    JOIN fcon.catalog_definition AS definition
-        ON definition.tenant_id = version.tenant_id AND definition.package_version_id = version.id
-            AND definition.entry_id = dataset.id
-    WHERE partition.tenant_id = %(tenant_id)s AND dataset.tenant_id = %(tenant_id)s
-        AND version.tenant_id = %(tenant_id)s AND definition.tenant_id = %(tenant_id)s
-        AND partition.id = %(partition_id)s
-"""
 
 
 @dataclass(frozen=True)
@@ -102,26 +76,14 @@ def package_of(store: Store, context: Context, claimed: ClaimedTask) -> str:
     return found.package
 
 
-def _dataset(partition: _Partition) -> Dataset:
+def _dataset(partition: PartitionDefinition) -> Dataset:
     """What the read needs to know of the dataset, from its definition."""
-    definition = partition.definition
-    shape = cast(dict[str, object] | None, definition["shape"])
-    # Any: each a Field's own attributes, as the catalog wrote them
-    fields = cast(list[dict[str, Any]], definition["partition"])
-    return Dataset(
-        id=partition.dataset_id,
-        key_field=str(definition["key"]),
-        scheme=Scheme(tuple(Field(**each) for each in fields), str(definition["time_zone"])),
-        shape=None if shape is None else tuple(shape),
-        allows_empty=bool(definition["allow_empty"]),
-        package_version_id=partition.package_version_id,
-    )
+    return dataset_of(partition.dataset_id, partition.definition, partition.package_version_id)
 
 
-def _is_complete(partition: _Partition) -> bool:
+def _is_complete(partition: PartitionDefinition) -> bool:
     """Whether the dataset's change is found by reading it whole (`Full()`), so its read is complete."""
-    change = cast(dict[str, object] | None, partition.definition["change"])
-    return change is not None and change["kind"] == "full"
+    return change_kind(partition.definition) == "full"
 
 
 @dataclass(frozen=True)
@@ -133,16 +95,13 @@ class RunningTask:
     given_up: threading.Event = field(default_factory=threading.Event)
 
 
-def _partition_of(store: Store, context: Context, claimed: ClaimedTask) -> _Partition:
+def _partition_of(store: Store, context: Context, claimed: ClaimedTask) -> PartitionDefinition:
     """The claimed task's partition, with its dataset's entry and definition at the task's version."""
-    params = {"partition_id": claimed.partition_id, "version": claimed.package_version}
     with store.transaction(context) as tx:
-        partition = tx.fetch_one(_Partition, _PARTITION, params)
-    assert partition is not None  # noqa: S101 - a read task's partition and version are in its tenant's catalog
-    return partition
+        return partition_of(tx, claimed)
 
 
-def _request(code: HostedCode, partition: _Partition, complete: bool) -> ReadRequest:
+def _request(code: HostedCode, partition: PartitionDefinition, complete: bool) -> ReadRequest:
     """What the host is handed: the package, the dataset by its name in the package, and the slice or the position.
 
     Settings values and secrets are an environment's (area 2): none are handed yet.
@@ -168,8 +127,12 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read, ending: 
         with store.transaction(context) as tx:
             finish_read(tx, task.claimed, read.counts())
         return
-    read.clean_up()
-    if ending.outcome == "lease_lost" or task.given_up.is_set() or (crash is not None and not crash.caused_by_task):
+    given_up = ending.outcome == "lease_lost" or task.given_up.is_set()
+    if (
+        given_up
+        or (crash is not None and not crash.caused_by_task)
+        or not _fenced_clean_up(store, context, task, read.read_id)
+    ):
         log.warning("task %s: given up, nothing more written; the sweeper returns it", task.claimed.id)
         return
     with store.transaction(context) as tx:
@@ -180,13 +143,89 @@ def _end(store: Store, context: Context, task: RunningTask, read: Read, ending: 
         elif ending.outcome == "cancelled":
             finish_cancelled(tx, task.claimed)
         elif ending.outcome == "passing":
-            retry(tx, task.claimed, task.settings, PassingError(ending.reason or "", ending.retry_after))
+            error = PassingError(ending.reason or "", ending.retry_after, spends_try=ending.spends_try)
+            retry(tx, task.claimed, task.settings, error)
         else:
             fail(tx, task.claimed, LastingError(ending.reason or ""))
 
 
+@dataclass(frozen=True)
+class _Orphan:
+    """An open version's read task, and that task's run, which has ended."""
+
+    read_id: UUID
+    run_id: UUID
+
+
+# An open version kept under a read task whose run has ended: no seal will ever take it.
+_ORPHAN = """
+    SELECT version.read_id, task.run_id FROM fcon.version AS version
+    JOIN fcon.task AS task ON task.tenant_id = version.tenant_id AND task.id = version.read_id AND task.kind = 'read'
+    JOIN fcon.run AS run ON run.tenant_id = task.tenant_id AND run.id = task.run_id
+    WHERE version.tenant_id = %(tenant_id)s AND task.tenant_id = %(tenant_id)s AND run.tenant_id = %(tenant_id)s
+        AND (version.id = %(version_id)s OR version.partition_id = %(partition_id)s) AND version.state = 'open'
+        AND task.state <> 'claimed' AND run.state IN ('succeeded', 'failed', 'cancelled')
+"""
+
+
+def _cleaned_up_orphans(
+    store: Store, context: Context, *, version_id: UUID | None = None, partition_id: UUID | None = None
+) -> bool:
+    """Cleans up the reads holding `version_id`, or a version of `partition_id`, that are read tasks' whose run ended.
+
+    Gives whether it cleaned any. Their seal failed on its last try, or their run was cancelled
+    between its read and its seal, so nothing will ever seal them. A read made outside a task
+    (`fcon data read`), and one whose task is still claimed, is never touched.
+    """
+    with store.transaction(context) as tx:
+        found = tx.fetch_all(_Orphan, _ORPHAN, {"version_id": version_id, "partition_id": partition_id})
+        for orphan in found:
+            clean_up_in(tx, orphan.read_id)
+    for orphan in found:
+        log.info(
+            "read task %s of run %s, which has ended, held a slice open: cleaned up", orphan.read_id, orphan.run_id
+        )
+    return bool(found)
+
+
+def _started(
+    store: Store, context: Context, dataset: Dataset, partition: PartitionDefinition, task: ClaimedTask
+) -> Read:
+    """Starts the task's read under its id; a slice held by the read of a run that has ended is cleaned up first.
+
+    A changes-only read meets the slice's open version only mid-read, so its orphans are looked
+    for before it starts. Raises `ReadInProgressError` when another read, still to be sealed,
+    holds a slice.
+    """
+    complete = _is_complete(partition)
+    slices = [cast(Values, partition.values)] if complete else None
+    if not complete:
+        _cleaned_up_orphans(store, context, partition_id=task.partition_id)
+    try:
+        return start_read(store, context, dataset, slices, read_id=task.id)
+    except ReadInProgressError as err:
+        if not _cleaned_up_orphans(store, context, version_id=err.version_id):
+            raise
+    return start_read(store, context, dataset, slices, read_id=task.id)
+
+
+def _fenced_clean_up(store: Store, context: Context, task: RunningTask, read_id: UUID) -> bool:
+    """Cleans up the read `read_id` in a transaction fenced by the task's lease; False, cleaning nothing, once lost."""
+    try:
+        with store.transaction(context) as tx:
+            renew(tx, task.claimed, task.settings)
+            clean_up_in(tx, read_id)
+    except LeaseLostError:
+        return False
+    return True
+
+
 def run_read(store: Store, context: Context, task: RunningTask, host: Host, code: HostedCode) -> None:
     """Runs the claimed read task with the host of its package version's `code`, in the task's tenant, and ends it.
+
+    The read is kept under the task's id, so the seal task finds it (engine-tasks, decision 2);
+    versions still open under that id, left by an earlier attempt whose lease was lost, are
+    cleaned up first.
 
     A slice with a read open already is tried again later, as a passing error. A host that ends
     before saying how the read ended has crashed: the read is cleaned up and the crash counted on
@@ -196,9 +235,12 @@ def run_read(store: Store, context: Context, task: RunningTask, host: Host, code
     """
     partition = _partition_of(store, context, task.claimed)
     complete = _is_complete(partition)
+    if not _fenced_clean_up(store, context, task, task.claimed.id):  # its earlier attempt's (decision 2)
+        log.warning("task %s: given up, its lease is lost; nothing more written", task.claimed.id)
+        return
     try:
-        read = start_read(store, context, _dataset(partition), [cast(Values, partition.values)] if complete else None)
-    except ReadInProgressError as err:  # another read of the slice is open: its seal or clean-up ends it
+        read = _started(store, context, _dataset(partition), partition, task.claimed)
+    except (ReadInProgressError, StoreError) as err:  # another read of the slice is open, or the database failed
         with store.transaction(context) as tx:
             retry(tx, task.claimed, task.settings, PassingError(str(err), spends_try=False))  # waiting is no failure
         return

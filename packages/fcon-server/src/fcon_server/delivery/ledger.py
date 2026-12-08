@@ -5,7 +5,8 @@ read, so a racing move gets "changed by someone else" (convention 13). Retry, sk
 hold, approve, reverse and loss are each one move of this table; the services that decide them
 live beside it. With every move, as the design's reviews (rounds 2 to 4) say:
 
-- to waiting or reversing: the tries count from the next attempt (`tries_from_attempt`);
+- to waiting or reversing: the tries count from the next attempt (`tries_from_attempt`), and the
+  delivery gets its deliver task unless it has one open (engine-tasks, decision 5);
 - from applying to applied: the delivery says when it was applied, which decides what may be reversed;
 - out of held other than by a decision: its waiting hold is withdrawn (a decision closes it first);
 - to a final state: a state delivery's own snapshot pin is let go;
@@ -18,6 +19,7 @@ from typing import Literal
 from uuid import UUID
 
 from fcon_server.data.snapshot import unpin
+from fcon_server.delivery.deliver_tasks import add_deliver_task
 from fcon_server.delivery.set_aside import give_back
 from fcon_server.store.tables import DELIVERY, HOLD
 from fcon_server.store.transaction import Transaction
@@ -116,6 +118,8 @@ def move(tx: Transaction, delivery: Delivery, to: DeliveryState, values: Mapping
     if pin_id is not None:
         moved["pin_id"] = None
     row_version = tx.update(DELIVERY, {"id": delivery.id}, moved, delivery.row_version)
+    if to in {"waiting", "reversing"}:
+        add_deliver_task(tx, delivery.route_id, delivery.id)
     if pin_id is not None:
         unpin(tx, delivery.dataset_id, pin_id)
     if delivery.kind == "released" and to in _UNAPPLIED:

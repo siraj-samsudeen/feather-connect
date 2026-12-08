@@ -105,7 +105,7 @@ def test_the_list_of_workers_is_a_table_for_people(database: str, fcon: Fcon):
 
     code, output = fcon("workers")
 
-    [heading, row] = output.splitlines()
+    [heading, row, _] = output.splitlines()
     assert code == 0
     assert heading.split() == ["WORKER", "CODE", "HOSTS", "LAST", "HEARD", "FROM", "STATE"]
     assert row.split()[:4] == [str(worker_id), "0.0.0", "orders", "1.0"]
@@ -129,11 +129,27 @@ def test_the_list_names_the_versions_waiting_work_needs_and_no_worker_hosts(data
 
     code, output = fcon("workers")
 
-    assert (code, output) == (0, "no worker is running.\nno worker hosts orders 1.0, which waiting work needs.\n")
+    assert (code, output.splitlines()[-1]) == (0, "no worker hosts orders 1.0, which waiting work needs.")
+
+
+def test_the_list_counts_the_waiting_work_by_kind(database: str, fcon: Fcon):
+    queue_read(database, "1.0")
+
+    code, output = fcon("workers")
+
+    assert (code, output.splitlines()[1]) == (0, "waiting: 0 plan, 1 read, 0 seal, 0 deliver")
+
+
+def test_the_list_as_json_counts_the_waiting_work_by_kind(database: str, fcon: Fcon):
+    queue_read(database, "1.0")
+
+    code, output = fcon("workers", "--json")
+
+    assert (code, json.loads(output)["waiting"]) == (0, {"plan": 0, "read": 1, "seal": 0, "deliver": 0})
 
 
 def test_the_list_says_when_there_are_no_workers(database: str, fcon: Fcon):
-    assert fcon("workers") == (0, "no worker is running.\n")
+    assert fcon("workers") == (0, "no worker is running.\nwaiting: 0 plan, 0 read, 0 seal, 0 deliver\n")
 
 
 def test_a_worker_for_code_other_than_the_recorded_versions_does_not_start(database: str, fcon: Fcon, tmp_path: Path):
@@ -144,7 +160,7 @@ def test_a_worker_for_code_other_than_the_recorded_versions_does_not_start(datab
     assert code == 2
     assert output.startswith("error: the code of orders differs from version 1.0 in the catalog.")
     assert "Record it first" in output
-    assert fcon("workers") == (0, "no worker is running.\n")
+    assert fcon("workers")[1].startswith("no worker is running.\n")
 
 
 def stop_signal(process: subprocess.Popen[bytes]) -> None:

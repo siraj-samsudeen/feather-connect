@@ -1,7 +1,7 @@
 """The list of workers (engine-workers, design decisions 5 and 6).
 
-Workers not stopped, those silent for 30 s shown as gone, and the package versions queued reads
-need that no live worker hosts.
+Workers not stopped, those silent for 30 s shown as gone, the waiting work by kind, and the
+package versions waiting reads and deliveries need that no live worker hosts.
 
 `fcon workers` prints it; the workers page will show the same. Each test has a tenant of its own.
 """
@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
+from server_kit import Ledger, a_catalog, an_order
 
 from fcon_server.engine.runs import NewRun, add_run
 from fcon_server.engine.tasks import NewTask, add_task
@@ -95,3 +96,29 @@ def test_a_version_queued_reads_need_and_no_worker_hosts_is_pointed_out(
     start_worker(store, tenant, "0.0.0", (Hosted("orders", "2.0"),))
 
     assert list_workers(store, viewer(tenant)).unhosted == (ORDERS_1,)
+
+
+def test_the_waiting_work_is_counted_by_kind_all_four_always(
+    store: Store, tenant: Context, queue_read: Callable[[Context, Hosted], None]
+):
+    queue_read(tenant, ORDERS_1)
+
+    assert list_workers(store, viewer(tenant)).waiting == {"plan": 0, "read": 1, "seal": 0, "deliver": 0}
+
+
+def test_another_tenants_waiting_work_is_not_counted(
+    store: Store, tenant: Context, new_tenant: Callable[[], Context], queue_read: Callable[[Context, Hosted], None]
+):
+    queue_read(new_tenant(), ORDERS_1)
+
+    assert sum(list_workers(store, viewer(tenant)).waiting.values()) == 0
+
+
+def test_a_version_waiting_deliveries_need_and_no_worker_hosts_is_pointed_out(store: Store, tenant: Context):
+    dataset_id, routes = a_catalog(store, tenant, {"warehouse": {}})
+    Ledger(store, tenant, dataset_id, routes["warehouse"]).seal(an_order(1))
+
+    listing = list_workers(store, viewer(tenant))
+
+    assert listing.waiting["deliver"] == 1
+    assert [each.version for each in listing.unhosted] == ["1.0"]

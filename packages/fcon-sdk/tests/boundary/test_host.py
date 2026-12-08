@@ -1,4 +1,4 @@
-"""The package host, served in this process from frames written ahead (host-boundary tasks 2, 3 and 4).
+"""The package host, served in this process from frames written ahead (host-boundary tasks 2, 3 and 4; engine-tasks 3.6).
 
 The supervisor's answers are written into the host's input before it runs: the host reads them
 in order, as it would from a pipe. Each test writes a package module of its own. The host as a
@@ -17,11 +17,12 @@ from pathlib import Path
 import pytest
 
 from fcon_sdk.boundary.blocks import CrossingRecord, decode_block, encode_block
+from fcon_sdk.boundary.delivering import CrossingOutcome, decode_outcomes, encode_changes
 from fcon_sdk.boundary.frames import Frame, ProtocolError, read_frame, write_frame
 from fcon_sdk.boundary.host import OUT_OF_MEMORY_EXIT, serve
 from fcon_sdk.boundary.secrets import Redactor, secrets_for_task
 from fcon_sdk.boundary.web import WebClient
-from fcon_sdk.changes import Retry
+from fcon_sdk.changes import Change, Retry
 from fcon_sdk.values import JsonValue
 
 TOKEN = "tok-3f9a-secret"
@@ -498,3 +499,221 @@ class TestTheSharedWebClient:
     def test_a_cost_below_zero_is_refused(self, web_api: str) -> None:
         with pytest.raises(ValueError, match="a whole number of 0 or more, not -1"):
             WebClient().request("GET", web_api, cost=-1)
+
+
+WAREHOUSE = """
+import fcon_sdk as fc
+from fcon_sdk.testing import MemorySource
+
+class WarehouseSettings(fc.Settings):
+    token: fc.Secret = fc.Secret("shop_token")
+    region: str = "eu"
+
+class Warehouse(fc.Destination):
+    repeat_safe = "search_first"
+    settings = WarehouseSettings
+
+    def find(self, ctx, change):
+        return fc.Outcome("already_current", dest_id="found-" + change.key) if change.key == "1" else None
+
+    def write(self, ctx, block):
+        ctx.log.info("writing %d with %s", len(block.changes), ctx.settings.token.reveal())
+        about = f"{block.kind} {block.block_key} {dict(block.partition.values)} {ctx.settings.region}"
+        return fc.Outcomes({
+            change.change_id: fc.Outcome("applied", dest_id=f"{about} {change.op} {change.record}")
+            if change.key != "3" else fc.Outcome("refused", reason="no stock with " + ctx.settings.token.reveal())
+            for change in block.changes
+        })
+
+    def reverse(self, ctx, block):
+        return fc.Outcomes({change.change_id: fc.Outcome("applied", dest_id="undone") for change in block.changes})
+
+orders = fc.Dataset("orders", source=MemorySource([], key="order_id"), key="order_id", change=fc.Full())
+flow = fc.Flow("orders-copy", orders, to=[Warehouse("warehouse")])
+"""
+
+
+def failing_destination(raised: str) -> str:
+    return f"""
+        import fcon_sdk as fc
+        from datetime import timedelta
+        from fcon_sdk.testing import MemorySource
+        class Settings(fc.Settings):
+            token: fc.Secret = fc.Secret("shop_token")
+            region: str = "eu"
+        class Warehouse(fc.Destination):
+            repeat_safe = "update_by_key"
+            settings = Settings
+            def write(self, ctx, block):
+                secret = ctx.settings.token.reveal()
+                raise {raised}
+        orders = fc.Dataset("orders", source=MemorySource([], key="order_id"), key="order_id", change=fc.Full())
+        flow = fc.Flow("orders-copy", orders, to=[Warehouse("warehouse")])
+    """
+
+
+CHANGES = [
+    Change("1", "upsert", "1", {"order_id": 1}, "d-1:0:1", maybe_sent=True),
+    Change("2", "upsert", "2", {"order_id": 2}, "d-1:0:2", maybe_sent=True),
+    Change("3", "delete", "3", None, "d-1:0:3"),
+]
+
+
+def deliver_task(module: str, changes: list[Change] = CHANGES, **changed: object) -> tuple[dict[str, object], bytes]:
+    task: dict[str, object] = {
+        "type": "deliver",
+        "package": "shop-flows",
+        "contract": 1,
+        "modules": [module],
+        "route": "warehouse",
+        "settings": {"environment": {"region": "in"}},
+        "secrets": {"shop_token": TOKEN},
+        "delivery_id": "d-1",
+        "block_no": 0,
+        "partition": {"values": {"day": "2026-10-18"}, "starts_at": None, "ends_at": None},
+        "kind": "changes",
+        "block_key": "d-1:0",
+        "reverse": False,
+    }
+    return task | changed, encode_changes(changes)
+
+
+def answered(frames: list[Frame]) -> list[CrossingOutcome]:
+    (outcomes,) = [frame for frame in frames if frame.type == "outcomes"]
+    return decode_outcomes(outcomes.body)
+
+
+class TestADelivery:
+    def test_a_maybe_sent_change_found_is_not_written_and_the_rest_are(self, package: WritePackage) -> None:
+        outcomes = answered(host(deliver_task(package(WAREHOUSE))))
+
+        assert [(each.change_id, each.status) for each in outcomes] == [
+            ("1", "already_current"),
+            ("2", "applied"),
+            ("3", "refused"),
+        ]
+
+    def test_the_destination_gets_the_block_its_slice_and_its_settings(self, package: WritePackage) -> None:
+        outcomes = answered(host(deliver_task(package(WAREHOUSE))))
+
+        assert outcomes[1].dest_id == "changes d-1:0 {'day': '2026-10-18'} in upsert {'order_id': 2}"
+
+    def test_a_reason_holding_a_secret_crosses_masked(self, package: WritePackage) -> None:
+        assert answered(host(deliver_task(package(WAREHOUSE))))[2].reason == "no stock with ****"
+
+    def test_the_destinations_log_lines_reach_the_supervisor_masked(self, package: WritePackage) -> None:
+        (log,) = [frame for frame in host(deliver_task(package(WAREHOUSE))) if frame.type == "log"]
+
+        assert (log.header["logger"], log.header["message"]) == ("fcon.flow.warehouse", "writing 2 with ****")
+
+    def test_a_reverse_undoes_the_whole_block(self, package: WritePackage) -> None:
+        outcomes = answered(host(deliver_task(package(WAREHOUSE), reverse=True)))
+
+        assert {(each.status, each.dest_id) for each in outcomes} == {("applied", "undone")}
+
+    def test_the_host_delivers_blocks_one_after_another(self, package: WritePackage) -> None:
+        module = package(WAREHOUSE)
+
+        frames = without_logs(host(deliver_task(module), deliver_task(module, block_no=1)))
+
+        assert [frame.type for frame in frames] == ["outcomes", "outcomes"]
+
+    def test_a_route_the_package_does_not_declare_is_lasting(self, package: WritePackage) -> None:
+        end = ending(host(deliver_task(package(WAREHOUSE), route="archive")))
+
+        assert end["reason"] == (
+            "route-not-declared: shop-flows: the package declares no route archive. "
+            "Install the package version that declares it."
+        )
+
+    def test_changes_the_hub_never_sends_break_the_protocol(self, package: WritePackage) -> None:
+        task, _ = deliver_task(package(WAREHOUSE))
+
+        with pytest.raises(ProtocolError, match="the block is not Arrow IPC"):
+            host((task, b"not arrow"))
+
+
+class TestHowADeliveryEnds:
+    def test_retry_is_passing_with_its_wait(self, package: WritePackage) -> None:
+        module = package(failing_destination('fc.Retry(timedelta(seconds=90), "busy with " + secret)'))
+
+        assert ending(host(deliver_task(module))) == {
+            "type": "end",
+            "outcome": "passing",
+            "reason": "busy with ****",
+            "retry_after_s": 90.0,
+        }
+
+    def test_a_bare_retry_says_the_destination_asked_to_try_again(self, package: WritePackage) -> None:
+        end = ending(host(deliver_task(package(failing_destination("fc.Retry()")))))
+
+        assert end["reason"] == "the destination asked to try again"
+
+    def test_an_answer_leaving_a_change_out_is_passing(self, package: WritePackage) -> None:
+        module = package(failing_destination("fc.Retry()").replace("raise fc.Retry()", "return fc.Outcomes()"))
+
+        end = ending(host(deliver_task(module)))
+
+        assert (end["outcome"], end["reason"]) == (
+            "passing",
+            "the destination gave no outcome for 3 change(s), the first 1",
+        )
+
+    def test_fail_is_lasting(self, package: WritePackage) -> None:
+        end = ending(host(deliver_task(package(failing_destination('fc.Fail("the warehouse is closed")')))))
+
+        assert end == {"type": "end", "outcome": "lasting", "reason": "the warehouse is closed"}
+
+    def test_a_programming_error_is_lasting(self, package: WritePackage) -> None:
+        end = ending(host(deliver_task(package(failing_destination('KeyError("sku near " + secret)')))))
+
+        assert end["outcome"] == "lasting"
+        assert "KeyError: 'sku near ****'" in str(end["reason"])
+
+    def test_an_unclassified_error_is_passing(self, package: WritePackage) -> None:
+        end = ending(host(deliver_task(package(failing_destination('ConnectionError("refused for " + secret)')))))
+
+        assert end["outcome"] == "passing"
+        assert "ConnectionError: refused for ****" in str(end["reason"])
+
+    def test_running_out_of_memory_is_reported_as_a_crash(self, package: WritePackage) -> None:
+        incoming, outgoing = io.BytesIO(), io.BytesIO()
+        task, body = deliver_task(package(failing_destination("MemoryError()")))
+        write_frame(incoming, task, body)
+        incoming.seek(0)
+
+        with pytest.raises(SystemExit):
+            serve(incoming, outgoing)
+
+        outgoing.seek(0)
+        assert read_frame(outgoing) == Frame({"type": "crash", "kind": "out_of_memory"})
+
+
+class TestABrokenWireEndsTheHost:
+    """A broken wire is never answered with an `end` frame, which would put the stream out of step."""
+
+    def test_in_a_delivery(self, package: WritePackage) -> None:
+        module = package(
+            failing_destination("fc.Retry()").replace(
+                "raise fc.Retry()", 'ctx.lookup("customers").get("c1")  # asks the supervisor, who has gone'
+            )
+        )
+
+        with pytest.raises(ProtocolError, match="the supervisor closed the wire"):
+            host(deliver_task(module))
+
+    def test_in_a_read_whose_source_catches_every_error(self, package: WritePackage) -> None:
+        module = package("""
+            import fcon_sdk as fc
+            class Shop(fc.Source):
+                def read(self, ctx, pos, partition=None):
+                    try:
+                        ctx.lookup("customers").get("c1")
+                    except Exception:
+                        pass
+                    yield fc.Block([], last=True)
+            orders = fc.Dataset("orders", source=Shop(), key="order_id", change=fc.Full())
+        """)
+
+        with pytest.raises(ProtocolError, match="the supervisor closed the wire"):
+            host(read_task(module))

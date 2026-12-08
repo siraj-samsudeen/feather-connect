@@ -1,4 +1,4 @@
-"""One read task through a package host: hand it over, check each block again, write it fenced, class how it ended.
+"""One read task, or one block of a deliver task, through a package host: hand it over, check what comes back, class how it ended.
 
 Host-boundary decisions 3, 5, 6 and 7. The supervisor sends the host the task with the settings
 values read at the claim and the secrets chosen for it, then answers frame by frame: a log line
@@ -8,6 +8,11 @@ with its reason, and the rest written through #35's `Read.add_block` in a transa
 renews the task's lease (#42 round 2: fencing covers every write), whose cancel flag goes back
 in the `ack`. The task's end is given to the caller, the workers (#45), as a `ReadEnding` to turn
 into the engine's finish, retry, fail or cancel.
+
+A deliver task's block (engine-tasks, decision 7) goes in one `deliver` frame with its changes
+as Arrow; the host answers with the destination's outcomes, which `run_deliver` checks against
+the block's change ids and statuses (a host could lie), or with an `end`. The deliver task
+(`fcon_server.worker.deliveries`) records each block's answers through the ledger.
 """
 
 import json
@@ -15,12 +20,15 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import IO, Literal, Protocol, cast
+from typing import IO, Literal, Protocol, cast, get_args
 
+from fcon_sdk import changes as sdk
 from fcon_sdk.boundary.blocks import CrossingRecord, decode_block, encode_block
 from fcon_sdk.boundary.context import masked_record
+from fcon_sdk.boundary.delivering import decode_outcomes, encode_changes
 from fcon_sdk.boundary.frames import BLOCK_CAP, Frame, ProtocolError, StreamEndedError, read_frame, write_frame
 from fcon_sdk.boundary.secrets import Redactor
+from fcon_sdk.changes import ChangeBlock, Outcomes, Status
 from fcon_sdk.core.keys import record_key
 from fcon_sdk.core.partitions import slice_values
 from fcon_sdk.core.shape import Shape, invalid_reasons
@@ -116,6 +124,7 @@ class ReadEnding:
     calls: int = 0
     set_aside: tuple[SetAside, ...] = ()
     set_aside_count: int = 0
+    spends_try: bool = True  # False for a passing end that only waits for another read (no failure)
 
 
 LONGEST_REASON = 2_000  # characters of a host's reason that are kept
@@ -163,6 +172,35 @@ def _checked(
     return passing, set_aside
 
 
+class PackageLog:
+    """The lines one task's package logged, logged by the supervisor masked again, up to `LOGGED_LINES`."""
+
+    def __init__(self, claimed: ClaimedTask, redactor: Redactor) -> None:
+        self.claimed = claimed
+        self.redactor = redactor
+        self.logged = 0
+
+    def log(self, frame: Frame) -> None:
+        """Logs a line the package logged, masked again: package code can bypass the host's own masking.
+
+        Past `LOGGED_LINES` in one task, lines are dropped, with one line saying so, so a package
+        that logs without end can't fill the worker's log.
+        """
+        self.logged += 1
+        if self.logged > LOGGED_LINES:
+            if self.logged == LOGGED_LINES + 1:
+                _log.warning("task %s logged more than %d lines; the rest are dropped", self.claimed.id, LOGGED_LINES)
+            return
+        level = logging.getLevelNamesMapping().get(str(frame.header.get("level")), logging.WARNING)
+        _log.log(
+            level,
+            "task %s, %s: %s",
+            self.claimed.id,
+            self.redactor.text(str(frame.header.get("logger"))),
+            self.redactor.text(str(frame.header.get("message"))),
+        )
+
+
 class _Session:
     """The supervisor's half of one read task: its host, its read, its claim, and what it has done so far."""
 
@@ -174,7 +212,7 @@ class _Session:
         self.engine = engine
         self.done = ReadEnding("done")
         self.redactor = Redactor(request.secrets.values())
-        self.logged = 0
+        self.package_log = PackageLog(claimed, self.redactor)
 
     def send(self, kind: str, body: bytes = b"", /, **fields: object) -> None:
         """Sends the host one frame."""
@@ -232,47 +270,53 @@ class _Session:
         self.send("lookup_result", answer)
 
     def log(self, frame: Frame) -> None:
-        """Logs a line the package logged, masked again: package code can bypass the host's own masking.
-
-        Past `LOGGED_LINES` in one task, lines are dropped, with one line saying so, so a package
-        that logs without end can't fill the worker's log.
-        """
-        self.logged += 1
-        if self.logged > LOGGED_LINES:
-            if self.logged == LOGGED_LINES + 1:
-                _log.warning("task %s logged more than %d lines; the rest are dropped", self.claimed.id, LOGGED_LINES)
-            return
-        level = logging.getLevelNamesMapping().get(str(frame.header.get("level")), logging.WARNING)
-        _log.log(
-            level,
-            "task %s, %s: %s",
-            self.claimed.id,
-            self.redactor.text(str(frame.header.get("logger"))),
-            self.redactor.text(str(frame.header.get("message"))),
-        )
+        """Logs a line the package logged (`PackageLog`)."""
+        self.package_log.log(frame)
 
     def ended(self, frame: Frame) -> ReadEnding:
         """The task's end as the host said it; raises `ProtocolError` for an outcome it does not know."""
-        outcome, wait = frame.header.get("outcome"), frame.header.get("retry_after_s")
-        if outcome not in _OUTCOMES:
-            raise ProtocolError(f"a task cannot end {outcome}")
-        if wait is not None and not (isinstance(wait, int | float) and 0 <= wait <= _LONGEST_WAIT_S):
-            raise ProtocolError(f"a wait of {wait} seconds is not one a task can ask for")
-        reason = frame.header.get("reason")
+        said = _said_end(frame, _OUTCOMES, "task", self.redactor)
         return replace(
             self.done,
-            outcome=cast(Outcome, outcome),
-            reason=None if reason is None else _storable(self.redactor.text(str(reason))),
-            retry_after=None if wait is None else timedelta(seconds=wait),
+            outcome=cast(Outcome, said.outcome),
+            reason=said.reason,
+            retry_after=said.retry_after,
             complete=frame.header.get("complete") is True,
             calls=self.done.calls + _count(frame.header.get("calls")),
         )
 
 
-def _next_frame(session: _Session, block_cap: int) -> Frame | None:
+@dataclass(frozen=True)
+class _SaidEnd:
+    """How a host said its task, or its block, ended: the outcome, the reason masked, the wait it asked for."""
+
+    outcome: str
+    reason: str | None
+    retry_after: timedelta | None
+
+
+def _said_end(frame: Frame, outcomes: frozenset[str], what: str, redactor: Redactor) -> _SaidEnd:
+    """The end an `end` frame says, its reason masked and cut; raises `ProtocolError` for an outcome not in `outcomes`.
+
+    `what` names what ended in the error: a task, or a block.
+    """
+    outcome, wait = frame.header.get("outcome"), frame.header.get("retry_after_s")
+    if outcome not in outcomes:
+        raise ProtocolError(f"a {what} cannot end {outcome}")
+    if wait is not None and not (isinstance(wait, int | float) and 0 <= wait <= _LONGEST_WAIT_S):
+        raise ProtocolError(f"a wait of {wait} seconds is not one a task can ask for")
+    reason = frame.header.get("reason")
+    return _SaidEnd(
+        outcome,
+        None if reason is None else _storable(redactor.text(str(reason))),
+        None if wait is None else timedelta(seconds=wait),
+    )
+
+
+def _next_frame(host: Host, block_cap: int) -> Frame | None:
     """The host's next frame; None when the host has gone (its stream ended, even inside a frame)."""
     try:
-        return read_frame(session.host.incoming, block_cap)
+        return read_frame(host.incoming, block_cap)
     except StreamEndedError:
         return None
 
@@ -281,7 +325,7 @@ def _converse(
     session: _Session, request: ReadRequest, dataset: Dataset, checks: DatasetChecks, lookups: Lookups
 ) -> ReadEnding:
     """Answers the host frame by frame until the task ends; raises `ProtocolError`, `LeaseLostError` and `_Lasting`."""
-    while (frame := _next_frame(session, request.block_cap)) is not None:
+    while (frame := _next_frame(session.host, request.block_cap)) is not None:
         match frame.type:
             case "block":
                 session.write_block(dataset, checks, frame)
@@ -324,7 +368,12 @@ def run_read(  # noqa: PLR0913  # what one read task needs: the host, the claim,
     except ReadInProgressError as err:  # a passing error: the other read ends, then this one can go on
         ending = _stopped(
             session,
-            replace(session.done, outcome="passing", reason=f"another read holds a slice of the dataset: {err}"),
+            replace(
+                session.done,
+                outcome="passing",
+                reason=f"another read holds a slice of the dataset: {err}",
+                spends_try=False,
+            ),
         )
     except _Lasting as err:
         ending = _stopped(session, replace(session.done, outcome="lasting", reason=str(err)))
@@ -387,3 +436,142 @@ def _log_ending(claimed: ClaimedTask, request: ReadRequest, ending: ReadEnding) 
         ending.set_aside_count,
         ending.calls,
     )
+
+
+@dataclass(frozen=True)
+class DeliverRequest:
+    """What the host is handed for each block of a deliver task: the package, the route, the settings and secrets.
+
+    `route` is the route's name in the package; `reverse` says the delivery is being reversed.
+    """
+
+    package: str
+    contract: int
+    modules: tuple[str, ...]
+    route: str
+    reverse: bool = False
+    settings: Mapping[str, Mapping[str, object]] = field(default_factory=dict[str, Mapping[str, object]])
+    secrets: Mapping[str, str] = field(default_factory=dict[str, str], repr=False)
+    block_cap: int = BLOCK_CAP
+
+
+type DeliverOutcome = Literal["done", "passing", "lasting", "crashed"]
+_BLOCK_ENDS = frozenset({"passing", "lasting"})  # how a host may say a block could not be sent
+_STATUSES = frozenset(get_args(Status.__value__))
+
+
+@dataclass(frozen=True)
+class DeliverEnding:
+    """How one block's delivery ended: done with the destination's outcomes by change id, or why not.
+
+    `retry_after` is the wait a passing end asked for; `crash` says how a host that ended without
+    saying so ended.
+    """
+
+    outcome: DeliverOutcome
+    outcomes: Outcomes = field(default_factory=Outcomes)
+    reason: str | None = None
+    retry_after: timedelta | None = None
+    crash: Crash | None = None
+
+
+def _checked_outcomes(block: ChangeBlock, body: bytes, cap: int, redactor: Redactor) -> Outcomes:
+    """The host's outcomes, when they answer each change of the block once, with a status the SDK knows.
+
+    Destination ids and reasons are masked and cut. Raises `ProtocolError` otherwise, and for a
+    body that does not decode.
+    """
+    asked = [change.change_id for change in block.changes]
+    known = set(asked)
+    answered = Outcomes()
+    for each in decode_outcomes(body, DECODED_PER_BODY * cap):
+        if each.change_id not in known:
+            raise ProtocolError(f"an outcome answers {each.change_id}, a change the block does not have")
+        if each.change_id in answered:
+            raise ProtocolError(f"the change {each.change_id} was answered twice")
+        if each.status not in _STATUSES:
+            raise ProtocolError(f"a change cannot be {each.status}")
+        answered[each.change_id] = sdk.Outcome(
+            cast(Status, each.status),
+            None if each.dest_id is None else _storable(redactor.text(each.dest_id)),
+            reason=None if each.reason is None else _storable(redactor.text(each.reason)),
+        )
+    if missing := [change_id for change_id in asked if change_id not in answered]:
+        raise ProtocolError(f"{len(missing)} change(s) of the block were not answered, the first {missing[0]}")
+    return answered
+
+
+def _deliver_fields(request: DeliverRequest, block: ChangeBlock) -> dict[str, object]:
+    """The `deliver` frame's fields: the request's, and the block's description."""
+    return {
+        "package": request.package,
+        "contract": request.contract,
+        "modules": list(request.modules),
+        "route": request.route,
+        "settings": {layer: dict(values) for layer, values in request.settings.items()},
+        "secrets": dict(request.secrets),
+        "block_cap": request.block_cap,
+        "delivery_id": block.delivery_id,
+        "block_no": block.block_no,
+        "partition": _spelled(block.partition),
+        "kind": block.kind,
+        "block_key": block.block_key,
+        "reverse": request.reverse,
+    }
+
+
+def _block_answer(host: Host, request: DeliverRequest, block: ChangeBlock, package_log: PackageLog) -> DeliverEnding:
+    """Answers the host's log lines until it answers the block; raises `ProtocolError` for anything else it sends."""
+    while (frame := _next_frame(host, request.block_cap)) is not None:
+        match frame.type:
+            case "log":
+                package_log.log(frame)
+            case "outcomes":
+                outcomes = _checked_outcomes(block, frame.body, request.block_cap, package_log.redactor)
+                return DeliverEnding("done", outcomes)
+            case "end":
+                said = _said_end(frame, _BLOCK_ENDS, "block", package_log.redactor)
+                return DeliverEnding(
+                    cast(DeliverOutcome, said.outcome), reason=said.reason, retry_after=said.retry_after
+                )
+            case "crash":
+                return DeliverEnding("crashed", crash=host.ended())
+            case other:
+                raise ProtocolError(f"the host sent {other}")
+    return DeliverEnding("crashed", crash=host.ended())
+
+
+def run_deliver(
+    host: Host,
+    claimed: ClaimedTask,
+    request: DeliverRequest,
+    block: ChangeBlock,
+    package_log: PackageLog | None = None,
+) -> DeliverEnding:
+    """Sends one block of the claimed deliver task through `host`, and gives how it ended.
+
+    `package_log` logs the package's lines; give the task's one for each of its blocks, so its
+    cap counts across them. Without one, the block gets its own.
+
+    The block goes in one `deliver` frame; the host answers with the destination's outcomes,
+    checked against the block's change ids, or an `end` saying why it could not. A host that
+    breaks the protocol is stopped and the block ends lasting; one that went has crashed. Reasons
+    and destination ids are cut and masked of the request's secrets.
+    """
+    redactor = Redactor(request.secrets.values())
+    host.redactor = host.redactor.joined(request.secrets.values())
+    try:
+        write_frame(
+            host.outgoing,
+            {"type": "deliver", **_deliver_fields(request, block)},
+            encode_changes(block.changes),
+            request.block_cap,
+        )
+        ending = _block_answer(host, request, block, package_log or PackageLog(claimed, redactor))
+    except ProtocolError as err:
+        host.stop("protocol")
+        reason = _storable(redactor.text(f"the package host broke the protocol: {err}"))
+        ending = DeliverEnding("lasting", reason=reason)
+    except OSError:  # the host went while the supervisor was talking to it (a broken pipe; on Windows, errno 22)
+        ending = DeliverEnding("crashed", crash=host.ended())
+    return ending

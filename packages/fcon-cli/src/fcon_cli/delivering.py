@@ -1,4 +1,7 @@
-"""`fcon data deliver <route>`: a developer's stand-in for the deliver task (#82), from the command line.
+"""`fcon data deliver <route>`: a developer's tool that sends a route's deliveries in its own process, without a worker.
+
+On workers, the deliver task does this (`fcon_server.worker.deliveries`, engine-tasks decision 9);
+the two never send one delivery at once, as the attempt's lease refuses the second.
 
 It loads the project's declarations as `fcon run` does, takes the route's destination, and works
 every delivery of the route that may start, oldest first (one another sender holds is waited for until
@@ -16,7 +19,6 @@ The database's address leaves the environment before package code is imported (c
 
 import logging
 import os
-import threading
 import time
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
@@ -37,20 +39,18 @@ from fcon_cli.services import open_store
 from fcon_cli.settings import DatabaseSettings
 from fcon_sdk import Destination, FlowCodeError, import_declarations
 from fcon_sdk.boundary.secrets import Redactor
-from fcon_sdk.changes import BlockKind, Change, ChangeBlock, Fail, Outcomes, Retry
-from fcon_sdk.core.keys import block_key, idem_key
-from fcon_sdk.core.sending import find_before_write, outcomes_or_retry
+from fcon_sdk.changes import Fail, Outcomes, Retry
+from fcon_sdk.core.sending import outcomes_of
 from fcon_sdk.settings import Settings
-from fcon_sdk.values import Partition
 from fcon_server.data.snapshot import SnapshotError
-from fcon_server.delivery import ledger, listing, operating, order, parents, recording, sending
+from fcon_server.delivery import ledger, listing, operating, order, outgoing, parents, recording, sending
 from fcon_server.delivery.ledger import Delivery, DeliveryState, StateMoveError
 from fcon_server.delivery.order import LEASE, Started
-from fcon_server.delivery.recording import Answer, ErrorKind
+from fcon_server.delivery.recording import ErrorKind
 from fcon_server.store.context import Context
 from fcon_server.store.errors import BusyError, ChangedBySomeoneElseError
 from fcon_server.store.ids import new_id
-from fcon_server.store.transaction import Store, Transaction
+from fcon_server.store.transaction import Store
 from fcon_server.users.tenant import request_tenant
 
 DATABASE_SETTINGS = "FCON_DATABASE"  # the settings that leave the environment before package code is imported
@@ -233,76 +233,6 @@ def _fail(session: Session, attempt: Started, kind: ErrorKind, reason: str) -> D
         return "applying"
 
 
-@dataclass(frozen=True)
-class _Partition:
-    """A slice's values and bounds."""
-
-    values: dict[str, object]
-    starts_at: datetime | None
-    ends_at: datetime | None
-
-
-_PARTITION = """
-    SELECT "values", starts_at, ends_at FROM fcon.partition WHERE tenant_id = %(tenant_id)s AND id = %(id)s
-"""
-
-
-def _block_kind(delivery: Delivery) -> BlockKind:
-    """What the destination is told the block is: a route's starting state, a slice's whole state, or changes."""
-    if delivery.kind == "starting":
-        return "starting"
-    return "complete" if delivery.content == "state" else "changes"
-
-
-def _sdk_block(
-    tx: Transaction, delivery: Delivery, number: int, maybe_sent: bool, changes: list[sending.Change]
-) -> ChangeBlock:
-    """The block as the destination gets it: its key, its slice, and each change with its keys and known ids."""
-    found = tx.fetch_one(_Partition, _PARTITION, {"id": delivery.partition_id})
-    if found is None:  # pragma: no cover - a delivery's slice is kept while the delivery is
-        raise LookupError(delivery.partition_id)
-    key = block_key(str(delivery.id), number)
-    known = {key: sending.stored_pieces(tx, delivery.route_id, key) for key in {change.key for change in changes}}
-    sent = tuple(
-        Change(
-            change.change_id,
-            change.op,
-            change.key,
-            None if change.op == "delete" else change.fields,
-            idem_key(key, change.change_id),
-            known[change.key],
-            maybe_sent,
-        )
-        for change in changes
-    )
-    partition = Partition(found.values, found.starts_at, found.ends_at)  # type: ignore[arg-type]
-    return ChangeBlock(str(delivery.id), number, partition, _block_kind(delivery), key, sent)
-
-
-class _KeptAlive:
-    """While a block is in flight, a timer renews the attempt's lease every third of it, on its own connection."""
-
-    def __init__(self, store: Store, context: Context, attempt: Started) -> None:
-        self._stop = threading.Event()
-        self._started_at = datetime.now(UTC)
-        self._thread = threading.Thread(target=self._renew, args=(store, context, attempt), daemon=True)
-
-    def _renew(self, store: Store, context: Context, attempt: Started) -> None:
-        while not self._stop.wait(LEASE.total_seconds() / 3):
-            try:
-                if not sending.keep_alive(store, context, attempt, self._started_at):
-                    return
-            except BusyError, psycopg.OperationalError:  # the database was busy or out of reach: next tick
-                continue
-
-    def __enter__(self) -> None:
-        self._thread.start()
-
-    def __exit__(self, *_: object) -> None:
-        self._stop.set()
-        self._thread.join()
-
-
 def send_block(session: Session, attempt: Started, block: sending.BlockToSend) -> None:
     """Sends one block: started, its children split out, found or written (or reversed), then recorded done."""
     store, context, sender = session.store, session.context, session.sender
@@ -312,33 +242,13 @@ def send_block(session: Session, attempt: Started, block: sending.BlockToSend) -
         of = sending.block_changes(tx, attempt, block.number)
         reversing = delivery.state == "reversing"
         changes = of.changes if reversing else parents.split_children(tx, attempt, of.changes)
-        to_send = _sdk_block(tx, delivery, block.number, block.maybe_sent, changes)
+        to_send = outgoing.change_block(tx, delivery, block.number, block.maybe_sent, changes)
     outcomes = Outcomes()
     if to_send.changes:
-        with _KeptAlive(store, context, attempt):
-            outcomes = _sent(sender, to_send, reversing=reversing)
+        with sending.KeptAlive(store, context, attempt, every=LEASE / 3):
+            outcomes = outcomes_of(sender.destination, sender.ctx, to_send, reversing=reversing)
     if reversing:  # a reverse records no block: it is sent whole again when cut short
         return
-    answers = [_answer(change, outcomes) for change in changes]
+    answers = [outgoing.answer(change, outcomes) for change in changes]
     with store.transaction(context) as tx:
         recording.block_done(tx, attempt, block.number, answers, replaced_before=of.replaced, mask=sender.mask.text)
-
-
-def _sent(sender: Sender, block: ChangeBlock, *, reversing: bool) -> Outcomes:
-    """The destination's outcomes for the block: found for maybe-sent changes, else written; or all reversed.
-
-    A reverse never asks `find()`: what it would find is what the delivery wrote, still to be undone.
-    """
-    destination, ctx = sender.destination, sender.ctx
-    if reversing:
-        return outcomes_or_retry(block, destination.reverse(ctx, block))
-    found, rest = find_before_write(destination, ctx, block)
-    if not rest.changes:
-        return found
-    return Outcomes({**found, **outcomes_or_retry(rest, destination.write(ctx, rest))})
-
-
-def _answer(change: sending.Change, outcomes: Outcomes) -> Answer:
-    """The answer to the change, as the destination gave it."""
-    outcome = outcomes[change.change_id]
-    return Answer.to(change, outcome.status, dest_id=outcome.dest_id, reason=outcome.reason)

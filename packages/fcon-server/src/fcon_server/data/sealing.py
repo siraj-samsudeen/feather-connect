@@ -149,9 +149,18 @@ def seal(store: Store, context: Context, dataset: Dataset, read_id: UUID, positi
     nothing for a slice of a dataset that does not allow an empty one. On any error nothing is
     written: the versions stay open and record state as it was.
     """
-    started = _timer()
     with store.transaction(context) as tx:
-        results = _seal(tx, dataset, read_id, position)
+        return seal_in(tx, dataset, read_id, position)
+
+
+def seal_in(tx: Transaction, dataset: Dataset, read_id: UUID, position: object = None) -> list[SliceResult]:
+    """Seals every open version of the read in the caller's transaction, logs each slice's seal, and gives its result.
+
+    As `seal`, but what it writes commits or rolls back with the caller's transaction: a seal
+    task's, which ends the task in it (engine-tasks, decision 4). Raises `EmptySliceError` as `seal` does.
+    """
+    started = _timer()
+    results = _seal(tx, dataset, read_id, position)
     seconds = _timer() - started
     for result in results:
         _log(dataset, result, seconds)

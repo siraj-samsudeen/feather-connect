@@ -225,11 +225,7 @@ class Read:
 
     def clean_up(self) -> None:
         """Ends the read without sealing it: its open versions cleaned up and their blocks removed."""
-        with self._store.transaction(self._context) as tx:
-            versions = open_versions(tx, self.read_id)
-            remove_blocks(tx, [version.id for version in versions])
-            for version in versions:
-                move_state(tx, version, "cleaned_up", {"lease_expires_at": None})
+        clean_up_read(self._store, self._context, self.read_id)
 
     def _seal(self, position: object) -> list[sealing.SliceResult]:
         """Seals the open versions, then forgets their candidates: a new version starts from none."""
@@ -382,19 +378,38 @@ class Read:
 _BY_ID = "FROM fcon.version WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
 
 
-def start_read(
+def clean_up_read(store: Store, context: Context, read_id: UUID) -> None:
+    """Ends the read `read_id` without sealing it: its open versions cleaned up and their blocks removed.
+
+    In a transaction of its own. A read with nothing open is left as it is.
+    """
+    with store.transaction(context) as tx:
+        clean_up_in(tx, read_id)
+
+
+def clean_up_in(tx: Transaction, read_id: UUID) -> None:
+    """Cleans up the read `read_id`'s open versions and removes their blocks, in the caller's transaction."""
+    versions = open_versions(tx, read_id)
+    remove_blocks(tx, [version.id for version in versions])
+    for version in versions:
+        move_state(tx, version, "cleaned_up", {"lease_expires_at": None})
+
+
+def start_read(  # noqa: PLR0913  # a read task gives its own id beside the read's settings
     store: Store,
     context: Context,
     dataset: Dataset,
     slices: Sequence[Values] | None = None,
     settings: ReadSettings = ReadSettings(),  # frozen, so one shared default is safe
+    read_id: UUID | None = None,
 ) -> Read:
     """Starts a read of the dataset: a complete read of `slices`, or a changes-only read when None.
 
     A complete read opens a version of each slice it covers at once, so a slice read already is
-    refused before anything is read (`ReadInProgressError`).
+    refused before anything is read (`ReadInProgressError`). Its versions are kept under
+    `read_id`, a read task's own id (engine-tasks, decision 2), or a new one.
     """
-    read = Read(store, context, dataset, new_id(), settings)
+    read = Read(store, context, dataset, new_id() if read_id is None else read_id, settings)
     if slices is not None:
         read.open_slices(slices)
     return read

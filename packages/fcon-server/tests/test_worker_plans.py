@@ -1,0 +1,268 @@
+"""A plan task run by a worker (engine-tasks, decision 3): its run started, its read and seal added, in the supervisor.
+
+The plan reads only the catalog, so it runs with no host. Each test records a package of its own,
+queues a run of one of its flows with its plan task, and claims it; every test starts with no
+other tenant's task queued (`empty_queue`).
+"""
+
+import logging
+import threading
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from uuid import UUID
+
+import pytest
+
+from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.errors import LeaseLostError
+from fcon_server.engine.runs import NewRun, add_run
+from fcon_server.engine.settings import default_settings
+from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.store.context import Context
+from fcon_server.store.ids import new_id
+from fcon_server.store.transaction import Store
+from fcon_server.worker.hosts import HostedCode
+from fcon_server.worker.plans import run_plan
+from fcon_server.worker.reads import RunningTask
+
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
+
+DATASETS = """
+import fcon_sdk as fc
+from fcon_sdk.testing import MemoryDestination, MemorySource
+
+orders = fc.Dataset("orders", source=MemorySource([{"id": 1}], key="id"), key="id", change=fc.Full())
+orders_flow = fc.Flow("orders-copy", orders, to=[MemoryDestination("orders-copy-destination")])
+changes = fc.Dataset(
+    "changes", source=MemorySource([{"id": 1, "at": 1}], key="id"), key="id", change=fc.Cursor("at")
+)
+changes_flow = fc.Flow("changes-copy", changes, to=[MemoryDestination("changes-copy-destination")])
+events = fc.Dataset("events", source=MemorySource([], key="id"), key="id", change=fc.Events())
+events_flow = fc.Flow("events-copy", events, to=[MemoryDestination("events-copy-destination")])
+daily = fc.Dataset(
+    "daily", source=MemorySource([], key="id"), key="id", change=fc.Full(), partition=fc.ByDay("ordered_at")
+)
+daily_flow = fc.Flow("daily-copy", daily, to=[MemoryDestination("daily-copy-destination")])
+"""
+
+TIME_LIMIT_S = 600.0
+
+
+@dataclass(frozen=True)
+class Id:
+    id: UUID
+
+
+@dataclass(frozen=True)
+class Task:
+    kind: str
+    state: str
+    partition_id: UUID | None
+
+
+@dataclass(frozen=True)
+class State:
+    state: str
+
+
+@dataclass(frozen=True)
+class Tries:
+    state: str
+    tries_spent: int
+
+
+_TRIES = "SELECT state, tries_spent FROM fcon.task WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+
+
+@dataclass(frozen=True)
+class Attempt:
+    outcome: str
+    error_message: str | None
+
+
+_ENTRY = "SELECT id FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND name = %(name)s"
+_TASKS = """
+    SELECT kind, state, partition_id FROM fcon.task WHERE tenant_id = %(tenant_id)s AND run_id = %(run_id)s
+    ORDER BY CASE kind WHEN 'plan' THEN 0 WHEN 'read' THEN 1 ELSE 2 END
+"""
+_RUN = "SELECT state FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s"
+_ATTEMPTS = """
+    SELECT outcome, error_message FROM fcon.task_attempt WHERE tenant_id = %(tenant_id)s AND task_id = %(id)s
+    ORDER BY attempt
+"""
+
+
+@pytest.fixture
+def package(record_package: Callable[[str], HostedCode]) -> str:
+    """A package of a name of its own, its code written from `DATASETS`, recorded at version 1.0."""
+    return record_package(DATASETS).hosted.package
+
+
+def claimed_plan(store: Store, tenant: Context, package: str, dataset: str = "orders") -> ClaimedTask:
+    """A run of the dataset's flow, queued, with its plan task on version 1.0, claimed (plans only)."""
+    with store.transaction(tenant) as tx:
+        flow = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}-copy"})
+        assert flow is not None
+        run_id = add_run(tx, NewRun(flow_id=flow.id, started_by="backfill"))
+        add_task(tx, NewTask("plan", flow.id, "1.0", run_id=run_id))
+        claimed = claim(tx, default_settings(), kinds=["plan"])
+    assert claimed is not None
+    return claimed
+
+
+def planned(store: Store, tenant: Context, claimed: ClaimedTask, time_limit_s: float = TIME_LIMIT_S) -> None:
+    run_plan(store, tenant, RunningTask(claimed, default_settings()), time_limit_s)
+
+
+def tasks_of(store: Store, tenant: Context, claimed: ClaimedTask) -> list[Task]:
+    with store.transaction(tenant) as tx:
+        return tx.fetch_all(Task, _TASKS, {"run_id": claimed.run_id})
+
+
+def run_state(store: Store, tenant: Context, claimed: ClaimedTask) -> str:
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(State, _RUN, {"id": claimed.run_id})
+    assert found is not None
+    return found.state
+
+
+def attempts_of(store: Store, tenant: Context, claimed: ClaimedTask) -> list[Attempt]:
+    with store.transaction(tenant) as tx:
+        return tx.fetch_all(Attempt, _ATTEMPTS, {"id": claimed.id})
+
+
+def the_slice_all(store: Store, tenant: Context, package: str, dataset: str) -> UUID:
+    """The dataset's one slice, "All"."""
+    with store.transaction(tenant) as tx:
+        entry = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}"})
+        assert entry is not None
+        return ensure_partition(tx, entry.id, parse_scheme(""), {}).id
+
+
+@pytest.mark.parametrize("dataset", ["orders", "changes"])
+def test_a_plan_adds_a_read_and_a_seal_of_the_slice_all_and_ends_done(
+    store: Store, tenant: Context, package: str, dataset: str
+):
+    claimed = claimed_plan(store, tenant, package, dataset)
+
+    planned(store, tenant, claimed)
+
+    all_ = the_slice_all(store, tenant, package, dataset)
+    assert tasks_of(store, tenant, claimed) == [
+        Task("plan", "done", None),
+        Task("read", "queued", all_),
+        Task("seal", "queued", all_),
+    ]
+
+
+def test_a_plan_starts_its_run(store: Store, tenant: Context, package: str):
+    claimed = claimed_plan(store, tenant, package)
+
+    planned(store, tenant, claimed)
+
+    assert run_state(store, tenant, claimed) == "running"
+
+
+def test_a_plan_of_an_event_fed_dataset_adds_no_read(store: Store, tenant: Context, package: str):
+    claimed = claimed_plan(store, tenant, package, "events")
+
+    planned(store, tenant, claimed)
+
+    assert tasks_of(store, tenant, claimed) == [Task("plan", "done", None)]
+    assert run_state(store, tenant, claimed) == "succeeded"
+
+
+def test_a_plan_of_a_dataset_split_into_slices_fails_its_run_saying_why(store: Store, tenant: Context, package: str):
+    claimed = claimed_plan(store, tenant, package, "daily")
+
+    planned(store, tenant, claimed)
+
+    assert attempts_of(store, tenant, claimed) == [
+        Attempt("failed", "planning a dataset split into slices is not built yet (issue 94)")
+    ]
+    assert run_state(store, tenant, claimed) == "failed"
+
+
+def test_a_plan_whose_lease_was_lost_writes_nothing(
+    store: Store, tenant: Context, package: str, force_task: Callable[..., None]
+):
+    claimed = claimed_plan(store, tenant, package)
+    force_task(tenant, claimed.id, claim_token=new_id())  # another worker claimed it since
+
+    with pytest.raises(LeaseLostError):
+        planned(store, tenant, claimed)
+
+    assert tasks_of(store, tenant, claimed) == [Task("plan", "claimed", None)]
+
+
+def test_a_plan_of_a_run_cancelled_meanwhile_ends_cancelled(
+    store: Store, tenant: Context, package: str, force_run: Callable[..., None]
+):
+    claimed = claimed_plan(store, tenant, package)
+    assert claimed.run_id is not None
+    force_run(tenant, claimed.run_id, state="cancelled")
+
+    planned(store, tenant, claimed)
+
+    assert tasks_of(store, tenant, claimed) == [Task("plan", "cancelled", None)]
+
+
+@contextmanager
+def slice_being_added(store: Store, tenant: Context, package: str, dataset: str) -> Generator[None]:
+    """Another transaction adding the dataset's slice "All", left open while the block runs."""
+    added = threading.Event()
+    done = threading.Event()
+
+    def add() -> None:
+        with store.transaction(tenant) as tx:
+            entry = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}"})
+            assert entry is not None
+            ensure_partition(tx, entry.id, parse_scheme(""), {})
+            added.set()
+            done.wait(10)
+
+    holder = threading.Thread(target=add)
+    holder.start()
+    added.wait(10)
+    try:
+        yield
+    finally:
+        done.set()
+        holder.join(10)
+
+
+def test_a_plan_over_its_time_limit_is_rolled_back_and_tried_again(store: Store, tenant: Context, package: str):
+    claimed = claimed_plan(store, tenant, package)
+
+    with slice_being_added(store, tenant, package, "orders"):  # the plan waits for it
+        planned(store, tenant, claimed, time_limit_s=0.2)
+
+    assert tasks_of(store, tenant, claimed) == [Task("plan", "queued", None)]
+    assert attempts_of(store, tenant, claimed) == [Attempt("retried", "over its time limit")]
+
+
+def test_a_plan_ending_is_logged_naming_its_tenant_task_run_and_kind(
+    store: Store, tenant: Context, package: str, caplog: pytest.LogCaptureFixture
+):
+    claimed = claimed_plan(store, tenant, package)
+    caplog.set_level(logging.INFO, logger="fcon.worker")
+
+    planned(store, tenant, claimed)
+
+    assert f"tenant {tenant.tenant_id}: plan task {claimed.id} of run {claimed.run_id} done" in caplog.messages
+    assert str(claimed.claim_token) not in caplog.text
+
+
+def test_a_plan_whose_slice_has_another_runs_seal_open_waits_for_it(store: Store, tenant: Context, package: str):
+    planned(store, tenant, claimed_plan(store, tenant, package))  # its seal open until its read ends
+    claimed = claimed_plan(store, tenant, package)
+
+    planned(store, tenant, claimed)
+
+    assert [task.kind for task in tasks_of(store, tenant, claimed)] == ["plan"]  # no read without its own seal
+    assert attempts_of(store, tenant, claimed) == [Attempt("retried", "another run's seal of the slice is still open")]
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(Tries, _TRIES, {"id": claimed.id})
+    assert found == Tries("queued", 0)  # waiting for the other run spends no try

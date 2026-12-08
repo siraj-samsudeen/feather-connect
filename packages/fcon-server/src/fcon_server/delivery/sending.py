@@ -16,14 +16,19 @@ marks done. `block_changes` gives a block's changes:
 A key the route already holds at a higher commit (its cross-reference's `applied_commit`) is
 left out and counted replaced, so a late delivery never overwrites newer data; each record is
 judged by its own commit, and a state sent to a route replacing whole slices is never cut.
-`keep_alive` renews the lease from a timer while a block is in flight, up to the route's time limit.
+`keep_alive` renews the lease from a timer (`KeptAlive`) while a block is in flight, up to the
+route's time limit.
 """
 
+import logging
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
+
+import psycopg
 
 from fcon_sdk.core.keys import change_id, record_key
 from fcon_sdk.core.sending import is_maybe_sent
@@ -35,9 +40,12 @@ from fcon_server.delivery.order import LEASE, Started
 from fcon_server.delivery.routes import dataset_of, route
 from fcon_server.delivery.slices import state_of
 from fcon_server.store.context import Context
+from fcon_server.store.errors import StoreError
 from fcon_server.store.transaction import Store, Transaction
 
 type Operation = Literal["upsert", "delete"]
+
+_log = logging.getLogger("fcon.delivery")
 
 
 class RecordsGoneError(Exception):
@@ -127,6 +135,48 @@ def keep_alive(store: Store, context: Context, attempt: Started, block_started_a
         except LeaseLostError:
             return False
     return True
+
+
+class KeptAlive:
+    """While a block is in flight, a timer renews the attempt's lease every `every`, on its own connection (`keep_alive`).
+
+    It stops renewing once `keep_alive` gives False; a renewal the database refuses, busy or out
+    of reach, is tried again on the next tick; any other error stops it, logged.
+    """
+
+    def __init__(self, store: Store, context: Context, attempt: Started, every: timedelta = LEASE / 3) -> None:
+        self._stop = threading.Event()
+        self._every_s = every.total_seconds()
+        self._started_at = datetime.now(UTC)
+        self._thread = threading.Thread(target=self._renew, args=(store, context, attempt), daemon=True)
+
+    def _renew(self, store: Store, context: Context, attempt: Started) -> None:
+        """The timer's work: renews every `every` until stopped, or `keep_alive` says to stop.
+
+        Anything else that goes wrong stops it, saying so: the attempt's lease then runs out, and
+        its sender finds it lost.
+        """
+        while not self._stop.wait(self._every_s):
+            try:
+                if not keep_alive(store, context, attempt, self._started_at):
+                    return
+            except StoreError, psycopg.OperationalError:  # the database was busy or out of reach: next tick
+                continue
+            except Exception as err:  # noqa: BLE001  # said, then the lease is left to run out
+                _log.warning(
+                    "stopped renewing the lease of attempt %d of delivery %s after an unexpected %s",
+                    attempt.attempt,
+                    attempt.delivery_id,
+                    type(err).__name__,
+                )
+                return
+
+    def __enter__(self) -> None:
+        self._thread.start()
+
+    def __exit__(self, *_: object) -> None:
+        self._stop.set()
+        self._thread.join()
 
 
 def mark_block_started(tx: Transaction, attempt: Started, block: int, lease: timedelta = LEASE) -> None:

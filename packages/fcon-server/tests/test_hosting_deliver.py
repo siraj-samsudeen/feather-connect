@@ -1,0 +1,294 @@
+"""One block of a deliver task through a package host, from the supervisor's side (engine-tasks, decision 7; task 3.7).
+
+The supervisor sends one `deliver` frame per block and reads the answer: the destination's
+outcomes, checked against the block's change ids and statuses, or an `end` saying why it could
+not. Most tests start a real host process on a package module written for the test; a host that
+breaks the rules is a scripted stand-in (`ScriptedHost`), since the real host keeps them.
+"""
+
+# pyarrow ships no type information; the tests write a host's forged outcomes with it.
+# pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
+# pyright: reportUnknownArgumentType=false
+
+import logging
+import threading
+import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from pathlib import Path
+from uuid import UUID
+
+import pyarrow as pa
+import pytest
+from server_kit import ScriptedHost, a_delivery
+
+from fcon_sdk.boundary.blocks import arrow_stream
+from fcon_sdk.boundary.delivering import CrossingOutcome, decode_changes
+from fcon_sdk.boundary.secrets import Redactor
+from fcon_sdk.changes import Change, ChangeBlock, Outcome, Outcomes
+from fcon_sdk.values import Partition
+from fcon_server.engine.claims import ClaimedTask, claim
+from fcon_server.engine.settings import default_settings
+from fcon_server.engine.tasks import NewTask, add_task
+from fcon_server.hosting import session
+from fcon_server.hosting.process import Crash, HostProcess, start_host
+from fcon_server.hosting.session import DeliverEnding, DeliverRequest, PackageLog, run_deliver
+from fcon_server.store.context import Context
+from fcon_server.store.transaction import Store
+
+pytestmark = [pytest.mark.database, pytest.mark.usefixtures("empty_queue")]
+
+TOKEN = "tok-3f9a-secret"
+
+WAREHOUSE = """
+import os, time
+from datetime import timedelta
+import fcon_sdk as fc
+from fcon_sdk.testing import MemorySource
+
+class WarehouseSettings(fc.Settings):
+    token: fc.Secret = fc.Secret("shop_token")
+
+class Warehouse(fc.Destination):
+    repeat_safe = "update_by_key"
+    settings = WarehouseSettings
+
+    def write(self, ctx, block):
+        ctx.log.info("writing with %s", ctx.settings.token.reveal())
+        # BODY
+        return fc.Outcomes({change.change_id: fc.Outcome("applied", dest_id="W-" + change.key) for change in block.changes})
+
+orders = fc.Dataset("orders", source=MemorySource([], key="order_id"), key="order_id", change=fc.Full())
+flow = fc.Flow("orders-copy", orders, to=[Warehouse("warehouse")])
+"""
+
+BLOCK = ChangeBlock(
+    "d-1",
+    0,
+    Partition({}),
+    "changes",
+    "d-1:0",
+    (Change("1", "upsert", "1", {"order_id": 1}, "d-1:0:1"), Change("2", "delete", "2", None, "d-1:0:2")),
+)
+
+
+@dataclass
+class Package:
+    """A package folder for the test, and the module it holds."""
+
+    folder: Path
+    module: str = ""
+
+    def write(self, body: str = "") -> None:
+        self.module = f"shop_flows_{uuid.uuid4().hex}"
+        code = WAREHOUSE.replace("        # BODY", "\n".join(" " * 8 + line for line in body.splitlines()))
+        (self.folder / f"{self.module}.py").write_text(code, encoding="utf-8")
+
+    def request(self, **changes: object) -> DeliverRequest:
+        request = DeliverRequest("shop-flows", 1, (self.module,), "warehouse", secrets={"shop_token": TOKEN})
+        return replace(request, **changes)  # pyright: ignore[reportArgumentType]  # the test's own changes
+
+
+@pytest.fixture
+def package(tmp_path: Path) -> Package:
+    return Package(tmp_path)
+
+
+@pytest.fixture
+def host(package: Package) -> Iterator[HostProcess]:
+    running = start_host([str(package.folder)])
+    yield running
+    running.close()
+
+
+@pytest.fixture
+def claimed(store: Store, tenant: Context, flow_id: UUID) -> ClaimedTask:
+    with store.transaction(tenant) as tx:
+        add_task(tx, NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=a_delivery(tx)))
+    with store.transaction(tenant) as tx:
+        found = claim(tx, default_settings())
+    assert found is not None
+    return found
+
+
+class TestARealHost:
+    def test_the_destinations_outcomes_come_back_by_change(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask
+    ) -> None:
+        package.write()
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert ending == DeliverEnding(
+            "done", Outcomes({"1": Outcome("applied", dest_id="W-1"), "2": Outcome("applied", dest_id="W-2")})
+        )
+
+    def test_the_host_delivers_one_block_after_another(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask
+    ) -> None:
+        package.write()
+
+        run_deliver(host, claimed, package.request(), BLOCK)
+        again = run_deliver(host, claimed, package.request(), replace(BLOCK, block_no=1))
+
+        assert again.outcome == "done"
+
+    def test_a_log_line_is_logged_masked(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        package.write()
+
+        with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+            run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert f"task {claimed.id}, fcon.flow.warehouse: writing with ****" in caplog.text
+        assert TOKEN not in caplog.text
+
+    def test_a_retry_ends_passing_with_its_wait_and_its_reason_masked(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask
+    ) -> None:
+        package.write("raise fc.Retry(timedelta(seconds=90), 'busy ' + ctx.settings.token.reveal())")
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert ending == DeliverEnding("passing", reason="busy ****", retry_after=timedelta(seconds=90))
+
+    def test_a_host_that_dies_mid_block_is_a_crash_the_task_caused(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask
+    ) -> None:
+        package.write("os._exit(5)")
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert ending == DeliverEnding("crashed", crash=Crash("exited", caused_by_task=True, exit_status=5))
+
+    def test_a_host_stopped_for_its_time_limit_is_a_crash_the_task_caused(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask
+    ) -> None:
+        package.write("time.sleep(60)")
+        timer = threading.Timer(1.0, host.stop, args=("time_limit",))
+        timer.start()
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert ending.crash is not None
+        assert (ending.outcome, ending.crash.kind, ending.crash.caused_by_task) == ("crashed", "time_limit", True)
+
+
+def outcomes(*answers: CrossingOutcome) -> tuple[dict[str, object], bytes]:
+    """An `outcomes` frame of these answers, written as a host would, whatever they say, the same change twice too."""
+    columns = {name: [getattr(each, name) for each in answers] for name in ("change_id", "status", "dest_id", "reason")}
+    fields = [pa.field(name, pa.string()) for name in columns]
+    return {"type": "outcomes"}, arrow_stream(fields, [pa.array(values, pa.string()) for values in columns.values()])
+
+
+BOTH = (CrossingOutcome("1", "applied"), CrossingOutcome("2", "already_current"))
+
+
+class TestAHostThatBreaksTheRules:
+    def test_the_block_crosses_with_its_description_and_changes(self, claimed: ClaimedTask, package: Package) -> None:
+        host = ScriptedHost(outcomes(*BOTH))
+
+        run_deliver(host, claimed, package.request(reverse=True, settings={"project": {"region": "in"}}), BLOCK)
+
+        (sent,) = host.told()
+        assert {key: value for key, value in sent.header.items() if key not in ("modules", "secrets")} == {
+            "type": "deliver",
+            "package": "shop-flows",
+            "contract": 1,
+            "route": "warehouse",
+            "settings": {"project": {"region": "in"}},
+            "block_cap": 32 * 1024 * 1024,
+            "delivery_id": "d-1",
+            "block_no": 0,
+            "partition": {"values": {}, "starts_at": None, "ends_at": None},
+            "kind": "changes",
+            "block_key": "d-1:0",
+            "reverse": True,
+        }
+        assert decode_changes(sent.body) == list(BLOCK.changes)
+
+    @pytest.mark.parametrize(
+        ("answers", "reason"),
+        [
+            ((CrossingOutcome("1", "applied"),), "1 change(s) of the block were not answered, the first 2"),
+            ((*BOTH, CrossingOutcome("9", "applied")), "an outcome answers 9, a change the block does not have"),
+            ((*BOTH, CrossingOutcome("1", "refused")), "the change 1 was answered twice"),
+            ((CrossingOutcome("1", "applied"), CrossingOutcome("2", "lost")), "a change cannot be lost"),
+        ],
+        ids=["missing", "unknown", "twice", "status"],
+    )
+    def test_outcomes_that_do_not_answer_the_block_break_the_protocol(
+        self, claimed: ClaimedTask, package: Package, answers: tuple[CrossingOutcome, ...], reason: str
+    ) -> None:
+        host = ScriptedHost(outcomes(*answers))
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert (ending.outcome, ending.reason) == ("lasting", f"the package host broke the protocol: {reason}")
+        assert host.stopped_for == "protocol"
+
+    @pytest.mark.parametrize(
+        ("frame", "reason"),
+        [
+            (({"type": "block"}, b""), "the host sent block"),
+            (({"type": "end", "outcome": "done"}, b""), "a block cannot end done"),
+            (({"type": "end", "outcome": "passing", "retry_after_s": -1}, b""), "a wait of -1 seconds"),
+            (({"type": "outcomes"}, b"not arrow"), "the block is not Arrow IPC"),
+        ],
+        ids=["frame", "end", "wait", "body"],
+    )
+    def test_a_forged_frame_breaks_the_protocol(
+        self, claimed: ClaimedTask, package: Package, frame: tuple[dict[str, object], bytes], reason: str
+    ) -> None:
+        host = ScriptedHost(frame)
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert ending.outcome == "lasting"
+        assert reason in str(ending.reason)
+
+    def test_dest_ids_and_reasons_are_masked_and_cut(self, claimed: ClaimedTask, package: Package) -> None:
+        host = ScriptedHost(
+            outcomes(CrossingOutcome("1", "applied", f"id {TOKEN}"), CrossingOutcome("2", "refused", None, "x" * 5000))
+        )
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert ending.outcomes["1"].dest_id == "id ****"
+        assert len(ending.outcomes["2"].reason or "") == 2_000
+
+    def test_a_lasting_end_keeps_its_reason_masked(self, claimed: ClaimedTask, package: Package) -> None:
+        host = ScriptedHost(({"type": "end", "outcome": "lasting", "reason": f"refused {TOKEN}"}, b""))
+
+        assert run_deliver(host, claimed, package.request(), BLOCK) == DeliverEnding("lasting", reason="refused ****")
+
+    def test_a_crash_frame_is_a_crash(self, claimed: ClaimedTask, package: Package) -> None:
+        host = ScriptedHost(({"type": "crash", "kind": "out_of_memory"}, b""))
+
+        assert run_deliver(host, claimed, package.request(), BLOCK).outcome == "crashed"
+
+    def test_a_host_that_sends_nothing_has_crashed(self, claimed: ClaimedTask, package: Package) -> None:
+        assert run_deliver(ScriptedHost(), claimed, package.request(), BLOCK).outcome == "crashed"
+
+    def test_a_host_gone_while_the_supervisor_talks_to_it_has_crashed(
+        self, claimed: ClaimedTask, package: Package
+    ) -> None:
+        assert run_deliver(ScriptedHost(broken=True), claimed, package.request(), BLOCK).outcome == "crashed"
+
+
+def test_the_cap_on_a_packages_log_lines_counts_across_a_tasks_blocks(
+    claimed: ClaimedTask, package: Package, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(session, "LOGGED_LINES", 2)
+    header: dict[str, object] = {"type": "log", "level": "INFO", "logger": "fcon.flow.warehouse", "message": "writing"}
+    line = (header, b"")
+    package_log = PackageLog(claimed, Redactor())
+
+    with caplog.at_level(logging.INFO, logger="fcon.hosting"):
+        for _ in range(2):
+            run_deliver(ScriptedHost(line, line, outcomes(*BOTH)), claimed, package.request(), BLOCK, package_log)
+
+    assert f"task {claimed.id} logged more than 2 lines; the rest are dropped" in caplog.text
+    assert caplog.text.count("fcon.flow.warehouse: writing") == 2

@@ -28,7 +28,7 @@ flowchart LR
   remote["fcon server commands on any machine: status, runs, retry, check --env"] -- "https, token" --> proxy
   server --> db[("Postgres 18: schema fcon")]
   migrate["fcon db upgrade: one-shot, before the server starts"] --> db
-  worker["fcon worker (planned): runs the flows"] -.-> db
+  worker["fcon worker: runs the flows"] --> db
 ```
 
 | Container | What it does | Talks to |
@@ -38,7 +38,7 @@ flowchart LR
 | `fcon db upgrade` | Applies the database's waiting upgrades, under a lock, before the server starts | Postgres |
 | Postgres 18 | Every table in the schema `fcon`, each keyed by tenant | — |
 | Caddy | In production only: https with automatic certificates, in front of the server | `fcon server` |
-| `fcon worker` (planned) | Runs flows: reads from sources, delivers to destinations | Postgres, sources, destinations |
+| `fcon worker` | Runs flows: plans and seals runs, reads from sources, delivers to destinations | Postgres, sources, destinations |
 
 One container image, `fcon`, runs every role; the command decides which (`docs/deploy.md`).
 
@@ -130,15 +130,26 @@ not (stopped for a lost lease or a stopping worker).
 ## Workers
 
 `fcon worker [--package <dir> ...]` runs a worker: it checks each package folder's code is the
-version the catalog recorded, then claims the read tasks of the versions it hosts (across
-tenants), at most `FCON_WORKER_TASKS` at once, each on a thread of its own with its lease renewed
-every 10 s. Each task runs on a host of its tenant and package version: a host serves one task at
-a time and never two tenants, and goes back to an idle pool when its task ends, unless it
-crashed or was stopped. The worker turns each ending into the engine's finish, retry, fail or
-cancel; a crash is counted on the task, and a third fails it. A worker writes a heartbeat row
-(`fcon.worker`) every 10 s; `fcon workers` lists the live workers, those silent for 30 s as
-gone, and the versions waiting work needs that no live worker hosts. A worker with no package
-beats and claims nothing.
+version the catalog recorded, then claims tasks of four kinds (across tenants), at most
+`FCON_WORKER_TASKS` at once, each on a thread of its own with its lease renewed every 10 s:
+
+| Kind | Runs | Claimed by | Its effect, ended with the task in one transaction |
+|---|---|---|---|
+| plan | in the supervisor | any worker | starts the run, adds a read and a seal of the slice "All" |
+| read | in a host | a worker hosting its version | the source's blocks written, fenced by the task's lease |
+| seal | in the supervisor | any worker | the run's done reads sealed; the deliveries made, each with its deliver task |
+| deliver | in a host | a worker hosting its version | one `deliver` frame per block; the ledger's answer decides the task's end |
+
+Plan and seal run no package code, so a worker with no package still plans and seals; their
+transactions are held to 10 minutes by `statement_timeout`. A read's host is stopped past an
+hour, a deliver task's past 15 minutes on one block (the limit is each block's). A host runs one task at a time and never two tenants,
+and goes back to an idle pool when its task ends, unless it crashed or was stopped. The worker
+turns each ending into the engine's finish, retry, fail or cancel; a crash is counted on the
+task, and a third fails it. A deliver task follows its delivery: the ledger counts the tries,
+and the task ends done, failed or queued again (spending no try) as the delivery's attempt ends.
+A worker writes a heartbeat row (`fcon.worker`) every 10 s; `fcon workers` lists the live
+workers, those silent for 30 s as gone, the waiting work by kind, and the versions waiting reads
+and deliveries need that no live worker hosts.
 
 ## Code: the three packages
 
@@ -196,5 +207,6 @@ Around the ledger:
 
 The lock order, which every path keeps: the sealing locks, the slice counters, a route and
 slice's lock, the delivery rows, the per-parent-key locks, then cross-references and waiting
-rows. Until workers run deliveries (#82), `fcon data deliver <route>` runs them from a
-project folder, the way `fcon run` runs a flow: package code never gets the database address.
+rows. Workers run deliveries as deliver tasks (#82); `fcon data deliver <route>` stays a
+developer's tool that runs them from a project folder, without a worker, the way `fcon run` runs
+a flow: package code never gets the database address.

@@ -4,7 +4,8 @@ A block is maybe sent when an earlier attempt of it started and did not return a
 whatever ended it: a crash, a lost lease, a `Retry` or an exception (round 6). Before `write`,
 the hub asks a "search_first" destination's `find()` about each maybe-sent change, in the
 block's order; what it finds is that change's outcome, and `write` gets only the changes still to
-send. A change the destination gives no outcome for makes the block a `Retry`.
+send. A change the destination gives no outcome for makes the block a `Retry`. `outcomes_of` puts
+them together, as the deliver task and `fcon data deliver` send a block.
 """
 
 from dataclasses import replace
@@ -43,3 +44,17 @@ def outcomes_or_retry(block: ChangeBlock, outcomes: Outcomes) -> Outcomes:
     if missing:
         raise Retry(reason=f"the destination gave no outcome for {len(missing)} change(s), the first {missing[0]}")
     return outcomes
+
+
+def outcomes_of(destination: Destination, ctx: Context, block: ChangeBlock, *, reversing: bool) -> Outcomes:
+    """The destination's outcomes for the block: found for maybe-sent changes, else written; or all reversed.
+
+    A reverse never asks `find()`: what it would find is what the delivery wrote, still to be
+    undone. Raises `Retry` when an answer leaves a change out, and what the destination raises.
+    """
+    if reversing:
+        return outcomes_or_retry(block, destination.reverse(ctx, block))
+    found, rest = find_before_write(destination, ctx, block)
+    if not rest.changes:
+        return found
+    return Outcomes({**found, **outcomes_or_retry(rest, destination.write(ctx, rest))})

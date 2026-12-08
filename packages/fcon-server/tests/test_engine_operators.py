@@ -224,6 +224,20 @@ def test_a_failed_deliver_task_is_requeued(store: Store, tenant: Context, flow_i
     assert read(store, tenant, task_id).state == "queued"
 
 
+def test_a_failed_deliver_task_whose_delivery_has_an_open_task_already_is_refused(
+    store: Store, tenant: Context, flow_id: UUID, force_task: ForceTask
+):
+    with store.transaction(tenant) as tx:
+        delivery_id = a_delivery(tx)
+    task = NewTask(kind="deliver", flow_id=flow_id, package_version="1.0.0", delivery_id=delivery_id)
+    task_id = failed_task(store, tenant, force_task, task)
+    with store.transaction(tenant) as tx:  # `fcon data retry <delivery>` gave the delivery a new task
+        add_task(tx, task)
+
+    with pytest.raises(StateMoveError, match="the delivery has an open task already"):
+        retry_by_hand(store, tenant, task_id)
+
+
 def test_a_failed_seal_task_of_an_open_days_run_is_requeued(
     store: Store,
     tenant: Context,

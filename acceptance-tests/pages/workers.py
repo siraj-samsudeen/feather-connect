@@ -8,10 +8,21 @@ lays out a project: `pyproject.toml` naming the package and its version,
 `fcon.toml`, `src/<module>/`). Its dataset's source holds a given number of
 records and behaves as the scenario says: it reads, hangs, crashes its host,
 reads slowly, or records what it finds in its environment. Each record names
-the version whose code read it. The package's definitions file is written by
+the version whose code read it. The flow of "orders" sends it to one or two
+routes ("warehouse" when the words name none) whose destination writes each
+record it gets to a file of the scenario's folder (`received/<route>/<key>.json`);
+switched per route, it refuses every block with a `Fail`, or records what it
+finds in its environment. The folder's path is written into the package's
+code, as the switches file's is: the host that runs it starts with an empty
+environment. The package's definitions file is written by
 the flow library from that code (`fcon_sdk.write_catalog`) and recorded with
 `fcon catalog record`, through the catalog's page object, on the scenario's
 own database; every worker of the scenario runs on that database.
+
+A run of a flow is queued with its plan task through support/engine_work.py
+(`queue-run`), as the scheduler (#44) will; the run's state, its tasks, the
+dataset's sealed versions and the route's deliveries are read from the
+scenario's database.
 
 The commands, their flags, the JSON answer's keys and every text the steps
 rely on live here; the steps only ask questions.
@@ -53,6 +64,9 @@ GONE = "gone"
 UNHOSTED_KEY = "unhosted"  # package versions queued reads need and no live worker hosts
 UNHOSTED_PACKAGE = "package"
 UNHOSTED_VERSION = "version"
+WAITING_KEY = "waiting"  # {"plan": 1, "read": 0, "seal": 0, "deliver": 0}: waiting work by kind
+PLAN, READ, SEAL, DELIVER = "plan", "read", "seal", "deliver"
+TASK_KINDS = (PLAN, READ, SEAL, DELIVER)
 
 # What a worker refusing changed code says.
 CODE_DIFFERS = "error: the code of %s differs from version %s in the catalog."
@@ -64,9 +78,14 @@ POLL_S = 1.0
 GONE_AFTER_S = 30  # silent for three heartbeats of 10 s
 GONE_MARGIN_S = 15  # a heartbeat's period, and the listing's own time
 
-# The test packages: each declares these datasets, each read by a flow "<dataset>-copy".
+# The test packages: each declares these datasets, each read by a flow "<dataset>-copy" (a flow
+# and its dataset cannot share a name in the catalog, so the words' flow "orders" is "orders-copy").
 DATASETS_OF = {"orders": ("orders", "returns"), "invoices": ("invoices",)}
 FLOW_SUFFIX = "-copy"
+# The routes a dataset's flow sends it to, through the scenario's folder destination; every other
+# dataset's flow sends it to a destination in memory.
+DEFAULT_ROUTES = {"orders": ("warehouse",)}
+RECEIVED_FOLDER = "received"  # received/<route>/<key>.json: one file per record a route received
 RECORDS = 3  # what a dataset's source holds when the words don't say
 DEFAULT_VERSION = "1.0"  # the version of a package when the words name none
 
@@ -77,6 +96,9 @@ SWITCHES_FILE = "switches.json"
 SLOW_RECORDS = 5
 SLOW_BLOCK_S = 2  # a slow read: one record a block, one block every SLOW_BLOCK_S seconds
 CRASH_EXIT = 70
+ROUTE_SWITCH = "route:%s"  # a route's switch in the switches file
+REFUSES = "refuses"  # a route whose destination refuses every block, with the reason under REFUSAL
+REFUSAL = "route:%s:reason"
 DATABASE_ADDRESS_FIELD = "found_database_address"
 SECRET_KEY_FIELD = "found_secret_key"
 CODE_FIELD = "read_by_version"
@@ -98,7 +120,9 @@ _MODULE_HEAD = '''"""The datasets of the test package %(package)s %(version)s.
 Each source holds the records it is given; each record names the version whose
 code read it. What a read does is switched per dataset, at read time, by the
 scenario's switches file: read, hang, crash its process, read slowly, or
-record what it finds in its environment.
+record what it finds in its environment. A route's destination writes each
+record it gets to a file of the scenario's folder, or, switched, refuses every
+block or records what it finds in its environment.
 """
 
 import json
@@ -111,6 +135,7 @@ from fcon_sdk.testing import MemoryDestination, MemorySource
 
 VERSION = "%(version)s"
 SWITCHES = Path(%(switches)r)
+RECEIVED = Path(%(received)r)
 
 
 def _found(name):
@@ -123,6 +148,35 @@ def _switch(dataset):
     if not SWITCHES.exists():
         return "%(reads)s"
     return json.loads(SWITCHES.read_text(encoding="utf-8")).get(dataset, "%(reads)s")
+
+
+class ScenarioDestination(fc.Destination):
+    """A route's destination: each record it gets written to received/<route>/<key>.json in the scenario's folder.
+
+    Switched per route by the scenario: refuse every block with a `Fail`, or record in each
+    record it writes what it finds in its environment.
+    """
+
+    repeat_safe = "update_by_key"
+
+    def write(self, ctx, block):
+        """Writes each change's record to its file (a delete removes it), unless the route refuses every block."""
+        switch = _switch("%(route_switch)s" %% self.name)
+        if switch == "%(refuses)s":
+            raise fc.Fail(_switch("%(refusal)s" %% self.name))
+        folder = RECEIVED / self.name
+        folder.mkdir(parents=True, exist_ok=True)
+        for change in block.changes:
+            path = folder / (str(change.key) + ".json")
+            if change.op == "delete":
+                path.unlink(missing_ok=True)
+                continue
+            record = dict(change.record or {})
+            if switch == "%(looks_around)s":
+                record["%(database_field)s"] = _found("FCON_DATABASE_URL")
+                record["%(secret_field)s"] = "FCON_SECRET_KEY" in os.environ
+            path.write_text(json.dumps(record, default=str), encoding="utf-8")
+        return fc.Outcomes.all_applied(block)
 
 
 class ScenarioSource(MemorySource):
@@ -154,8 +208,10 @@ class ScenarioSource(MemorySource):
 # One dataset of the module, and the flow that reads it.
 _MODULE_DATASET = '''
 
-%(variable)s = fc.Dataset("%(dataset)s", source=ScenarioSource("%(dataset)s", %(count)d), key="id", change=fc.Full())
-%(variable)s_flow = fc.Flow("%(dataset)s%(suffix)s", %(variable)s, to=[MemoryDestination("%(dataset)s-destination")])
+%(variable)s = fc.Dataset(
+    "%(dataset)s", source=ScenarioSource("%(dataset)s", %(count)d), key="id", change=fc.Full()%(allow_empty)s
+)
+%(variable)s_flow = fc.Flow("%(dataset)s%(suffix)s", %(variable)s, to=[%(routes)s])
 '''
 
 # What "the developer has changed the package's code" adds: one more dataset.
@@ -195,6 +251,46 @@ _TRY_NOW = """
     UPDATE fcon.task SET not_before = statement_timestamp() WHERE id = %(id)s AND state = 'queued' RETURNING id
 """
 
+# A run (#43's fcon.run), its tasks, the dataset's sealed versions and the route's deliveries (#36).
+SUCCEEDED = "succeeded"
+RUN_ENDED_STATES = (SUCCEEDED, FAILED, "cancelled", "skipped")
+RUN_ENDS_WITHIN_S = 120  # a worker's start (uv may sync), its host's start, the plan, the read and the seal
+DELIVERED_WITHIN_S = 60  # after the run: the deliver tasks' claims and their host's writes
+DELIVERY_ENDED_STATES = ("applied", "failed", "skipped", "superseded", "reversed", "lost", "held")
+DELIVERY_FAILED = "failed"
+RETURNED_NOTHING = "returned no records"  # what a run whose read found nothing says, with the dataset's name
+
+_RUN = "SELECT state FROM fcon.run WHERE id = %(id)s"
+_RUN_TASKS = """
+    SELECT task.kind, task.state, (
+        SELECT attempt.error_message FROM fcon.task_attempt AS attempt
+        WHERE attempt.tenant_id = task.tenant_id AND attempt.task_id = task.id
+        ORDER BY attempt.attempt DESC, attempt.ended_at DESC LIMIT 1
+    ) AS message
+    FROM fcon.task AS task WHERE task.run_id = %(id)s ORDER BY task.created_at
+"""
+_SEALED_VERSIONS = """
+    SELECT version.number, version.added FROM fcon.version AS version
+    JOIN fcon.catalog_entry AS dataset ON dataset.tenant_id = version.tenant_id AND dataset.id = version.dataset_id
+    WHERE dataset.name = %(name)s AND dataset.kind = 'dataset' AND version.state = 'sealed'
+    ORDER BY version.number
+"""
+_DELIVERIES = """
+    SELECT delivery.id, version.number, delivery.kind, delivery.state, delivery.reason, (
+        SELECT string_agg(coalesce(attempt.error_message, ''), ' | ' ORDER BY attempt.number)
+        FROM fcon.delivery_attempt AS attempt
+        WHERE attempt.tenant_id = delivery.tenant_id AND attempt.delivery_id = delivery.id
+    ) AS messages, (
+        SELECT string_agg(task.state, ', ') FROM fcon.task AS task
+        WHERE task.tenant_id = delivery.tenant_id AND task.delivery_id = delivery.id
+    ) AS tasks
+    FROM fcon.delivery AS delivery
+    JOIN fcon.catalog_entry AS route ON route.tenant_id = delivery.tenant_id AND route.id = delivery.route_id
+    LEFT JOIN fcon.version AS version ON version.tenant_id = delivery.tenant_id AND version.id = delivery.version_id
+    WHERE route.name = %(name)s
+    ORDER BY delivery.created_at
+"""
+
 _CATALOG_SCRIPT = """
 import sys
 import fcon_sdk as fc
@@ -221,6 +317,13 @@ def _workspace_fcon():
     return fcon
 
 
+def _routes_code(routes, dataset):
+    """The code of a flow's destinations: the scenario's folder destination for each route, else one in memory."""
+    if not routes:
+        return 'MemoryDestination("%s-destination")' % dataset
+    return ", ".join('fc.Route(ScenarioDestination("%s"), name="%s")' % (route, route) for route in routes)
+
+
 def package_of(dataset):
     """The test package that declares the dataset."""
     return next(package for package, datasets in DATASETS_OF.items() if dataset in datasets)
@@ -241,7 +344,11 @@ class Workers:
         self.folders = {}  # ("orders", "1.0") -> the folder written for that package version
         self.latest = {}  # "orders" -> the version written last
         self.record_counts = {}  # ("orders", "1.0") -> {"orders": 3, "returns": 3}
-        self.switches = {}  # "orders" -> what its reads do (READS when not named)
+        self.switches = {}  # "orders" -> what its reads do (READS when not named); "route:warehouse" -> its writes
+        self.holding = {}  # "orders" -> how many records its source holds, in the versions written from now on
+        self.routes = dict(DEFAULT_ROUTES)  # "orders" -> the routes its flow sends it to
+        self.not_empty = set()  # the datasets declared allow_empty=False in so many words
+        self.runs = []  # (flow, run id) of every run queued, in order
         self.reads = []  # (dataset, version, task id) of every read queued, in order
         self.settings = {}  # the scenario's own worker settings
         self.runner = None  # runs `fcon` elsewhere (the standard setup's container); None: here
@@ -264,17 +371,22 @@ class Workers:
         """The package version's folder, each of its datasets holding the
         number of records `records` gives it (RECORDS when it names none)."""
         folder = self._scenario_folder() / ("%s-%s" % (package, version))
-        counts = {dataset: (records or {}).get(dataset, RECORDS) for dataset in DATASETS_OF[package]}
+        given = {**self.holding, **(records or {})}
+        counts = {dataset: given.get(dataset, RECORDS) for dataset in DATASETS_OF[package]}
         names = {
             "package": package, "version": version, "switches": str(self._scenario_folder() / SWITCHES_FILE),
+            "received": str(self._received()), "route_switch": ROUTE_SWITCH, "refuses": REFUSES, "refusal": REFUSAL,
             "reads": READS, "hangs": HANGS, "crashes": CRASHES, "slow": SLOW, "looks_around": LOOKS_AROUND,
             "slow_s": SLOW_BLOCK_S, "crash_exit": CRASH_EXIT, "code_field": CODE_FIELD,
             "database_field": DATABASE_ADDRESS_FIELD, "secret_field": SECRET_KEY_FIELD,
         }  # fmt: skip
         module = _MODULE_HEAD % names
         for dataset, count in counts.items():
-            module += _MODULE_DATASET % {"variable": dataset.replace("-", "_"), "dataset": dataset, "count": count,
-                                         "suffix": FLOW_SUFFIX}  # fmt: skip
+            module += _MODULE_DATASET % {
+                "variable": dataset.replace("-", "_"), "dataset": dataset, "count": count, "suffix": FLOW_SUFFIX,
+                "allow_empty": ", allow_empty=False" if dataset in self.not_empty else "",
+                "routes": _routes_code(self.routes.get(dataset), dataset),
+            }  # fmt: skip
         code = folder / "src" / _module(package)
         code.mkdir(parents=True, exist_ok=True)
         (folder / "pyproject.toml").write_text(_PYPROJECT % names, encoding="utf-8")
@@ -290,11 +402,46 @@ class Workers:
         """How many records the dataset's source holds in that version of its package."""
         return self.record_counts[(package_of(dataset), version)][dataset]
 
+    def _write_switches(self):
+        (self._scenario_folder() / SWITCHES_FILE).write_text(json.dumps(self.switches), encoding="utf-8")
+
     def switch(self, dataset, behaviour):
         """From now on a read of the dataset, in any version, does what `behaviour` says."""
         self.switches[dataset] = behaviour
-        (self._scenario_folder() / SWITCHES_FILE).write_text(json.dumps(self.switches), encoding="utf-8")
+        self._write_switches()
         self.world.screen.note("the reads of %s switched to: %s" % (dataset, behaviour))
+
+    def switch_route(self, route, behaviour, reason=None):
+        """From now on the route's destination does what `behaviour` says: REFUSES (saying `reason`) or LOOKS_AROUND."""
+        self.switches[ROUTE_SWITCH % route] = behaviour
+        if reason is not None:
+            self.switches[REFUSAL % route] = reason
+        self._write_switches()
+        self.world.screen.note("the route %s switched to: %s%s" % (route, behaviour, ", saying %r" % reason if reason else ""))
+
+    def _not_written_yet(self, dataset, what):
+        """Fails when the dataset's package was written already: `what` changes its code, which is recorded once."""
+        if package_of(dataset) in self.latest:
+            raise AssertionError("%s must come before the package %s is written and recorded" % (what, package_of(dataset)))
+
+    def hold(self, dataset, count):
+        """The dataset's source holds `count` records in the package versions written from now on."""
+        self._not_written_yet(dataset, "what the source of %s holds" % dataset)
+        self.holding[dataset] = count
+
+    def send_to(self, dataset, *routes):
+        """The dataset's flow sends it to these routes, each through the scenario's folder destination."""
+        self._not_written_yet(dataset, "the routes of %s" % dataset)
+        self.routes[dataset] = routes
+
+    def may_not_be_empty(self, dataset):
+        """The dataset is declared with allow_empty=False: a read that finds nothing may not empty it."""
+        self._not_written_yet(dataset, "whether %s may be empty" % dataset)
+        self.not_empty.add(dataset)
+
+    def _received(self):
+        """The folder the routes' destinations write each record they get to: received/<route>/<key>.json."""
+        return self._scenario_folder() / RECEIVED_FOLDER
 
     def _workspace_python(self, script, arguments, env, stdin_text=""):
         """`uv run --project <repo> python <script> <arguments>`: the workspace's
@@ -663,6 +810,155 @@ class Workers:
             return self._why(task_id, state, "failed, saying %r" % CRASHED_THREE_TIMES)
         crashes = self._query(_CRASH_COUNT, task_id)[0]
         return None if crashes == CRASHES_TO_FAIL else "the read counts %r crashes, not %d" % (crashes, CRASHES_TO_FAIL)
+
+    # -- runs, from waiting to their deliveries --------------------------------
+
+    def _select(self, query, **params):
+        """The rows of a plain query on the scenario's database."""
+        with psycopg.connect(self.world.scenario_database, autocommit=True) as connection:
+            return connection.execute(query, params).fetchall()
+
+    def queue_run(self, dataset):
+        """A run of the dataset's flow, started by hand and waiting, with its plan task: the run's id.
+
+        The dataset's package is written and recorded first, unless the scenario has done it.
+        """
+        package = package_of(dataset)
+        version = self.latest.get(package, DEFAULT_VERSION)
+        problem = self.ensure_in_catalog(package, version)
+        if problem is not None:
+            raise AssertionError(problem)
+        asked = {"package": package, "flow": dataset + FLOW_SUFFIX, "version": version}
+        run_id = self._engine_work("queue-run", asked)["run_id"]
+        self.runs.append((dataset, run_id))
+        self.world.screen.note("a run of %s waiting, with its plan task, on %s %s (run %s)"
+                               % (dataset + FLOW_SUFFIX, package, version, run_id))  # fmt: skip
+        return run_id
+
+    def last_run(self):
+        """The id of the latest run queued."""
+        return self.runs[-1][1]
+
+    def run_state(self, run_id):
+        """The run's state, as its row holds it now."""
+        return self._select(_RUN, id=run_id)[0][0]
+
+    def _run_shown(self, run_id):
+        """The run as a failure message shows it: its state, each task's kind, state and last error, and the worker's output."""
+        tasks = "; ".join("%s %s%s" % (kind, state, " (%s)" % message if message else "")
+                          for kind, state, message in self._select(_RUN_TASKS, id=run_id))  # fmt: skip
+        return "the run is %s; its tasks: %s\nthe worker printed:\n%s" % (
+            self.run_state(run_id), tasks or "none", self.output())  # fmt: skip
+
+    def _run_ended(self, run_id):
+        """The run's state once it ended, or once RUN_ENDS_WITHIN_S or the worker ran out."""
+        deadline = time.monotonic() + RUN_ENDS_WITHIN_S
+        while self.run_state(run_id) not in RUN_ENDED_STATES and time.monotonic() < deadline:
+            if self.process is not None and self.process.poll() is not None:
+                break
+            time.sleep(POLL_S)
+        return self.run_state(run_id)
+
+    def run_succeeded(self, run_id):
+        """Why the run did not end succeeded within RUN_ENDS_WITHIN_S, if it did not."""
+        state = self._run_ended(run_id)
+        if state == SUCCEEDED:
+            return None
+        return "the run did not succeed within %d s; %s" % (RUN_ENDS_WITHIN_S, self._run_shown(run_id))
+
+    def run_failed_saying(self, run_id, *texts):
+        """Why the run did not end failed, a failed task of it saying every one of `texts`, if it did not."""
+        state = self._run_ended(run_id)
+        messages = [message or "" for _kind, task_state, message in self._select(_RUN_TASKS, id=run_id)
+                    if task_state == FAILED]  # fmt: skip
+        if state == FAILED and any(all(text in message for text in texts) for message in messages):
+            return None
+        return "the run did not end failed, saying %r, within %d s; %s" % (texts, RUN_ENDS_WITHIN_S, self._run_shown(run_id))
+
+    def sealed_versions(self, dataset):
+        """The dataset's sealed versions: (number, records added) of each, in order."""
+        name = "%s.%s" % (package_of(dataset), dataset)
+        return [(number, added) for number, added in self._select(_SEALED_VERSIONS, name=name)]
+
+    def deliveries(self, route, dataset="orders"):
+        """The route's deliveries, each a dict: id, version (its number), kind, state, reason, messages, tasks."""
+        name = "%s.%s" % (package_of(dataset), route)
+        columns = ("id", "version", "kind", "state", "reason", "messages", "tasks")
+        return [dict(zip(columns, row, strict=True)) for row in self._select(_DELIVERIES, name=name)]
+
+    def received(self, route):
+        """The records the route's destination wrote to its folder, by their key."""
+        folder = self._received() / route
+        if not folder.is_dir():
+            return {}
+        return {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in sorted(folder.glob("*.json"))}
+
+    def _deliveries_shown(self, route):
+        """What a failure message shows of the route: its deliveries, what it received, the latest run."""
+        run = self._run_shown(self.last_run()) if self.runs else "no run queued"
+        return "the route %s received %r; its deliveries: %r; %s" % (
+            route, sorted(self.received(route)), self.deliveries(route), run)  # fmt: skip
+
+    def received_records(self, route, count):
+        """Why the route's folder did not come to hold `count` records, if it did not: within DELIVERED_WITHIN_S
+        of the latest run's end (deliveries go on after it), the run given RUN_ENDS_WITHIN_S to end."""
+        if self.runs:
+            self._run_ended(self.last_run())
+        deadline = time.monotonic() + DELIVERED_WITHIN_S
+        while len(self.received(route)) < count and time.monotonic() < deadline:
+            if self.process is not None and self.process.poll() is not None:
+                break
+            time.sleep(POLL_S)
+        if len(self.received(route)) == count:
+            return None
+        return "the route %s did not receive %d records within %d s; %s" % (
+            route, count, DELIVERED_WITHIN_S, self._deliveries_shown(route))  # fmt: skip
+
+    def found_by_destination(self, route):
+        """What the route's destination code found, over every record it received: (a database address?, a secret key?)."""
+        records = self.received(route).values()
+        return (any(record.get(DATABASE_ADDRESS_FIELD) for record in records),
+                any(record.get(SECRET_KEY_FIELD) for record in records))  # fmt: skip
+
+    def received_nothing(self, route):
+        """Why the route received a record or has a delivery, if it did."""
+        if not self.received(route) and not self.deliveries(route):
+            return None
+        return "the route %s was sent something; %s" % (route, self._deliveries_shown(route))
+
+    def delivery_failed_saying(self, route, version, text):
+        """Why the route's delivery of that version did not end failed, saying `text`, within DELIVERED_WITHIN_S."""
+        deadline = time.monotonic() + DELIVERED_WITHIN_S
+
+        def of_version():
+            return [each for each in self.deliveries(route) if each["version"] == version]
+
+        while not any(each["state"] in DELIVERY_ENDED_STATES for each in of_version()) and time.monotonic() < deadline:
+            if self.process is not None and self.process.poll() is not None:
+                break
+            time.sleep(POLL_S)
+        for delivery in of_version():
+            said = "%s %s" % (delivery["reason"] or "", delivery["messages"] or "")
+            if delivery["state"] == DELIVERY_FAILED and text in said:
+                return None
+        return "the delivery of version %d to %s did not end failed, saying %r, within %d s; %s" % (
+            version, route, text, DELIVERED_WITHIN_S, self._deliveries_shown(route))  # fmt: skip
+
+    # -- waiting work ------------------------------------------------------------
+
+    def no_live_worker(self):
+        """Why a live worker is listed, if one is."""
+        listing, result = self.list_workers()
+        if listing is None:
+            return "the workers could not be listed: %r" % result
+        live = self._live(listing)
+        return "a worker is running: %r" % live if live else None
+
+    def waiting_by_kind(self):
+        """The latest list's waiting work, by kind ({"plan": 1, ...}); None when it does not say."""
+        if self.listing is None:
+            return None
+        return self.listing.get(WAITING_KEY)
 
     # -- a worker that does not start ----------------------------------------
 

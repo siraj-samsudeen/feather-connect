@@ -2,23 +2,30 @@
 
 `a_delivery`: a waiting delivery of a route, dataset and slice of its own, for a deliver task to
 name now that a task's delivery is a foreign key (delivery-ledger).
-`a_catalog`: a dataset by day of its own and its routes, recorded in a package version of their own.
+`a_catalog`: a dataset by day of its own, its flow and the flow's routes, recorded in a package version of their own.
 `Ledger`: one route of such a dataset, with what the ledger's tests do to it: seal records, start
 a delivery, apply it whole, move it, read it.
+`ScriptedHost`: a package host that sends frames written ahead, for a session's tests of a host
+that breaks the rules.
 """
 
+import io
 import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import IO
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from fcon_sdk.boundary.frames import Frame, read_frame, write_frame
+from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.core.partitions import Field, Scheme, Values
 from fcon_server.data.reading import ReadSettings, start_read
 from fcon_server.data.versions import Dataset
 from fcon_server.delivery import ledger, order, recording, sending
 from fcon_server.delivery.order import BeingDelivered, Paused, Started, WaitingBehind
+from fcon_server.hosting.process import Crash, StopReason, crash_of
 from fcon_server.store.context import Context
 from fcon_server.store.tables import CATALOG_DEFINITION, CATALOG_ENTRY, DELIVERY, PACKAGE_VERSION, PARTITION
 from fcon_server.store.transaction import Store, Transaction
@@ -74,22 +81,26 @@ def _entry(tx: Transaction, kind: str, name: str, version: object, definition: o
 def a_catalog(
     store: Store, context: Context, routes: Mapping[str, Mapping[str, object]]
 ) -> tuple[UUID, dict[str, UUID]]:
-    """Records a package version declaring the dataset `<package>.orders`, by day, and the routes.
+    """Records a package version declaring the dataset `<package>.orders`, by day, and its flow's routes.
 
-    Each route is given as its name and its definition's own items. Gives the dataset's id and the routes'.
+    The flow is `<package>.orders-copy`. Each route is given as its name and its definition's own
+    items. Gives the dataset's id and the routes'.
     """
     package = f"shop-{secrets.token_hex(3)}"
     dataset = f"{package}.orders"
+    flow = f"{package}.orders-copy"
     with store.transaction(context) as tx:
         version = tx.insert(PACKAGE_VERSION, {"package": package, "version": "1.0", "checksum": "0" * 64})["id"]
         dataset_id = _entry(tx, "dataset", dataset, version, {"name": dataset, **DATASET_DEFINITION})
+        route_names = [f"{package}.{name}" for name in routes]
+        _entry(tx, "flow", flow, version, {"name": flow, "dataset": dataset, "routes": route_names, "settings": {}})
         route_ids = {
             name: _entry(
                 tx,
                 "route",
                 f"{package}.{name}",
                 version,
-                {"name": f"{package}.{name}", "dataset": dataset, "write_mode": "upsert", **items},
+                {"name": f"{package}.{name}", "flow": flow, "dataset": dataset, "write_mode": "upsert", **items},
             )
             for name, items in routes.items()
         }
@@ -184,3 +195,36 @@ class Ledger:
         """Runs `work` in a transaction of the tenant's own and gives what it gives."""
         with self.store.transaction(self.tenant) as tx:
             return work(tx)
+
+
+class ScriptedHost:
+    """A host that sends frames written ahead, whatever it is told, and keeps what the supervisor sent it."""
+
+    def __init__(self, *frames: tuple[dict[str, object], bytes], broken: bool = False) -> None:
+        self.incoming: IO[bytes] = io.BytesIO()
+        for header, body in frames:
+            write_frame(self.incoming, header, body)
+        self.incoming.seek(0)
+        self.outgoing: IO[bytes] = _BrokenPipe() if broken else io.BytesIO()
+        self.redactor = Redactor()
+        self.stopped_for: StopReason | None = None
+
+    def stop(self, why: StopReason) -> None:
+        """Remembers why it was stopped."""
+        self.stopped_for = why
+
+    def ended(self, timeout_s: float = 10.0) -> Crash:
+        """Its end: exited with status 1, or stopped as it was told."""
+        return crash_of(1, self.stopped_for)
+
+    def told(self) -> list[Frame]:
+        """The frames the supervisor sent it."""
+        self.outgoing.seek(0)
+        return list(iter(lambda: read_frame(self.outgoing), None))
+
+
+class _BrokenPipe(io.BytesIO):
+    """A pipe whose reader has gone."""
+
+    def write(self, data: object) -> int:  # pyright: ignore[reportIncompatibleMethodOverride]  # refuses everything
+        raise BrokenPipeError

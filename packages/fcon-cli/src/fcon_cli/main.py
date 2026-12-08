@@ -114,7 +114,7 @@ def _parser() -> argparse.ArgumentParser:
         action="append",
         type=Path,
         default=[],
-        help="a package's folder to host (repeatable); with none, the worker beats and claims nothing",
+        help="a package's folder to host (repeatable); with none, the worker plans and seals but reads nothing",
     )
     workers = commands.add_parser("workers", help="list the workers, and the package versions no worker hosts")
     workers.add_argument("--json", action="store_true", help="answer in JSON")
@@ -206,7 +206,14 @@ def _add_data_commands(commands: Any) -> None:
 
 def _add_ledger_commands(data_commands: Any) -> None:
     """The delivery ledger's `fcon data` commands (delivery-ledger, #36)."""
-    deliver = data_commands.add_parser("deliver", help="work a route's deliveries with the project's destination")
+    deliver = data_commands.add_parser(
+        "deliver",
+        help="work a route's deliveries with the project's destination",
+        description=(
+            "Sends a route's deliveries in this process, with the project's destination, without a worker: "
+            "a developer's tool. On workers, the deliver task does this."
+        ),
+    )
     deliver.add_argument("route", help="the route's full name in the catalog")
     deliver.add_argument("--project", type=Path, default=None, help="the project's folder (default: here)")
     for command, text in (

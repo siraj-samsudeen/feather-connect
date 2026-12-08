@@ -18,6 +18,7 @@ import psycopg
 import pytest
 
 from fcon_server.data.partitions import ensure_partition, parse_scheme
+from fcon_server.engine.errors import LeaseLostError
 from fcon_server.engine.runs import NewRun, add_run, start_run
 from fcon_server.engine.tasks import NewTask, add_task
 from fcon_server.store.clock import SystemClock
@@ -72,6 +73,18 @@ hung = fc.Dataset("hung", source=Hung([], key="id"), key="id", change=fc.Full())
 hung_flow = fc.Flow("hung-copy", hung, to=[MemoryDestination("hung-copy-destination")])
 slower = fc.Dataset("slower", source=Slow([{"id": 1}, {"id": 2}], key="id", block_size=1), key="id", change=fc.Full())
 slower_flow = fc.Flow("slower-copy", slower, to=[MemoryDestination("slower-copy-destination")])
+
+
+class Stuck(MemoryDestination):
+    # A destination that never answers a block.
+
+    def write(self, ctx, block):
+        while True:
+            time.sleep(1)
+
+
+stuck = fc.Dataset("stuck", source=MemorySource([{"id": 1}], key="id"), key="id", change=fc.Full())
+stuck_flow = fc.Flow("stuck-copy", stuck, to=[Stuck("stuck-copy-destination")])
 """
 
 
@@ -271,7 +284,143 @@ def test_a_task_whose_store_fails_is_given_up_and_the_worker_goes_on(
         assert wait_for(lambda: "given up: the database went away" in caplog.text)
 
 
-def test_a_worker_hosting_no_package_beats_and_claims_nothing(
+def queue_run(store: Store, tenant: Context, package: str, dataset: str = "orders") -> tuple[UUID, UUID]:
+    """A run of the dataset's flow, queued, with its plan task on version 1.0; the run's and the plan's ids."""
+    with store.transaction(tenant) as tx:
+        flow = tx.fetch_one(Id, _ENTRY, {"name": f"{package}.{dataset}-copy"})
+        assert flow is not None
+        run_id = add_run(tx, NewRun(flow_id=flow.id, started_by="backfill"))
+        assert run_id is not None
+        plan_id = add_task(tx, NewTask("plan", flow.id, "1.0", run_id=run_id))
+    assert plan_id is not None
+    return run_id, plan_id
+
+
+def run_state(store: Store, tenant: Context, run_id: UUID) -> str:
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_one(
+            State, "SELECT state FROM fcon.run WHERE tenant_id = %(tenant_id)s AND id = %(id)s", {"id": run_id}
+        )
+    assert found is not None
+    return found.state
+
+
+def tasks_of_run(store: Store, tenant: Context, run_id: UUID) -> list[str]:
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_all(
+            KindState,
+            "SELECT kind, state FROM fcon.task WHERE tenant_id = %(tenant_id)s AND run_id = %(run_id)s"
+            " AND kind <> 'deliver' ORDER BY kind",
+            {"run_id": run_id},
+        )
+    return [f"{each.kind} {each.state}" for each in found]
+
+
+_DELIVERIES = """
+    SELECT delivery.state FROM fcon.delivery AS delivery
+    JOIN fcon.catalog_entry AS route ON route.tenant_id = delivery.tenant_id AND route.id = delivery.route_id
+    WHERE delivery.tenant_id = %(tenant_id)s AND route.tenant_id = %(tenant_id)s AND route.name = %(name)s
+"""
+_DELIVERY_ATTEMPTS = """
+    SELECT attempt.state, attempt.error_message FROM fcon.delivery_attempt AS attempt
+    JOIN fcon.delivery AS delivery ON delivery.tenant_id = attempt.tenant_id AND delivery.id = attempt.delivery_id
+    JOIN fcon.catalog_entry AS route ON route.tenant_id = delivery.tenant_id AND route.id = delivery.route_id
+    WHERE attempt.tenant_id = %(tenant_id)s AND delivery.tenant_id = %(tenant_id)s AND route.tenant_id = %(tenant_id)s
+        AND route.name = %(name)s
+    ORDER BY attempt.number
+"""
+
+
+def deliveries_of(store: Store, tenant: Context, route: str) -> list[str]:
+    """The states of the deliveries of the route, by its full name."""
+    with store.transaction(tenant) as tx:
+        return [each.state for each in tx.fetch_all(State, _DELIVERIES, {"name": route})]
+
+
+@dataclass(frozen=True)
+class DeliveryAttempt:
+    state: str
+    error_message: str | None
+
+
+def delivery_attempts_of(store: Store, tenant: Context, route: str) -> list[str]:
+    """The route's delivery attempts, as "state: error"."""
+    with store.transaction(tenant) as tx:
+        found = tx.fetch_all(DeliveryAttempt, _DELIVERY_ATTEMPTS, {"name": route})
+    return [f"{each.state}: {each.error_message}" for each in found]
+
+
+def test_a_worker_delivers_what_a_run_sealed(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    queue_run(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant, code):
+        assert wait_for(
+            lambda: deliveries_of(store, tenant, f"{code.hosted.package}.orders-copy-destination") == ["applied"]
+        )
+
+
+def test_a_delivery_past_its_time_limit_is_stopped_to_be_tried_again(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    queue_run(store, tenant, code.hosted.package, "stuck")
+    route = f"{code.hosted.package}.stuck-copy-destination"
+
+    with worker_running(store, tenant, code, settings=replace(QUICK, deliver_time_limit_s=1.0)):
+        assert wait_for(lambda: delivery_attempts_of(store, tenant, route) == ["retried: over its time limit"])
+
+
+@dataclass(frozen=True)
+class KindState:
+    kind: str
+    state: str
+
+
+def test_a_worker_runs_a_run_from_its_plan_to_its_seal(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    run_id, _ = queue_run(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant, code):
+        assert wait_for(lambda: run_state(store, tenant, run_id) == "succeeded")
+
+    assert tasks_of_run(store, tenant, run_id) == ["plan done", "read done", "seal done"]
+
+
+def test_a_worker_hosting_no_package_still_plans_a_run(
+    store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
+):
+    code = record_package(DATASETS)
+    run_id, _ = queue_run(store, tenant, code.hosted.package)
+
+    with worker_running(store, tenant):
+        assert wait_for(lambda: tasks_of_run(store, tenant, run_id) == ["plan done", "read queued", "seal queued"])
+
+
+def test_a_plan_whose_store_fails_is_given_up_and_the_worker_goes_on(
+    store: Store,
+    tenant: Context,
+    record_package: Callable[[str], HostedCode],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    code = record_package(DATASETS)
+    _, plan_id = queue_run(store, tenant, code.hosted.package)
+
+    def raising(*_args: object) -> None:
+        raise LeaseLostError
+
+    monkeypatch.setattr(supervisor, "run_plan", raising)
+    caplog.set_level(logging.WARNING, logger="fcon.worker")
+    with worker_running(store, tenant):
+        assert wait_for(lambda: f"task {plan_id}: given up: the task's lease was lost" in caplog.text)
+
+
+def test_a_worker_hosting_no_package_beats_and_claims_no_read(
     store: Store, tenant: Context, record_package: Callable[[str], HostedCode]
 ):
     code = record_package(DATASETS)

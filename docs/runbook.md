@@ -71,6 +71,29 @@ packages are installed by the product, the setup's worker hosts none. A read tha
 package crashed" counts against its task; at the third it fails: read the worker's log lines
 naming the task (`package host … said:`) for the package's own output.
 
+`fcon workers` also counts the work waiting by kind (`waiting: 1 plan, 0 read, 0 seal, 0
+deliver`; `--json` gives it under `"waiting"`). What piles up says where to look:
+
+- **plan or seal:** any worker runs them, whatever it hosts, so none is running or all are busy:
+  start one, or raise `FCON_WORKER_TASKS`.
+- **read or deliver:** only a worker hosting the version runs them; the versions no live worker
+  hosts are listed below the count. Deliver tasks also wait, on purpose, behind an earlier
+  delivery of their route and slice, while a route is paused, or while another sender holds the
+  delivery (a minute, the pause, a lease): `fcon data deliveries <route>` says which.
+
+### A deliver task failed
+
+A deliver task fails with its delivery: a lasting error from the destination, the route's last
+try, or a third crash of its package. The delivery's attempts say why.
+
+- **First checks:** `fcon data deliveries <route>` shows the failed delivery and its attempts;
+  `fcon runs` shows the run succeeded all the same (a delivery fails alone).
+- **What to do:** once the cause is fixed, either `fcon retry <task id>` (the worker's log line
+  `deliver task <id> of delivery <id>, route <name>, failed` names the task; it is queued again,
+  and its worker moves the delivery back to waiting with fresh tries) or `fcon data retry
+  <delivery id>` (the delivery moves to waiting and gets a new deliver task). Either is enough;
+  the next section covers what stays stuck behind it meanwhile.
+
 ### A route is stuck behind a failed delivery
 
 A route works each slice in order, so one failed delivery stops that slice on that route, and
