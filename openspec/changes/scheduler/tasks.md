@@ -1,17 +1,17 @@
 ## 1. First-time setup: only what this change adds to `acceptance-tests/`
 
-- [ ] 1.1 Page objects and `support/engine_work.py` learn: a flow's schedule, switch and pause set through `fcon settings`; the flow's last scheduled start in the past (`past-start`, a skipped run written as an earlier leader would have); the list of runs with how each started and why it was skipped (`fcon runs`); a second server; the server scheduling, from `fcon workers`
+- [x] 1.1 Page objects and `support/engine_work.py` learn: a flow's schedule, switch and pause set through `fcon settings`; the flow's last scheduled start in the past (`past-start`, a skipped run written as an earlier leader would have); the list of runs with how each started and why it was skipped (`fcon runs`); a second server; the server scheduling, from `fcon workers`
 
 ## 2. Step definitions: one task per scenario; each fails for the right reason, then passes, then commit
 
-- [ ] 2.1 running-work "A flow on a schedule runs by itself"
-- [ ] 2.2 running-work "A start is skipped, saying why" (switched off; paused)
-- [ ] 2.3 running-work "A pause with an end lifts by itself"
-- [ ] 2.4 running-work "The last run is still going, so the start is skipped"
-- [ ] 2.5 running-work "Three missed hourly starts are caught up as one run"
-- [ ] 2.6 running-work "Two servers make one run per start"
-- [ ] 2.7 running-work "Another server takes over"
-- [ ] 2.8 catalog-and-settings "A schedule every 30 seconds is refused"
+- [x] 2.1 running-work "A flow on a schedule runs by itself"
+- [x] 2.2 running-work "A start is skipped, saying why" (switched off; paused)
+- [x] 2.3 running-work "A pause with an end lifts by itself"
+- [x] 2.4 running-work "The last run is still going, so the start is skipped"
+- [x] 2.5 running-work "Three missed hourly starts are caught up as one run"
+- [x] 2.6 running-work "Two servers make one run per start"
+- [x] 2.7 running-work "Another server takes over"
+- [x] 2.8 catalog-and-settings "A schedule every 30 seconds is refused"
 
 ## 3. What no scenario drives: each arrives with the inner test that needs it
 
