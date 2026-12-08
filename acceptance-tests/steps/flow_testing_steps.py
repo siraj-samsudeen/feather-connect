@@ -23,7 +23,7 @@ def _total(text):
 
 register_type(Code=_code, Total=_total)
 
-_SHARES = {"half": 0.5, "a fifth": 0.2}
+_SHARES = {"half": 0.5, "a fifth": 0.2, "all": 1.0}
 
 
 def _ok(problem):
@@ -66,6 +66,24 @@ def step_gives_order_with_items(context, flow, order, first, second, destination
     pages.gives_orders(flow, [pages.an_order(order, items=[first, second])], destination)
 
 
+@given('the developer\'s test gives the flow "{flow:Code}" the order {order:d} with the items "{first:Code}" and '
+       '"{second:Code}" from memory, read whole each time and deleting up to {share} of them without approval, sent to '
+       'the destination "{destination:Code}"')  # fmt: skip
+def step_gives_order_with_items_read_whole(context, flow, order, first, second, share, destination):
+    pages = context.flow_tests
+    order_given = pages.an_order(order, items=[first, second])
+    pages.gives_orders(flow, [order_given], destination, whole=True, delete_cap=_SHARES[share])
+
+
+@given('the developer\'s test gives the flow "{flow:Code}" the order {order:d} of customer {customer:d} from memory, '
+       'read whole each time and deleting up to {share} of them without approval, sent to the destination '
+       '"{destination:Code}"')  # fmt: skip
+def step_gives_customer_order_read_whole(context, flow, order, customer, share, destination):
+    pages = context.flow_tests
+    order_given = pages.an_order(order, customer=customer)
+    pages.gives_orders(flow, [order_given], destination, whole=True, delete_cap=_SHARES[share])
+
+
 @given('the route "{route:Code}" turns each order\'s total into cents')
 def step_route_to_cents(context, route):
     context.flow_tests.route_turns_total_into_cents(route)
@@ -79,6 +97,21 @@ def step_route_leaves_out_test_orders(context, route):
 @given('the route "{route:Code}" splits each order into one line per item')
 def step_route_splits_per_item(context, route):
     context.flow_tests.route_splits_per_item(route)
+
+
+@given('the route "{route:Code}" splits each order into one line per item, and leaves out every delete')
+def step_route_splits_without_deletes(context, route):
+    context.flow_tests.route_splits_per_item_without_deletes(route)
+
+
+@given('the route "{route:Code}" splits every order into one line per item, deletes included')
+def step_route_splits_deletes_too(context, route):
+    context.flow_tests.route_splits_per_item_deletes_too(route)
+
+
+@given('the route "{route:Code}" sends each order under the key "{key:Code}", made from its customer and number')
+def step_route_made_key(context, route, key):
+    context.flow_tests.route_sends_under_made_key(route)  # the key is "<customer>-<order>"; the Then checks it
 
 
 @given("the test has run the flow once")
@@ -136,6 +169,12 @@ def step_total_changes(context, order):
     context.flow_tests.runs()
 
 
+@when('the item "{item:Code}" is removed from order {order:d} and the test runs the flow again')
+def step_item_removed(context, item, order):
+    context.flow_tests.removes_item(order, item)
+    context.flow_tests.runs()
+
+
 @when("order {order:d} is gone from the source and the test runs the flow again")
 def step_gone(context, order):
     context.flow_tests.gone_from_source(order)
@@ -184,6 +223,26 @@ def step_received_lines(context, destination, first, second):
 @then('"{destination:Code}" received a delete of order {order:d}')
 def step_received_delete(context, destination, order):
     _ok(context.flow_tests.received(destination, [("delete", order)]))
+
+
+@then('"{destination:Code}" received a delete of the line "{line:Code}"')
+def step_received_line_delete(context, destination, line):
+    _ok(context.flow_tests.received_line_deletes(destination, [line]))
+
+
+@then('"{destination:Code}" received a delete of the lines "{first:Code}" and "{second:Code}"')
+def step_received_lines_deletes(context, destination, first, second):
+    _ok(context.flow_tests.received_line_deletes(destination, [first, second]))
+
+
+@then('"{destination:Code}" received nothing for the line "{line:Code}"')
+def step_received_nothing_for_line(context, destination, line):
+    _ok(context.flow_tests.received_nothing_for_line(destination, line))
+
+
+@then('"{destination:Code}" received a delete of "{key:Code}"')
+def step_received_made_key_delete(context, destination, key):
+    _ok(context.flow_tests.received_delete_of_made_key(destination, key))
 
 
 @then('"{destination:Code}" received nothing')

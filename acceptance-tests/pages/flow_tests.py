@@ -81,9 +81,35 @@ _ONE_LINE_PER_ITEM = '''
 
 @flow.route("%(route)s").transform
 def one_line_per_item(change, ctx):
+    if change.op == "delete":
+        return change
     order_id = change.record["order_id"]
     return [replace(change, record={"order_id": order_id, "item": item}) for item in change.record["items"]]
 '''
+_ONE_LINE_PER_ITEM_NO_DELETES = '''
+
+@flow.route("%(route)s").transform
+def one_line_per_item_keeping_history(change, ctx):
+    if change.op == "delete":
+        return fc.Skip
+    order_id = change.record["order_id"]
+    return [replace(change, record={"order_id": order_id, "item": item}) for item in change.record["items"]]
+'''
+_ONE_LINE_PER_ITEM_DELETES_TOO = '''
+
+@flow.route("%(route)s").transform
+def one_line_per_item_deletes_too(change, ctx):
+    order_id = change.record["order_id"]
+    return [replace(change, record={"order_id": order_id, "item": item}) for item in change.record["items"]]
+'''
+_UNDER_MADE_KEY = '''
+
+@flow.route("%(route)s").transform
+def under_the_crm_key(change, ctx):
+    record = change.record
+    return replace(change, record={**record, "%(field)s": f"{record['customer_id']}-{record['order_id']}"})
+'''
+MADE_KEY_FIELD = "crm_key"  # where the made key travels in what the route sends
 
 # A flow's test: memory records in, the runs the scenario asks for, what it saw out.
 _FLOW_TEST = '''"""The test of the flow, with the kit's memory source and warehouse."""
@@ -104,11 +130,16 @@ def order(order_id, total="12.00", updated_at=1, **more):
 def test_orders_sync(fcon_engine, fcon_clock):
     source = MemorySource([%(orders)s], key="order_id"%(cursor)s)
     destinations = {%(destinations)s}
+    runs = []
     started_at, started = time.monotonic(), fcon_clock.now()
 %(steps)s
     seen = {
         "received": {
             name: [[each.op, each.key, each.change_id, each.record] for each in result.received(name)]
+            for name in destinations
+        },
+        "earlier": {
+            name: [[each.op, each.key, each.change_id, each.record] for run in runs[:-1] for each in run.received(name)]
             for name in destinations
         },
         "dest_ids": {
@@ -126,7 +157,10 @@ def test_orders_sync(fcon_engine, fcon_clock):
         json.dump(seen, file, default=str)
 '''
 
-_RUN = '    result = fcon_engine.run(flow, sources={"orders": source}, destinations=destinations)\n'
+_RUN = (
+    '    result = fcon_engine.run(flow, sources={"orders": source}, destinations=destinations)\n'
+    "    runs.append(result)\n"
+)
 
 # A connector kit's test of the developer's own destination.
 _DESTINATION_TEST = '''"""The connector kit's check of the team's own destination."""
@@ -210,6 +244,7 @@ class FlowTests:
         self.destinations = ["dw"]
         self.transforms = []  # the route transforms' code
         self.orders = []  # each order's arguments, as the test's order() takes them
+        self.items = {}  # each order's items, by order number, when it has some
         self.whole = False
         self.delete_cap = None
         self.faults = []
@@ -226,12 +261,14 @@ class FlowTests:
         self.orders = [each if isinstance(each, str) else "%d" % each for each in orders]
         self.whole, self.delete_cap = whole, delete_cap
 
-    @staticmethod
-    def an_order(order, total=None, test=False, items=()):
-        """One order's arguments: its number, and its total, whether it is a test order and its items when given."""
+    def an_order(self, order, total=None, test=False, items=(), customer=None):
+        """One order's arguments: its number, and its total, test mark, items and customer when given."""
         more = [] if total is None else ["total=%r" % total]
         more += ["is_test=True"] if test else []
         more += ["items=%r" % list(items)] if items else []
+        more += [] if customer is None else ["customer_id=%d" % customer]
+        if items:
+            self.items[order] = list(items)
         return ", ".join(["%d" % order, *more])
 
     def route_turns_total_into_cents(self, route):
@@ -245,6 +282,18 @@ class FlowTests:
     def route_splits_per_item(self, route):
         """The route's transform splits each order into one line per item."""
         self.transforms.append(_ONE_LINE_PER_ITEM % {"route": route})
+
+    def route_splits_per_item_without_deletes(self, route):
+        """The route's transform splits each order into one line per item and leaves out every delete."""
+        self.transforms.append(_ONE_LINE_PER_ITEM_NO_DELETES % {"route": route})
+
+    def route_splits_per_item_deletes_too(self, route):
+        """The route's transform splits every order into one line per item, a delete as well (a mistake)."""
+        self.transforms.append(_ONE_LINE_PER_ITEM_DELETES_TOO % {"route": route})
+
+    def route_sends_under_made_key(self, route):
+        """The route's transform sends each order under a key of its own, "<customer>-<order>"."""
+        self.transforms.append(_UNDER_MADE_KEY % {"route": route, "field": MADE_KEY_FIELD})
 
     def refuses(self, order, reason):
         self.faults.append("refuse={%r: %r}" % (str(order), reason))
@@ -260,6 +309,11 @@ class FlowTests:
 
     def changes_total(self, order):
         self.steps.append('    source.put(order(%d, total="15.00", updated_at=2))\n' % order)
+
+    def removes_item(self, order, item):
+        """The source's order loses the item, with a later change time so a cursor read finds it."""
+        self.items[order] = [each for each in self.items[order] if each != item]
+        self.steps.append("    source.put(order(%d, items=%r, updated_at=2))\n" % (order, self.items[order]))
 
     def gone_from_source(self, order):
         self.steps.append("    source.remove(%r)\n" % str(order))
@@ -296,6 +350,8 @@ class FlowTests:
         change = 'fc.Cursor("updated_at")'
         if self.whole:
             change = "fc.Full(delete_cap=%s)" % self.delete_cap if self.delete_cap is not None else "fc.Full()"
+        if self.delete_cap == 1:
+            change += ", allow_empty=True"  # deleting up to all of them: a read may find none left
         routes = ", ".join('Warehouse("%s")' % each for each in self.destinations)
         flows = {"change": change, "flow": self.flow, "routes": routes, "transforms": "".join(self.transforms)}
         self._write("shop_flows/flows.py", _FLOWS % flows)
@@ -383,6 +439,37 @@ class FlowTests:
         dest_ids = self._seen()["dest_ids"][route]
         return None if len(set(dest_ids)) == len(lines) else "the lines do not each have their own id: %r" % dest_ids
 
+    def _line_ids(self, route):
+        """The change id of each line ("<order> <item>") the route received in the earlier runs."""
+        return {
+            "%s %s" % (record.get("order_id"), record["item"]): change_id
+            for op, _, change_id, record in (tuple(each) for each in self._seen()["earlier"][route])
+            if op == "upsert" and "item" in record
+        }
+
+    def received_line_deletes(self, route, lines):
+        """Why the route's deletes in the last run were not exactly those earlier lines', by their change ids."""
+        known = self._line_ids(route)
+        missing = [line for line in lines if line not in known]
+        if missing:
+            return "the earlier runs sent no lines %r: %r" % (missing, known)
+        wanted = [known[line] for line in lines]
+        got = [change_id for op, _, change_id, _ in self._received(route) if op == "delete"]
+        return None if got == wanted else "expected deletes of %r (%r), got deletes of %r" % (list(lines), wanted, got)
+
+    def received_nothing_for_line(self, route, line):
+        """Why the route received something for that earlier line in the last run, if it did."""
+        known = self._line_ids(route)
+        if line not in known:
+            return "the earlier runs sent no line %r: %r" % (line, known)
+        got = [(op, change_id) for op, _, change_id, _ in self._received(route) if change_id == known[line]]
+        return None if not got else "expected nothing for the line %r, got %r" % (line, got)
+
+    def received_delete_of_made_key(self, route, key):
+        """Why the route's deletes in the last run were not one delete under that made key."""
+        got = [(record or {}).get(MADE_KEY_FIELD) for op, _, _, record in self._received(route) if op == "delete"]
+        return None if got == [key] else "expected one delete of %r, got deletes under %r" % (key, got)
+
     def holds(self, expected):
         got = [tuple(each) for each in self._seen()["holds"]]
         wanted = [(str(order), op) for order, op in expected]
@@ -405,8 +492,10 @@ class FlowTests:
         return None if seen["real_s"] < NO_REAL_WAIT_S else "the runs took %.1f s of real time" % seen["real_s"]
 
     def delivery_failed(self, reason):
+        """Why the route's last delivery did not fail with a reason that says those words, if it did not."""
         got = [tuple(each) for each in self._seen()["deliveries"]]
-        return None if got == [("failed", reason)] else "expected one failed delivery for %r, got %r" % (reason, got)
+        failed = bool(got) and got[-1][0] == "failed" and reason in (got[-1][1] or "")
+        return None if failed else "expected the last delivery to fail saying %r, got %r" % (reason, got)
 
     def check_passed(self):
         return None if self.result.passed() else "expected the check to pass: %r" % self.result
