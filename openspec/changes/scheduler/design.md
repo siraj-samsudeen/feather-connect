@@ -1,7 +1,7 @@
 ## Context
 
 The contract is #42 (D-03), points 1 and 5 with its three review rounds, and #44's agreed design
-with the owner's answers of 8-Dec-2026 (question 1: no connection hours, now #96; question 2:
+with the owner's answers of 8-Dec-2026 (question 1: no connection hours, now #96; question 2: intervals from one minute up,
 see Decision 3). Already built: runs keyed by flow and scheduled time, the overlap queue, a run's
 skipped state with its reason, `cancel_run(by_overlap=True)`, day runs and the sweeper's jobs
 (#43); workers that take a queued run from plan to deliveries (#45, #82); a flow's `on`,
@@ -29,7 +29,7 @@ flowchart LR
 switched-off flows decide each start and every start is recorded; one leader at a time, which a
 frozen old leader cannot contradict; the sweeper runs; shaped so #94 adds per-slice schedules.
 
-**Non-Goals:** connection hours (#96); polls inside a day's run (question 2); readiness firings
+**Non-Goals:** connection hours (#96); polls inside a day's run (question 2: #98); readiness firings
 (#37); starting a run by hand from the dashboard (#87); budgets (#46); fault tests (#47).
 
 ## Decisions
@@ -62,7 +62,7 @@ bookkeeping. It is written only by the leader loop, through plain SQL beside the
 with no audit record (the engine's own move, ADR 0030). ADR 0035 records this exception to
 conventions 11 and 14.
 
-### 3. Schedules: cron fields, or an interval of five minutes or more
+### 3. Schedules: cron fields, or an interval of a minute or more
 
 `fcon_server.engine.schedules` turns a schedule in force and a time zone into start times:
 `starts_between(schedule, zone, after, until)` yields each start in `(after, until]`, oldest first.
@@ -73,13 +73,12 @@ conventions 11 and 14.
   at the first valid instant after the gap; a time that happens twice runs once, at its first
   occurrence (`fold=0`). Written here (about 80 lines) rather than a dependency: the rules are
   small and #42's daylight-saving rules are ours to pin.
-- **Interval** `every <n><s|m|h|d>`, at least 5 minutes, counted from midnight UTC on 1 January
+- **Interval** `every <n><s|m|h|d>`, at least 1 minute, counted from midnight UTC on 1 January
   1970: `every 15m` starts at :00, :15, :30, :45; `every 1d` at midnight UTC. A time zone doesn't
   move an interval.
-- `known_settings.Schedule` accepts both shapes and refuses an interval under 5 minutes, saying
-  intervals under five minutes come later (question 2, answer A); the SDK checks a flow's
-  `schedule` the same way when the package is checked. Polls in a day's run are left to their own
-  issue.
+- `known_settings.Schedule` accepts both shapes and refuses an interval under a minute, saying
+  intervals under a minute come later (question 2, answer A, with the owner's floor of one minute); the SDK checks a flow's
+  `schedule` the same way when the package is checked. Polls in a day's run are #98.
 
 ### 4. A schedule entry, so #94 adds slices without rework
 
@@ -146,7 +145,7 @@ flow, scheduled time, state, reason); an entry skipped for a bad schedule. Never
 - Clocks: a start is decided by the leader's clock; leaders on servers whose clocks differ by
   seconds could see "late" differently at a handover. Accepted: the run key still makes one run.
 - A very long downtime with `catch-up: latest` writes one skipped row per missed start (a week of a
-  start every 5 minutes is 2,016 rows). Accepted for M1.
+  start every minute is 10,080 rows). Accepted for M1.
 
 ## Migration Plan
 

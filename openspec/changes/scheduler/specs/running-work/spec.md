@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: A flow runs on its schedule
-The system SHALL start a run of each flow that is switched on, at each time its schedule gives in its time zone, with no person starting it. A schedule is five cron fields, or a fixed interval of five minutes or more. A local time that doesn't exist (the clocks go forward) runs at the next valid time; a local time that happens twice (the clocks go back) runs once. Each start makes one run, whatever happens to the servers.
+The system SHALL start a run of each flow that is switched on, at each time its schedule gives in its time zone, with no person starting it. A schedule is five cron fields, or a fixed interval of a minute or more. A local time that doesn't exist (the clocks go forward) runs at the next valid time; a local time that happens twice (the clocks go back) runs once. Each start makes one run, whatever happens to the servers.
 
 #### Scenario: A flow on a schedule runs by itself
 

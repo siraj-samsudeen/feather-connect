@@ -19,7 +19,7 @@ end lifts by itself (R5.5, R5.12, R6.4); with several servers exactly one schedu
   nothing (#42 point 5, round 3). If the leader dies, its connection drops and another server
   takes over within seconds. `fcon workers` says which server leads and since when.
 - **Schedules.** A flow's `schedule` in force is five cron fields, or a fixed interval of five
-  minutes or more (`every 15m`, `every 2h`), read in the flow's `time-zone`. A local time that
+  minutes or more (`every 1m`, `every 2h`), read in the flow's `time-zone`. A local time that
   doesn't exist runs at the next valid time; one that happens twice runs once.
 - **One run per start.** Each start inserts a run keyed by flow and scheduled time (the key #43
   built), with its plan task, so a start is never made twice, even during a handover. A start is
@@ -37,7 +37,7 @@ end lifts by itself (R5.5, R5.12, R6.4); with several servers exactly one schedu
   doesn't know is skipped with a log line, and the other flows go on (#43's note on #44).
 
 Not in this change (the owner's answers on #44, 8-Dec-2026): connection hours (#96); polls more
-often than every five minutes inside a day's run (question 2). Readiness firings are #37; a run
+often than every minute inside a day's run (question 2: #98). Readiness firings are #37; a run
 started by hand from the dashboard is #87. Per-slice schedules are #94: the timetable is computed
 per *schedule entry* (a flow today), so #94 adds a slice to the entry and to the run's key.
 

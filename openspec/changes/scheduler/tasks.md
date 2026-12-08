@@ -15,7 +15,7 @@
 
 ## 3. What no scenario drives: each arrives with the inner test that needs it
 
-- [ ] 3.1 `engine.schedules` (decision 3): cron fields, lists, ranges, steps, day-of-month or day-of-week; intervals from the epoch; a time skipped by daylight saving runs after the gap, a repeated one once; `Schedule` setting and the SDK's check refuse other shapes and intervals under 5 minutes
+- [ ] 3.1 `engine.schedules` (decision 3): cron fields, lists, ranges, steps, day-of-month or day-of-week; intervals from the epoch; a time skipped by daylight saving runs after the gap, a repeated one once; `Schedule` setting and the SDK's check refuse other shapes and intervals under a minute
 - [ ] 3.2 The migration and the leader row (decision 2, ADR 0035); `scheduled_flows` across tenants (decision 4), the code's settings under the operator's
 - [ ] 3.3 The tick's decisions (decisions 5 and 6): each row of the table; where a timetable resumes; a start already made left alone; `each` queued behind one another; a hand-started run never cancelled
 - [ ] 3.4 The leader (decision 1): the lock and the term; a stale term writes nothing; a handover between two loops; the lock connection lost
