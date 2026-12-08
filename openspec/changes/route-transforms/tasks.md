@@ -6,9 +6,9 @@
 
 ### Shaping per route (in-memory engine)
 
-- [ ] 2.1 route-transforms "The CRM gets the order's total in cents": `@route.transform` run by the in-memory engine; other routes unchanged — red → green → commit
-- [ ] 2.2 route-transforms "The CRM does not get a test order": `Skip` from a route transform — red → green → commit
-- [ ] 2.3 route-transforms "The ledger gets one line per item": a list of changes, change ids `key#n`, each with its own outcome and destination id — red → green → commit
+- [x] 2.1 route-transforms "The CRM gets the order's total in cents": `@route.transform` run by the in-memory engine; other routes unchanged — red → green → commit
+- [x] 2.2 route-transforms "The CRM does not get a test order": `Skip` from a route transform — red → green → commit
+- [x] 2.3 route-transforms "The ledger gets one line per item": a list of changes, change ids `key#n`, each with its own outcome and destination id — red → green → commit
 - [ ] 2.4 route-transforms "A removed item's line is deleted": `piece_deletes(stored, current)` after the transform (decision 2) — red → green → commit
 - [ ] 2.5 route-transforms "The CRM deletes by its own customer key": a delete reaches the transform with its last stored content — red → green → commit
 - [ ] 2.6 route-transforms "Deleting an order deletes all its lines": a mapped delete expanded to every stored piece — red → green → commit

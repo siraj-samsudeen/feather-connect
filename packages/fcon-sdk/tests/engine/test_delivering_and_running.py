@@ -12,6 +12,7 @@ import pytest
 
 import fcon_sdk as fc
 from fcon_sdk.connectors import Deletes
+from fcon_sdk.declarations import Transform
 from fcon_sdk.engine import ControlledClock, EngineSettings, MemoryEngine, RetryPolicy, RunResult
 from fcon_sdk.testing import Faults, MemoryDestination, MemorySource
 
@@ -207,7 +208,7 @@ def test_a_destinations_settings_error_stops_the_run_before_anything_is_read() -
 # -- route transforms (spec route-transforms) ------------------------------------------------------
 
 
-def _routes_with(transform: fc.declarations.Transform) -> fc.Flow:
+def _routes_with(transform: Transform) -> fc.Flow:
     flow = _flow(_source(), MemoryDestination("dw"), MemoryDestination("crm"))
     flow.route("crm").transform(transform)
     return flow

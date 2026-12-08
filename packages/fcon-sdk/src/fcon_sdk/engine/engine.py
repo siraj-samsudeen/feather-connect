@@ -138,7 +138,9 @@ class MemoryEngine:
         add_deliveries(self.store, route_id, route, sealed.versions, self.settings.block_size)
         report = RouteReport()
         destination, ctx = writer
-        deliver_route(Sending(self.store, route_id, destination, ctx, self.clock, self.settings.retry, report))
+        deliver_route(
+            Sending(self.store, route_id, route.transforms, destination, ctx, self.clock, self.settings.retry, report)
+        )
         return report
 
     def _views(self, route_id: RouteId) -> list[DeliveryView]:

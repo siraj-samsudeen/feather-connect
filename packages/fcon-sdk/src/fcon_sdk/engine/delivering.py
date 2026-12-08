@@ -3,15 +3,16 @@
 Each new version gets a delivery per route. A route's deliveries go strictly in order within a
 slice: one waits while an earlier one of its slice is not done (`fcon_sdk.core.order.may_start`).
 A delivery sends its version's sealed blocks one to one (a `replace_slice` route gets the slice's
-complete records instead, pinned when the delivery is made), each change with the idempotency
-key of its delivery, block and `change_id` (`fcon_sdk.core.keys`). `maybe_sent`, the `find()`
+complete records instead, pinned when the delivery is made); each upsert goes through the route's
+transforms (`fcon_sdk.core.route_pieces`), and each piece gets the idempotency key of its
+delivery, block and `change_id` (`fcon_sdk.core.keys`). `maybe_sent`, the `find()`
 calls and a missing outcome follow `fcon_sdk.core.sending`. `Retry` and other errors are passing:
 the engine waits on its clock and tries again, up to the policy's tries; `Fail` and a programming
 error fail the delivery at once; a crash (`Killed`) spends no try, and three fail the delivery.
 """
 
 import traceback
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 
@@ -20,8 +21,9 @@ from fcon_sdk.connectors import Context, Destination
 from fcon_sdk.core.keys import block_key, change_id, idem_key
 from fcon_sdk.core.order import may_start
 from fcon_sdk.core.pieces import piece_deletes
+from fcon_sdk.core.route_pieces import route_pieces
 from fcon_sdk.core.sending import find_before_write, is_maybe_sent, outcomes_or_retry
-from fcon_sdk.declarations import Route
+from fcon_sdk.declarations import Route, Transform
 from fcon_sdk.engine.clock import ControlledClock
 from fcon_sdk.engine.context import Killed
 from fcon_sdk.engine.results import LedgerEntry, SetAside
@@ -60,10 +62,11 @@ class RouteReport:
 
 @dataclass(frozen=True)
 class Sending:
-    """Everything one route's sending needs in one run: the store, the route, its destination and `ctx`, the clock."""
+    """Everything one route's sending needs in one run: the store, the route, its transforms, destination and `ctx`, the clock."""
 
     store: Store
     route_id: RouteId
+    transforms: Sequence[Transform]
     destination: Destination
     ctx: Context
     clock: ControlledClock
@@ -103,8 +106,9 @@ def _changes(
 ) -> tuple[list[Change], list[Entry]]:
     """The block's changes with their keys and the destination ids known; and the deletes the destination skips.
 
-    A delete becomes one delete per stored piece of its key (`fcon_sdk.core.pieces`); a key the
-    route never received has none.
+    An upsert goes through the route's transforms (`fcon_sdk.core.route_pieces`), which may
+    change it, leave it out or split it into pieces. A delete becomes one delete per stored piece
+    of its key (`fcon_sdk.core.pieces`); a key the route never received has none.
     """
     changes: list[Change] = []
     skipped: list[Entry] = []
@@ -112,7 +116,8 @@ def _changes(
         pieces = dict(sending.store.pieces(sending.route_id, entry.key))
         if entry.op == "upsert":
             piece = change_id(entry.key)
-            changes.append(Change(piece, "upsert", entry.key, entry.record, idem_key(key, piece), pieces, maybe_sent))
+            source = Change(piece, "upsert", entry.key, entry.record, idem_key(key, piece), pieces, maybe_sent)
+            changes += route_pieces(source, sending.transforms, sending.ctx, key)
         elif sending.destination.deletes == "skip":
             skipped.append(entry)
         else:
