@@ -36,8 +36,11 @@ def _pieces_of(result: object, change: Change) -> list[Change]:
     raise TypeError(f"{change.key}: a route transform returned {result!r}, not a change, a list of changes or Skip")
 
 
-def _transformed(change: Change, transforms: Sequence[Transform], ctx: Context) -> list[Change]:
-    """The pieces the route's transforms make of `change`, each transform run on every piece the one before made."""
+def transformed_pieces(change: Change, transforms: Sequence[Transform], ctx: Context) -> list[Change]:
+    """The pieces the route's transforms make of `change`, each transform run on every piece the one before made, not yet numbered.
+
+    Raises `TypeError` when a transform splits a delete or returns something else.
+    """
     pieces = [change]
     for transform in transforms:
         pieces = [made for piece in pieces for made in _pieces_of(transform(piece, ctx), piece)]
@@ -49,16 +52,14 @@ def _piece_delete(change: Change, piece: str, block: str) -> Change:
     return replace(change, change_id=piece, op="delete", record=None, idem_key=idem_key(block, piece))
 
 
-def route_pieces(change: Change, transforms: Sequence[Transform], ctx: Context, block: str) -> list[Change]:
-    """The pieces the route sends for one source change of the block whose idempotency key is `block`.
+def numbered_pieces(change: Change, pieces: Sequence[Change], block: str) -> list[Change]:
+    """What the route sends for `change` once its transforms made `pieces`, in the block whose idempotency key is `block`.
 
     `change.dest_ids` holds the key's stored pieces. An upsert's piece n gets the `change_id` of
     the source key and n, and its idempotency key from `block`; each stored piece it no longer
-    makes follows as a delete. A delete the transforms keep becomes one delete per stored piece,
-    each with the transformed record. Raises `TypeError`, a programming error that fails the
-    delivery, when a transform splits a delete or returns something else.
+    makes follows as a delete. A delete the transforms kept (its first piece) becomes one delete
+    per stored piece, each with the transformed record.
     """
-    pieces = _transformed(change, transforms, ctx)
     if change.op == "delete":
         if not pieces:  # the transform skipped the delete: no stored piece gets one
             return []
@@ -72,3 +73,13 @@ def route_pieces(change: Change, transforms: Sequence[Transform], ctx: Context, 
         replace(piece, change_id=at, idem_key=idem_key(block, at)) for piece, at in zip(pieces, numbered, strict=True)
     ]
     return made + [_piece_delete(change, piece, block) for piece in piece_deletes(change.dest_ids, numbered)]
+
+
+def route_pieces(change: Change, transforms: Sequence[Transform], ctx: Context, block: str) -> list[Change]:
+    """The pieces the route sends for one source change of the block whose idempotency key is `block`.
+
+    Runs the route's transforms (`transformed_pieces`), then numbers what they made and adds
+    the deletes (`numbered_pieces`). Raises `TypeError`, a programming error that fails the
+    delivery, when a transform splits a delete or returns something else.
+    """
+    return numbered_pieces(change, transformed_pieces(change, transforms, ctx), block)
