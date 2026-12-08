@@ -22,5 +22,5 @@
 - [x] 3.5 The loop (decision 7): ticks, the sweeper every 30 s, a bad time zone or schedule skipped and logged, other errors logged and the loop going on; `fcon server` starts it, `build_app` doesn't by default
 - [x] 3.6 `fcon workers` and `--json`: the server scheduling and since when; `fcon runs` shows a skipped run's reason
 - [x] 3.7 Logs (decision 8), tested: the term, each start made or skipped, never a token
-- [ ] 3.8 Docs: `docs/architecture.md`, `docs/runbook.md`, `docs/requirements.md` § 7 rows of #44 (convention 18)
+- [x] 3.8 Docs: `docs/architecture.md`, `docs/runbook.md`, `docs/requirements.md` § 7 rows of #44 (convention 18)
 - [ ] 3.9 `openspec validate scheduler --type change --strict` before archive
