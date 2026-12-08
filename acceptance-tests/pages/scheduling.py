@@ -116,8 +116,13 @@ class Scheduling:
         self._set(flow, PAUSE_END, end.isoformat(timespec="seconds"))
 
     def last_started_hours_ago(self, flow, hours):
-        """A start of the flow on its schedule at the top of the hour `hours` back, recorded skipped."""
+        """A start of the flow on its schedule at the top of the hour `hours` back, recorded skipped.
+
+        In the first two minutes of an hour, the hour's own start would still be on time, not
+        missed, so the scenario would count one missed start too few: it waits until they pass.
+        """
         self._recorded(flow)
+        _past_the_hours_first_minutes()
         asked = {"package": package_of(flow), "flow": flow + FLOW_SUFFIX, "hours_ago": hours, "reason": EARLIER_SKIP}
         seeded = self.workers.engine_work("past-start", asked)
         self.world.screen.note("%s last started on its schedule at %s (recorded skipped, %r)"
@@ -290,3 +295,10 @@ class Scheduling:
 
     def names_second(self, within_s):
         return self._names([self.second], within_s)
+
+
+def _past_the_hours_first_minutes():
+    """Waits, at most two minutes, until the hour is more than two minutes old (UTC)."""
+    now = datetime.now(UTC)
+    if now.minute < 2:
+        time.sleep(120 - now.minute * 60 - now.second)
