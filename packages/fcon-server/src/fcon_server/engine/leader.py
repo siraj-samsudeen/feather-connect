@@ -28,7 +28,7 @@ APPLICATION_NAME = "fcon-scheduler"
 SCHEDULER = "system:scheduler"  # who the leader row's changes are by
 CONNECT_TIMEOUT_S = 5  # well inside a tick, so a database out of reach never holds the loop up for long
 
-_TRY_LOCK = "SELECT pg_try_advisory_lock(44, 0)"
+_TRY_LOCK = "SELECT pg_try_advisory_lock(%(lock_class)s, 0)"
 
 _RAISE_TERM = """
     UPDATE fcon.scheduler_leader
@@ -47,7 +47,7 @@ _SCHEDULING = """
     SELECT server, since, term FROM fcon.scheduler_leader
     WHERE id = 1 AND term > 0 AND EXISTS (
         SELECT FROM pg_locks
-        WHERE locktype = 'advisory' AND classid = 44 AND objid = 0 AND objsubid = 2 AND granted
+        WHERE locktype = 'advisory' AND classid = %(lock_class)s::oid AND objid = 0 AND objsubid = 2 AND granted
             AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
     )
 """
@@ -86,7 +86,7 @@ def check_term(tx: Transaction, term: int) -> None:
 
 def scheduling(tx: Transaction) -> Scheduling | None:
     """The server scheduling now, or None when no server holds the leader lock."""
-    return tx.fetch_one(Scheduling, _SCHEDULING)
+    return tx.fetch_one(Scheduling, _SCHEDULING, {"lock_class": LEADER_LOCK_CLASS})
 
 
 class Leadership:
@@ -137,7 +137,7 @@ class Leadership:
     def _take_over(self) -> int | None:
         """Takes the lock if it is free, then raises the term and names this server; gives the term, or None."""
         session = self._session()
-        locked = session.execute(_TRY_LOCK).fetchone()
+        locked = session.execute(_TRY_LOCK, {"lock_class": LEADER_LOCK_CLASS}).fetchone()
         if locked is None or not locked[0]:
             return None
         params = {"server": self._server, "now": self._clock.now(), "by": SCHEDULER}

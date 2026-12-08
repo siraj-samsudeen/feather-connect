@@ -203,7 +203,9 @@ class Transaction:
         """
         query = STATEMENTS.get(statement)
         if query is None:
-            raise UnscopedQueryError(f"only the engine's claim and the sweeper's scans run across tenants: {statement}")
+            raise UnscopedQueryError(
+                f"only the engine's claim and the sweeper's and scheduler's scans run across tenants: {statement}"
+            )
         cursor = self._connection.cursor(row_factory=class_row(row))
         self._run(cursor, query, {**(params or {})})
         return cursor.fetchall()
