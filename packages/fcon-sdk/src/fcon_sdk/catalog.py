@@ -108,6 +108,7 @@ def _route(full: Callable[[str], str], flow: Flow, route: Route) -> Item:
         else {"dataset": full(parent.dataset.name), "route": full(parent.route), "link_field": parent.link_field},
         "priority": route.priority,
         "transforms": [_qualified(each) for each in route.transforms],
+        "table_transforms": [_qualified(each) for each in route.table_transforms],
     }
 
 

@@ -1,8 +1,8 @@
 """The core's table transform rule: a block's upserts shaped at once as an Arrow table (`fcon_sdk.core.table_transforms`; spec route-transforms)."""
 
-# pyarrow ships no type information, so pyright cannot follow its calls.
+# pyarrow ships no type information, and makes its compute functions at import, so pyright cannot follow its calls.
 # pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
-# pyright: reportUnknownArgumentType=false
+# pyright: reportUnknownArgumentType=false, reportAttributeAccessIssue=false
 
 from decimal import Decimal
 from typing import Any
@@ -44,6 +44,18 @@ def twice(table: Any, ctx: fc.Context) -> Any:
     return pa.concat_tables([table, table])
 
 
+def without_key(table: Any, ctx: fc.Context) -> Any:
+    return table.drop([KEY])
+
+
+def nothing(table: Any, ctx: fc.Context) -> object:
+    return None
+
+
+def oops(table: Any, ctx: fc.Context) -> object:
+    return "oops"
+
+
 def test_each_upsert_gets_the_row_of_its_key(ctx: fc.Context):
     made = table_transformed(made_of(order("1001", "12.50"), order("1002", "7.20")), [whole_totals], ctx, KEY)
     assert records(made) == [("1001", [{KEY: 1001, "total": 13}]), ("1002", [{KEY: 1002, "total": 7}])]
@@ -68,12 +80,12 @@ def test_a_delete_passes_through_untouched(ctx: fc.Context):
 
 def test_a_block_without_upserts_is_not_given_to_the_table_transform(ctx: fc.Context):
     deleted = made_of(order("1002", "7.20", op="delete"))
-    assert table_transformed(deleted, [twice, lambda table, ctx: None], ctx, KEY) == deleted
+    assert table_transformed(deleted, [twice, nothing], ctx, KEY) == deleted
 
 
 def test_a_table_without_the_key_column_is_refused(ctx: fc.Context):
     with pytest.raises(TypeError, match="a table transform returned a table without order_id, the dataset's key"):
-        table_transformed(made_of(order("1001", "12.50")), [lambda table, ctx: table.drop([KEY])], ctx, KEY)
+        table_transformed(made_of(order("1001", "12.50")), [without_key], ctx, KEY)
 
 
 def test_a_key_the_block_did_not_have_is_refused(ctx: fc.Context):
@@ -86,4 +98,4 @@ def test_a_key_the_block_did_not_have_is_refused(ctx: fc.Context):
 
 def test_a_value_that_is_not_a_table_is_refused(ctx: fc.Context):
     with pytest.raises(TypeError, match="a table transform returned 'oops', not an Arrow table"):
-        table_transformed(made_of(order("1001", "12.50")), [lambda table, ctx: "oops"], ctx, KEY)
+        table_transformed(made_of(order("1001", "12.50")), [oops], ctx, KEY)

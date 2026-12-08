@@ -3,8 +3,8 @@
 Declarations are plain data, checked when they are made, so a mistake stops the import with
 what is wrong and how to fix it (R1.10); making one connects nowhere and reads no secret.
 Behaviour beyond the defaults is a function the developer attaches: `@dataset.transform`
-(change -> change or `Skip`) and `@route.transform` (change -> change, a list of changes, or
-`Skip`). They are kept in order here; the in-memory engine (#51) and the host run them.
+(change -> change or `Skip`), `@route.transform` (change -> change, a list of changes, or
+`Skip`) and `@route.transform_table` (a block's upserts as an Arrow table -> a table). They are kept in order here; the in-memory engine (#51) and the host run them.
 Names are the local half of a catalog name (`shop-flows.orders`): a letter, then up to 63 of
 a-z, 0-9, `-` and `_`.
 """
@@ -247,6 +247,7 @@ class Route:
     dedupe_key: str | None = None
     renamed_from: str | None = None
     transforms: list[Transform] = field(default_factory=list[Transform], init=False)
+    table_transforms: list[Transform] = field(default_factory=list[Transform], init=False)
 
     def __post_init__(self) -> None:
         _check_destination("route", self.destination)
@@ -274,6 +275,15 @@ class Route:
     def transform(self, function: Transform) -> Transform:
         """Attaches a route transform: `fn(change, ctx)` returns a change, a list of changes (not for a delete), or `Skip`."""
         self.transforms.append(function)
+        return function
+
+    def transform_table(self, function: Transform) -> Transform:
+        """Attaches a route table transform: `fn(table, ctx)` gets a block's upserts as an Arrow table and returns one.
+
+        It runs after the route's record transforms; the n-th row of a key is that key's piece n,
+        and deletes never reach it (`fcon_sdk.core.table_transforms`).
+        """
+        self.table_transforms.append(function)
         return function
 
 
