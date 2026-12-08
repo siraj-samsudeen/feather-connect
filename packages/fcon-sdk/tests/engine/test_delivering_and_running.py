@@ -243,3 +243,52 @@ def test_each_piece_of_a_split_gets_its_own_outcome_and_destination_id() -> None
     ledger = [(each.change_id, each.status, each.dest_id) for each in result.ledger("crm")]
     assert ledger == [(f"{key}#{n}", "applied", f"{key}#{n}") for key in ("1001", "1002") for n in (0, 1)]
     assert engine.store.pieces(("orders-sync", "crm"), "1001") == {"1001#0": "1001#0", "1001#1": "1001#1"}
+
+
+def _crm_key(change: fc.Change, ctx: fc.Context) -> fc.Change:
+    record = change.record or {}
+    return replace(change, record={**record, "crm_key": f"{record['shop']}-{record['order_id']}"})
+
+
+def _no_deletes(change: fc.Change, ctx: fc.Context) -> object:
+    return fc.Skip if change.op == "delete" else change
+
+
+def _split_deletes_too(change: fc.Change, ctx: fc.Context) -> list[fc.Change]:
+    return [change, change]
+
+
+def _run_then_delete_1001(transform: Transform) -> RunResult:
+    """Runs a flow whose "crm" route has the transform, then deletes order 1001 at the source and runs it again."""
+    source = _source()
+    flow = _routes_with(transform)
+    engine = MemoryEngine(ControlledClock())
+    engine.run(flow, sources={"orders": source})
+    source.delete("1001")
+    return engine.run(flow, sources={"orders": source})
+
+
+def test_a_piece_the_record_no_longer_makes_is_deleted() -> None:
+    source = _source()
+    engine = MemoryEngine(ControlledClock())
+    engine.run(_routes_with(_two_lines), sources={"orders": source})
+    source.put(_order(1001, updated_at=2))
+    result = engine.run(_routes_with(_in_cents), sources={"orders": source})
+    assert [(each.op, each.change_id) for each in result.received("crm")] == [
+        ("upsert", "1001#0"),
+        ("delete", "1001#1"),
+    ]
+
+
+def test_a_delete_reaches_a_routes_transform_with_the_keys_last_content() -> None:
+    result = _run_then_delete_1001(_crm_key)
+    assert [(each.op, (each.record or {}).get("crm_key")) for each in result.received("crm")] == [("delete", "1-1001")]
+
+
+def test_a_delete_a_routes_transform_skips_is_not_sent() -> None:
+    assert _sent(_run_then_delete_1001(_no_deletes), "crm") == []
+
+
+def test_a_routes_transform_that_splits_a_delete_fails_the_delivery() -> None:
+    result = _run_then_delete_1001(_split_deletes_too)
+    assert "a delete cannot be split" in (result.deliveries("crm")[-1].reason or "")
