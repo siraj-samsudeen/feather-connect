@@ -6,19 +6,31 @@ then numbered, so each has the `change_id` of its source key and index and its o
 idempotency key. After an upsert, each stored piece the record no longer makes gets a delete,
 which bypasses the transforms. A delete arrives with the key's last stored content: `Skip`
 skips every stored piece, a change becomes one delete per stored piece, and a list fails, since
-a delete cannot be split. The in-memory engine and the package host both call `route_pieces`
-(design decisions 1 and 2), so the two cannot drift. Never sends anything itself.
+a delete cannot be split. A route's table transforms run between the record transforms and the
+numbering, on the whole block (`block_pieces`, `core.table_transforms`). The in-memory engine and
+the package host both call these (design decisions 1 to 3), so the two cannot drift. Never sends
+anything itself.
 """
 
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from fcon_sdk.changes import Change
 from fcon_sdk.connectors import Context
 from fcon_sdk.core.keys import change_id, idem_key
 from fcon_sdk.core.pieces import piece_deletes
+from fcon_sdk.core.table_transforms import table_transformed
 from fcon_sdk.declarations import Transform
 from fcon_sdk.values import Skip
+
+
+@dataclass(frozen=True)
+class RouteShaping:
+    """How a route shapes what it sends: its record transforms, its table transforms, and the dataset's key field."""
+
+    transforms: Sequence[Transform]
+    table_transforms: Sequence[Transform]
+    key_field: str
 
 
 def _pieces_of(result: object, change: Change) -> list[Change]:
@@ -83,3 +95,16 @@ def route_pieces(change: Change, transforms: Sequence[Transform], ctx: Context, 
     delivery, when a transform splits a delete or returns something else.
     """
     return numbered_pieces(change, transformed_pieces(change, transforms, ctx), block)
+
+
+def block_pieces(changes: Sequence[Change], shaping: RouteShaping, ctx: Context, block: str) -> list[Change]:
+    """The pieces the route sends for a block's source changes, in their order, the block's idempotency key being `block`.
+
+    Each change goes through the record transforms, then the block's upserts through the table
+    transforms at once, then each change's pieces are numbered with their deletes
+    (`numbered_pieces`). Raises `TypeError`, a programming error that fails the delivery, for
+    what either kind of transform must not return.
+    """
+    made = [(change, transformed_pieces(change, shaping.transforms, ctx)) for change in changes]
+    made = table_transformed(made, shaping.table_transforms, ctx, shaping.key_field)
+    return [piece for change, pieces in made for piece in numbered_pieces(change, pieces, block)]

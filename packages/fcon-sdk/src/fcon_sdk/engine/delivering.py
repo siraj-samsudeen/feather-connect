@@ -4,7 +4,7 @@ Each new version gets a delivery per route. A route's deliveries go strictly in 
 slice: one waits while an earlier one of its slice is not done (`fcon_sdk.core.order.may_start`).
 A delivery sends its version's sealed blocks one to one (a `replace_slice` route gets the slice's
 complete records instead, pinned when the delivery is made); each upsert and delete goes through
-the route's transforms with its key's stored pieces (`fcon_sdk.core.route_pieces`), and each piece
+the route's record and table transforms with its key's stored pieces (`fcon_sdk.core.route_pieces`), and each piece
 gets the idempotency key of its delivery, block and `change_id` (`fcon_sdk.core.keys`).
 `maybe_sent`, the `find()` calls and a missing outcome follow `fcon_sdk.core.sending`. `Retry` and other errors are passing:
 the engine waits on its clock and tries again, up to the policy's tries; `Fail` and a programming
@@ -12,7 +12,7 @@ error fail the delivery at once; a crash (`Killed`) spends no try, and three fai
 """
 
 import traceback
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 
@@ -20,9 +20,9 @@ from fcon_sdk.changes import Change, ChangeBlock, Fail, Outcome, Outcomes, Retry
 from fcon_sdk.connectors import Context, Destination
 from fcon_sdk.core.keys import block_key, change_id, idem_key
 from fcon_sdk.core.order import may_start
-from fcon_sdk.core.route_pieces import route_pieces
+from fcon_sdk.core.route_pieces import RouteShaping, block_pieces
 from fcon_sdk.core.sending import find_before_write, is_maybe_sent, outcomes_or_retry
-from fcon_sdk.declarations import Route, Transform
+from fcon_sdk.declarations import Route
 from fcon_sdk.engine.clock import ControlledClock
 from fcon_sdk.engine.context import Killed
 from fcon_sdk.engine.results import LedgerEntry, SetAside
@@ -61,11 +61,11 @@ class RouteReport:
 
 @dataclass(frozen=True)
 class Sending:
-    """Everything one route's sending needs in one run: the store, the route, its transforms, destination and `ctx`, the clock."""
+    """Everything one route's sending needs in one run: the store, the route, how it shapes, its destination and `ctx`, the clock."""
 
     store: Store
     route_id: RouteId
-    transforms: Sequence[Transform]
+    shaping: RouteShaping
     destination: Destination
     ctx: Context
     clock: ControlledClock
@@ -105,12 +105,12 @@ def _changes(
 ) -> tuple[list[Change], list[Entry]]:
     """The block's changes with their keys and the destination ids known; and the deletes the destination skips.
 
-    Each entry, with its key's stored pieces, goes through the route's transforms
-    (`fcon_sdk.core.route_pieces`), which may change it, leave it out or split an upsert into
-    pieces, and add the deletes of the pieces that went away. A delete reaches them with the key's
+    Each entry, with its key's stored pieces, goes through the route's record and table transforms
+    (`fcon_sdk.core.route_pieces.block_pieces`), which may change it, leave it out or split an
+    upsert into pieces, and add the deletes of the pieces that went away. A delete reaches them with the key's
     last stored content; a key the route never received has no pieces to delete.
     """
-    changes: list[Change] = []
+    sources: list[Change] = []
     skipped: list[Entry] = []
     for entry in entries:
         if entry.op == "delete" and sending.destination.deletes == "skip":
@@ -118,9 +118,8 @@ def _changes(
             continue
         pieces = dict(sending.store.pieces(sending.route_id, entry.key))
         piece = change_id(entry.key)
-        source = Change(piece, entry.op, entry.key, entry.record, idem_key(key, piece), pieces, maybe_sent)
-        changes += route_pieces(source, sending.transforms, sending.ctx, key)
-    return changes, skipped
+        sources.append(Change(piece, entry.op, entry.key, entry.record, idem_key(key, piece), pieces, maybe_sent))
+    return block_pieces(sources, sending.shaping, sending.ctx, key), skipped
 
 
 def _entry(sending: Sending, delivery: Delivery, block: ChangeBlock, change: Change) -> LedgerEntry:

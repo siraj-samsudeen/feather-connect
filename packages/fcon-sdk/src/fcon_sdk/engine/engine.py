@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from fcon_sdk.connectors import Destination, Source
+from fcon_sdk.core.route_pieces import RouteShaping
 from fcon_sdk.declarations import Flow, Route
 from fcon_sdk.engine.clock import ControlledClock
 from fcon_sdk.engine.context import RunContext, context_for
@@ -138,9 +139,8 @@ class MemoryEngine:
         add_deliveries(self.store, route_id, route, sealed.versions, self.settings.block_size)
         report = RouteReport()
         destination, ctx = writer
-        deliver_route(
-            Sending(self.store, route_id, route.transforms, destination, ctx, self.clock, self.settings.retry, report)
-        )
+        shaping = RouteShaping(route.transforms, route.table_transforms, flow.dataset.key_field)
+        deliver_route(Sending(self.store, route_id, shaping, destination, ctx, self.clock, self.settings.retry, report))
         return report
 
     def _views(self, route_id: RouteId) -> list[DeliveryView]:
