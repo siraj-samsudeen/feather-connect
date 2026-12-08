@@ -176,7 +176,7 @@ def _decide(tx: Transaction, entry: ScheduleEntry, start: _Start) -> None:
     if going and overlap == "skip":
         reason = "previous run still going"
     run_id = add_run(tx, NewRun(entry.flow_id, "schedule", scheduled_at=start.at, skip_reason=reason))
-    if run_id is None:  # pragma: no cover - only a leader before this one, between its last write and the handover
+    if run_id is None:  # the leader before this one made it, between its last write and the handover
         return
     named = f"tenant {entry.tenant_id}: flow {entry.flow_id}: start at {start.at.isoformat()}"
     if reason is not None:

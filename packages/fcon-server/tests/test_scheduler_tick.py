@@ -6,6 +6,8 @@ look back are by the application's clock.
 """
 
 import logging
+import threading
+import time
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -591,3 +593,40 @@ def test_a_store_error_on_one_flow_is_logged_and_the_others_go_on(
 
     assert f"tenant {tenant.tenant_id}: flow {locked}: not scheduled, tried again next tick" in caplog.text
     assert len(runs_of(database_url, other)) == 1
+
+
+def wait_until_the_tick_waits_to_add_its_run(database_url: str) -> None:
+    """Returns once another connection waits for a lock while adding a run; fails after 10 s."""
+    deadline = time.monotonic() + 10
+    with psycopg.connect(database_url, autocommit=True) as connection:
+        while time.monotonic() < deadline:
+            row = connection.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                """ AND wait_event_type = 'Lock' AND query LIKE 'INSERT INTO "fcon"."run"%'"""
+            ).fetchone()
+            if row is not None and row[0] > 0:
+                return
+            time.sleep(0.01)
+    pytest.fail("the tick never waited to add its run")
+
+
+def test_a_start_the_leader_before_made_meanwhile_is_left_alone(
+    store: Store,
+    timed_store: Store,
+    scheduler: Context,
+    tenant: Context,
+    term: int,
+    scheduled_flow: ScheduledFlow,
+    database_url: str,
+):
+    """The leader before this one wrote the start just as this one, having read none, adds it: its run stays as it was."""
+    flow_id = scheduled_flow()
+    ticking = threading.Thread(target=tick, args=(timed_store, scheduler, term))
+
+    with store.transaction(tenant) as tx:
+        add_run(tx, NewRun(flow_id, "schedule", scheduled_at=at("12:00"), skip_reason="paused"))
+        ticking.start()
+        wait_until_the_tick_waits_to_add_its_run(database_url)
+    ticking.join(timeout=10)
+
+    assert runs_of(database_url, flow_id) == [Shown("12:00", "skipped", "paused", None)]
