@@ -85,6 +85,19 @@ def test_a_route_item_holds_its_destination_with_its_settings_schema(orders: fc.
     assert "renamed_from" not in route
 
 
+def whole_totals(table: object, ctx: fc.Context) -> object:
+    return table
+
+
+def test_a_route_item_names_its_table_transforms(orders: fc.Dataset, crm: fc.Destination):
+    flow = fc.Flow("orders-sync", orders, to=[crm])
+    flow.route("crm").transform_table(whole_totals)
+
+    route = item(catalog(flow), "routes", "shop-flows.crm")
+
+    assert route["table_transforms"] == [f"{__name__}.whole_totals"]
+
+
 class Remembering(fc.Destination):
     """A destination that remembers an idempotency key for a day."""
 
