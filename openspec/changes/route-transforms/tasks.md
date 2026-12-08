@@ -9,11 +9,11 @@
 - [x] 2.1 route-transforms "The CRM gets the order's total in cents": `@route.transform` run by the in-memory engine; other routes unchanged — red → green → commit
 - [x] 2.2 route-transforms "The CRM does not get a test order": `Skip` from a route transform — red → green → commit
 - [x] 2.3 route-transforms "The ledger gets one line per item": a list of changes, change ids `key#n`, each with its own outcome and destination id — red → green → commit
-- [ ] 2.4 route-transforms "A removed item's line is deleted": `piece_deletes(stored, current)` after the transform (decision 2) — red → green → commit
-- [ ] 2.5 route-transforms "The CRM deletes by its own customer key": a delete reaches the transform with its last stored content — red → green → commit
-- [ ] 2.6 route-transforms "Deleting an order deletes all its lines": a mapped delete expanded to every stored piece — red → green → commit
-- [ ] 2.7 route-transforms "A ledger that keeps history gets no delete": `Skip` on a delete skips every piece — red → green → commit
-- [ ] 2.8 route-transforms "Splitting a delete fails the delivery": a list for a delete is a programming error — red → green → commit
+- [x] 2.4 route-transforms "A removed item's line is deleted": `piece_deletes(stored, current)` after the transform (decision 2) — red → green → commit
+- [x] 2.5 route-transforms "The CRM deletes by its own customer key": a delete reaches the transform with its last stored content — red → green → commit
+- [x] 2.6 route-transforms "Deleting an order deletes all its lines": a mapped delete expanded to every stored piece — red → green → commit
+- [x] 2.7 route-transforms "A ledger that keeps history gets no delete": `Skip` on a delete skips every piece — red → green → commit
+- [x] 2.8 route-transforms "Splitting a delete fails the delivery": a list for a delete is a programming error — red → green → commit
 - [ ] 2.9 route-transforms "The warehouse gets every total rounded at once": `@route.transform_table`, upserts only, after record transforms (decision 3) — red → green → commit
 - [ ] 2.10 route-transforms "The CRM gets the customer's name": `RunContext.lookup`, pinned to the run's start (decision 5) — red → green → commit
 
