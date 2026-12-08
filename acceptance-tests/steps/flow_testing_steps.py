@@ -16,7 +16,12 @@ def _code(text):
     return text
 
 
-register_type(Code=_code)
+@parse.with_pattern(r"\d+(?:\.\d+)?")
+def _total(text):
+    return text  # kept as written: 12.50 is compared as the destination got it
+
+
+register_type(Code=_code, Total=_total)
 
 _SHARES = {"half": 0.5, "a fifth": 0.2}
 
@@ -38,6 +43,42 @@ def step_gives_orders(context, flow, first, second, destination):
        'each time and deleting up to {share} of them without approval, sent to the destination "{destination:Code}"')  # fmt: skip
 def step_gives_orders_read_whole(context, flow, first, second, share, destination):
     context.flow_tests.gives_orders(flow, [first, second], destination, whole=True, delete_cap=_SHARES[share])
+
+
+@given('the developer\'s test gives the flow "{flow:Code}" the order {order:d} with a total of {total:Total} from '
+       'memory, sent to the destinations "{first:Code}" and "{second:Code}"')  # fmt: skip
+def step_gives_order_with_total(context, flow, order, total, first, second):
+    pages = context.flow_tests
+    pages.gives_orders(flow, [pages.an_order(order, total=total)], [first, second])
+
+
+@given('the developer\'s test gives the flow "{flow:Code}" the order {order:d} with a total of {total:Total} and the '
+       'test order {test:d} from memory, sent to the destinations "{first:Code}" and "{second:Code}"')  # fmt: skip
+def step_gives_order_and_test_order(context, flow, order, total, test, first, second):
+    pages = context.flow_tests
+    pages.gives_orders(flow, [pages.an_order(order, total=total), pages.an_order(test, test=True)], [first, second])
+
+
+@given('the developer\'s test gives the flow "{flow:Code}" the order {order:d} with the items "{first:Code}" and '
+       '"{second:Code}" from memory, sent to the destination "{destination:Code}"')  # fmt: skip
+def step_gives_order_with_items(context, flow, order, first, second, destination):
+    pages = context.flow_tests
+    pages.gives_orders(flow, [pages.an_order(order, items=[first, second])], destination)
+
+
+@given('the route "{route:Code}" turns each order\'s total into cents')
+def step_route_to_cents(context, route):
+    context.flow_tests.route_turns_total_into_cents(route)
+
+
+@given('the route "{route:Code}" leaves out test orders')
+def step_route_leaves_out_test_orders(context, route):
+    context.flow_tests.route_leaves_out_test_orders(route)
+
+
+@given('the route "{route:Code}" splits each order into one line per item')
+def step_route_splits_per_item(context, route):
+    context.flow_tests.route_splits_per_item(route)
 
 
 @given("the test has run the flow once")
@@ -122,22 +163,32 @@ def step_kit_resumes(context):
 
 @then('"{destination:Code}" received orders {first:d} and {second:d}')
 def step_received_both(context, destination, first, second):
-    _ok(context.flow_tests.received([("upsert", first), ("upsert", second)]))
+    _ok(context.flow_tests.received(destination, [("upsert", first), ("upsert", second)]))
 
 
 @then('"{destination:Code}" received order {order:d} only')
 def step_received_only(context, destination, order):
-    _ok(context.flow_tests.received([("upsert", order)]))
+    _ok(context.flow_tests.received(destination, [("upsert", order)]))
+
+
+@then('"{destination:Code}" received order {order:d} with a total of {total:Total}')
+def step_received_total(context, destination, order, total):
+    _ok(context.flow_tests.received_total(destination, order, total))
+
+
+@then('"{destination:Code}" received the lines "{first:Code}" and "{second:Code}", each with its own id')
+def step_received_lines(context, destination, first, second):
+    _ok(context.flow_tests.received_lines(destination, [first, second]))
 
 
 @then('"{destination:Code}" received a delete of order {order:d}')
 def step_received_delete(context, destination, order):
-    _ok(context.flow_tests.received([("delete", order)]))
+    _ok(context.flow_tests.received(destination, [("delete", order)]))
 
 
 @then('"{destination:Code}" received nothing')
 def step_received_nothing(context, destination):
-    _ok(context.flow_tests.received([]))
+    _ok(context.flow_tests.received(destination, []))
 
 
 @then('the delete of order {order:d} waits for approval on "{destination:Code}"')
