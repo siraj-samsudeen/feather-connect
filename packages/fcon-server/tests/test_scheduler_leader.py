@@ -159,6 +159,17 @@ def test_a_server_that_cannot_reach_the_database_follows(database_url: str, capl
     assert "cannot try to schedule" in caplog.text
 
 
+def test_a_database_out_of_reach_is_said_once_while_it_lasts(database_url: str, caplog: pytest.LogCaptureFixture):
+    missing = conninfo.make_conninfo(database_url, dbname="fcon_no_such_database")
+    leadership = Leadership(missing, "host-a:1", FixedClock(AT))
+
+    with caplog.at_level(logging.WARNING, logger="fcon.scheduler"):
+        leadership.hold()
+        leadership.hold()
+
+    assert caplog.text.count("cannot try to schedule") == 1
+
+
 def test_the_server_scheduling_is_shown_with_its_term(store: Store, tenant: Context, new_leadership: NewLeadership):
     term = new_leadership("host-a:1").hold()
 

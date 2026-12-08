@@ -98,6 +98,7 @@ class Leadership:
         self._clock = clock
         self._connection: psycopg.Connection[Any] | None = None
         self._term: int | None = None
+        self._said_unreachable = False  # said once while the database is out of reach, again after it came back
 
     def hold(self) -> int | None:
         """The term this server leads in, after trying to take over if it follows; None while it follows.
@@ -112,7 +113,9 @@ class Leadership:
             return self._take_over()
         except psycopg.Error as err:
             if self._term is None:
-                logger.warning("%s cannot try to schedule: %s", self._server, type(err).__name__)
+                if not self._said_unreachable:
+                    logger.warning("%s cannot try to schedule: %s", self._server, type(err).__name__)
+                    self._said_unreachable = True
             else:
                 logger.warning(
                     "term %d lost by %s: lock connection broke: %s", self._term, self._server, type(err).__name__
@@ -158,4 +161,5 @@ class Leadership:
                 application_name=APPLICATION_NAME,
                 connect_timeout=CONNECT_TIMEOUT_S,
             )
+            self._said_unreachable = False
         return self._connection
