@@ -23,4 +23,4 @@
 - [x] 3.6 `fcon workers` and `--json`: the server scheduling and since when; `fcon runs` shows a skipped run's reason
 - [x] 3.7 Logs (decision 8), tested: the term, each start made or skipped, never a token
 - [x] 3.8 Docs: `docs/architecture.md`, `docs/runbook.md`, `docs/requirements.md` § 7 rows of #44 (convention 18)
-- [ ] 3.9 `openspec validate scheduler --type change --strict` before archive
+- [x] 3.9 `openspec validate scheduler --type change --strict` before archive
