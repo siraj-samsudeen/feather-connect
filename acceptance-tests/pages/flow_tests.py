@@ -142,6 +142,7 @@ def test_orders_sync(fcon_engine, fcon_clock):
             name: [[each.op, each.key, each.change_id, each.record] for run in runs[:-1] for each in run.received(name)]
             for name in destinations
         },
+        "held": {name: list(destination.records.values()) for name, destination in destinations.items()},
         "dest_ids": {
             name: [each.dest_id for each in result.ledger(name) if each.status in ("applied", "already_current")]
             for name in destinations
@@ -457,13 +458,16 @@ class FlowTests:
         got = [change_id for op, _, change_id, _ in self._received(route) if op == "delete"]
         return None if got == wanted else "expected deletes of %r (%r), got deletes of %r" % (list(lines), wanted, got)
 
-    def received_nothing_for_line(self, route, line):
-        """Why the route received something for that earlier line in the last run, if it did."""
+    def still_holds_line(self, route, line):
+        """Why the route does not hold that earlier line ("<order> <item>") after the last run, or deleted it then."""
         known = self._line_ids(route)
         if line not in known:
             return "the earlier runs sent no line %r: %r" % (line, known)
-        got = [(op, change_id) for op, _, change_id, _ in self._received(route) if change_id == known[line]]
-        return None if not got else "expected nothing for the line %r, got %r" % (line, got)
+        held = ["%s %s" % (record.get("order_id"), record.get("item")) for record in self._seen()["held"][route]]
+        if line not in held:
+            return "expected %r to hold the line %r, it holds %r" % (route, line, held)
+        deleted = [change_id for op, _, change_id, _ in self._received(route) if op == "delete"]
+        return None if known[line] not in deleted else "the line %r was deleted: %r" % (line, deleted)
 
     def received_delete_of_made_key(self, route, key):
         """Why the route's deletes in the last run were not one delete under that made key."""

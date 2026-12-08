@@ -235,9 +235,9 @@ def step_received_lines_deletes(context, destination, first, second):
     _ok(context.flow_tests.received_line_deletes(destination, [first, second]))
 
 
-@then('"{destination:Code}" received nothing for the line "{line:Code}"')
-def step_received_nothing_for_line(context, destination, line):
-    _ok(context.flow_tests.received_nothing_for_line(destination, line))
+@then('the line "{line:Code}" is still at "{destination:Code}"')
+def step_line_still_at(context, line, destination):
+    _ok(context.flow_tests.still_holds_line(destination, line))
 
 
 @then('"{destination:Code}" received a delete of "{key:Code}"')

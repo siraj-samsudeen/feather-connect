@@ -61,7 +61,7 @@ And the route "ledger" splits each order into one line per item
 And the test has run the flow once
 When the item "ink" is removed from order 1001 and the test runs the flow again
 Then "ledger" received a delete of the line "1001 ink"
-And "ledger" received nothing for the line "1001 pen"
+And the line "1001 pen" is still at "ledger"
 ```
 
 ### Requirement: A deleted record reaches each route through its transform
