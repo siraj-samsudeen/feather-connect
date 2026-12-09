@@ -255,7 +255,12 @@ def step_received_two_totals(context, destination, first, first_total, second, s
 
 @then('"{destination:Code}" received order {order:d} with the customer name "{name:Code}"')
 def step_received_customer_name(context, destination, order, name):
-    _ok(context.flow_tests.received_customer_name(destination, order, name))
+    """The developer's test's destination, or, when the scenario recorded a project for the real engine
+    (route-transforms' pinned lookups), what that route's destination holds."""
+    if context.delivery_project.is_recorded():
+        _ok(context.delivery_project.received_customer_name(destination, order, name))
+    else:
+        _ok(context.flow_tests.received_customer_name(destination, order, name))
 
 
 @then('"{destination:Code}" received the lines "{first:Code}" and "{second:Code}", each with its own id')
