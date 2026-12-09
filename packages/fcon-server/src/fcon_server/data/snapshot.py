@@ -12,6 +12,7 @@ read, never the audit log. Sealing writes the versions this reads; the `fcon dat
 --as-of` command calls `record_as_of`.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
@@ -56,7 +57,7 @@ _LAST_COMMIT = """
 """
 
 
-def _last_commit(tx: Transaction, dataset: Dataset) -> int:
+def last_commit(tx: Transaction, dataset: Dataset) -> int:
     """The dataset's last commit number; 0 before its first seal."""
     found = tx.fetch_one(_LastCommit, _LAST_COMMIT, {"dataset_id": dataset.id})
     return 0 if found is None else found.last_commit_number
@@ -66,7 +67,7 @@ def _check_commit(tx: Transaction, dataset: Dataset, commit_number: int) -> None
     """Refuses a commit number the dataset has not reached, or one below 0."""
     if commit_number < 0:
         raise SnapshotError(f"commit {commit_number} is below 0, the dataset's state before its first commit")
-    last = _last_commit(tx, dataset)
+    last = last_commit(tx, dataset)
     if commit_number > last:
         raise SnapshotError(f"commit {commit_number} is above the dataset's last commit, {last}")
 
@@ -252,6 +253,21 @@ def record_as_of(store: Store, context: Context, dataset: Dataset, key: str, com
     return None
 
 
+def records_as_of(tx: Transaction, dataset: Dataset, keys: Sequence[str], commit_number: int) -> Content:
+    """The records of `keys` the dataset held at its commit `commit_number`, by key; a key it had none of is left out.
+
+    For a transform's lookups, a block's keys at once: each slice is read once. Raises
+    `SnapshotError` as `slice_as_of` does, for any slice it reads.
+    """
+    _check_commit(tx, dataset, commit_number)
+    wanted = set(keys)
+    found: Content = {}
+    for partition in _partitions(tx, dataset):
+        content = _as_of(tx, dataset, partition, commit_number)
+        found |= {key: content[key] for key in wanted & content.keys()}
+    return found
+
+
 # -- compaction: a new base, built aside and swapped in whole --------------------------------------
 
 BASE_BLOCK_ROWS = 50_000  # records per block of a base: ten of a read's blocks (`reading.BLOCK_SIZE`)
@@ -290,7 +306,7 @@ def _start_base(
     The commit is the dataset's last when None. Raises `SnapshotError` for a commit the dataset has
     not reached, or one no newer than the slice's current base.
     """
-    up_to = _last_commit(tx, dataset) if commit_number is None else commit_number
+    up_to = last_commit(tx, dataset) if commit_number is None else commit_number
     _check_commit(tx, dataset, up_to)
     partition = _partition(tx, dataset, partition_id)
     current = tx.fetch_one(_CurrentBase, _CURRENT_BASE, {"partition_id": partition_id})

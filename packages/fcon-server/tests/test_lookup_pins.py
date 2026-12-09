@@ -1,0 +1,186 @@
+"""Lookups pinned per delivery and per read (route-transforms, design decision 4).
+
+The first lookup of a dataset by a delivery or a read pins the dataset's last commit; every
+later lookup of it by the same owner, in this attempt or another, reads the records as of that
+commit, from the snapshot.
+"""
+
+import logging
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from uuid import UUID
+
+import pytest
+from server_kit import Ledger, a_catalog, an_order
+
+from fcon_server.data import lookups
+from fcon_server.data.lookups import LookupFailedError, PinnedLookups
+from fcon_server.store.context import Context
+from fcon_server.store.tables import LOOKUP_PIN
+from fcon_server.store.transaction import Store
+
+pytestmark = pytest.mark.database
+
+
+@dataclass(frozen=True)
+class _Package:
+    package: str
+
+
+def package_of(warehouse: Ledger) -> str:
+    """The package that declares the ledger's dataset, `<package>.orders`."""
+    found = warehouse.run(
+        lambda tx: tx.fetch_one(
+            _Package,
+            "SELECT package FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND id = %(id)s",
+            {"id": warehouse.dataset_id},
+        )
+    )
+    assert found is not None
+    return found.package
+
+
+def delivery_lookups(warehouse: Ledger, delivery_id: UUID) -> PinnedLookups:
+    """The lookups of the delivery, as its package looks datasets up."""
+    return PinnedLookups(warehouse.store, warehouse.tenant, package_of(warehouse), lookups.of_delivery(delivery_id))
+
+
+def amounts(found: Mapping[str, Mapping[str, object]]) -> dict[str, object]:
+    return {key: record["amount"] for key, record in found.items()}
+
+
+def test_a_deliverys_first_lookup_reads_the_datasets_last_commit(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001, amount="10.00"))
+
+    found = delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    assert amounts(found) == {"1001": "10.00"}
+
+
+def test_a_later_lookup_of_the_delivery_reads_the_commit_its_first_pinned(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001, amount="10.00"))
+    delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+    warehouse.read_in(an_order(1001, amount="12.00"))
+
+    found = delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    assert amounts(found) == {"1001": "10.00"}
+
+
+def test_a_lookup_leaves_out_a_key_the_dataset_has_none_of(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001))
+
+    found = delivery_lookups(warehouse, delivery_id).records("orders", ["1001", "9999"])
+
+    assert list(found) == ["1001"]
+
+
+# -- naming a dataset (Threats: another tenant's data through a lookup) ----------------------------
+
+
+def test_a_lookup_of_a_dataset_the_package_has_none_of_fails_naming_it(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001))
+
+    with pytest.raises(LookupFailedError) as raised:
+        delivery_lookups(warehouse, delivery_id).records("customers", ["7"])
+
+    assert str(raised.value) == "no dataset customers to look up"
+
+
+def test_a_lookup_of_another_tenants_dataset_fails_as_one_none_has(
+    store: Store, warehouse: Ledger, new_tenant: Callable[[], Context]
+):
+    other = new_tenant()
+    other_dataset_id, routes = a_catalog(store, other, {"warehouse": {}})
+    other_warehouse = Ledger(store, other, other_dataset_id, routes["warehouse"])
+    other_warehouse.read_in(an_order(1001))
+    delivery_id = warehouse.seal(an_order(2002))
+    owner = lookups.of_delivery(delivery_id)
+    as_the_other_package = PinnedLookups(store, warehouse.tenant, package_of(other_warehouse), owner)
+
+    with pytest.raises(LookupFailedError) as raised:
+        as_the_other_package.records("orders", ["1001"])
+
+    assert str(raised.value) == "no dataset orders to look up"
+
+
+# -- what is logged ---------------------------------------------------------------------------------
+
+
+def test_a_pin_made_is_logged_with_the_tenant_the_dataset_and_the_commit(
+    warehouse: Ledger, caplog: pytest.LogCaptureFixture
+):
+    delivery_id = warehouse.seal(an_order(1001, amount="10.00"))
+    caplog.set_level(logging.INFO, logger="fcon.lookups")
+
+    delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    [line] = [record.getMessage() for record in caplog.records if record.name == "fcon.lookups"]
+    assert warehouse.tenant.tenant_id in line
+    assert f"{package_of(warehouse)}.orders at commit 1" in line
+    assert "1001" not in line
+    assert "10.00" not in line
+
+
+def test_a_pin_found_is_not_logged_again(warehouse: Ledger, caplog: pytest.LogCaptureFixture):
+    delivery_id = warehouse.seal(an_order(1001))
+    delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+    caplog.set_level(logging.INFO, logger="fcon.lookups")
+
+    delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    assert [record for record in caplog.records if record.name == "fcon.lookups"] == []
+
+
+# -- two attempts at once ---------------------------------------------------------------------------
+
+MOST_S = 10.0  # the longest a test waits for a thread
+WAIT_S = 0.5  # how long a lookup is given to show it waits for the other attempt's pin
+
+
+@dataclass(frozen=True)
+class _Count:
+    count: int
+
+
+def snapshot_pins_of(warehouse: Ledger) -> int:
+    found = warehouse.run(
+        lambda tx: tx.fetch_one(
+            _Count,
+            "SELECT count(*) AS count FROM fcon.snapshot_pin WHERE tenant_id = %(tenant_id)s"
+            " AND dataset_id = %(dataset_id)s AND reason LIKE 'looked up%%'",
+            {"dataset_id": warehouse.dataset_id},
+        )
+    )
+    assert found is not None
+    return found.count
+
+
+def test_a_lookup_racing_another_attempts_first_reads_the_commit_that_attempt_pinned(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001, amount="10.00"))
+    warehouse.read_in(an_order(1001, amount="12.00"))
+    pinning, release = threading.Event(), threading.Event()
+    answers: list[dict[str, object]] = []
+
+    def other_attempt() -> None:
+        with warehouse.store.transaction(warehouse.tenant) as tx:
+            values = {"delivery_id": delivery_id, "dataset_id": warehouse.dataset_id, "commit_number": 1}
+            tx.insert(LOOKUP_PIN, values)
+            pinning.set()
+            release.wait(MOST_S)
+
+    def this_attempt() -> None:
+        answers.append(amounts(delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])))
+
+    other, this = threading.Thread(target=other_attempt), threading.Thread(target=this_attempt)
+    other.start()
+    assert pinning.wait(MOST_S)
+    this.start()
+    this.join(WAIT_S)
+    release.set()
+    other.join(MOST_S)
+    this.join(MOST_S)
+
+    assert answers == [{"1001": "10.00"}]
+    assert snapshot_pins_of(warehouse) == 0

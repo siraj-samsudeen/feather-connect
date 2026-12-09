@@ -1,0 +1,147 @@
+"""Lookups pinned per delivery and per read: the state of another dataset a transform reads (route-transforms, decision 4).
+
+The hub cannot know which datasets a transform looks up without running it, so the first lookup
+of a dataset by a delivery or a read pins that dataset's last commit number: one `lookup_pin` row
+per owner and dataset, read first and else written with `ON CONFLICT DO NOTHING` and read back,
+so a retry, and an attempt racing this one, get the same number. A snapshot pin keeps that state
+readable. Lookups are answered from the snapshot as of the pinned commit.
+
+A dataset is named as package code names it, in its own package: "customers" is
+`<package>.customers`, found only in the context's tenant (convention 11).
+"""
+
+import logging
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal, LiteralString, cast
+from uuid import UUID
+
+from fcon_server.data import snapshot
+from fcon_server.data.versions import Dataset
+from fcon_server.delivery.routes import dataset_of
+from fcon_server.store.context import Context
+from fcon_server.store.tables import LOOKUP_PIN
+from fcon_server.store.transaction import Store, Transaction
+
+log = logging.getLogger("fcon.lookups")
+
+type OwnerColumn = Literal["delivery_id", "read_id"]
+
+
+@dataclass(frozen=True)
+class Owner:
+    """Whose lookups a pin fixes: a delivery or a read, by the column that names it."""
+
+    column: OwnerColumn
+    id: UUID
+
+
+def of_delivery(delivery_id: UUID) -> Owner:
+    """The owner of a delivery's lookup pins."""
+    return Owner("delivery_id", delivery_id)
+
+
+def of_read(read_id: UUID) -> Owner:
+    """The owner of a read's lookup pins, which the versions it seals carry as their `read_id`."""
+    return Owner("read_id", read_id)
+
+
+@dataclass(frozen=True)
+class _Id:
+    """A row's id."""
+
+    id: UUID
+
+
+_DATASET_NAMED = """
+    SELECT id FROM fcon.catalog_entry WHERE tenant_id = %(tenant_id)s AND kind = 'dataset' AND name = %(name)s
+"""
+
+
+@dataclass(frozen=True)
+class _Pinned:
+    """The commit a lookup pin fixes."""
+
+    commit_number: int
+
+
+_PINNED: dict[OwnerColumn, LiteralString] = {
+    "delivery_id": """
+        SELECT commit_number FROM fcon.lookup_pin
+        WHERE tenant_id = %(tenant_id)s AND delivery_id = %(owner_id)s AND dataset_id = %(dataset_id)s
+    """,
+    "read_id": """
+        SELECT commit_number FROM fcon.lookup_pin
+        WHERE tenant_id = %(tenant_id)s AND read_id = %(owner_id)s AND dataset_id = %(dataset_id)s
+    """,
+}
+
+
+def _pinned(tx: Transaction, owner: Owner, dataset_id: UUID) -> int | None:
+    """The commit the owner's pin of the dataset fixes; None before its first lookup."""
+    found = tx.fetch_one(_Pinned, _PINNED[owner.column], {"owner_id": owner.id, "dataset_id": dataset_id})
+    return None if found is None else found.commit_number
+
+
+def _pin_reason(owner: Owner) -> str:
+    """Why a lookup pin holds a snapshot pin: it names the owner."""
+    return f"looked up by {owner.column.removesuffix('_id')} {owner.id}"
+
+
+def _pin(tx: Transaction, owner: Owner, dataset: Dataset) -> int | None:
+    """Pins the dataset's last commit for the owner, with a snapshot pin that keeps it readable; gives the commit.
+
+    None when another attempt pinned the dataset for the owner meanwhile: this one's snapshot pin
+    is let go, and the caller reads the other's.
+    """
+    commit = snapshot.last_commit(tx, dataset)
+    pin_id = snapshot.pin(tx, dataset.id, commit, _pin_reason(owner))
+    values = {owner.column: owner.id, "dataset_id": dataset.id, "commit_number": commit, "snapshot_pin_id": pin_id}
+    if tx.insert_if_absent(LOOKUP_PIN, values) is None:
+        snapshot.unpin(tx, dataset.id, pin_id)
+        return None
+    return commit
+
+
+class LookupFailedError(Exception):
+    """A lookup that cannot be answered; the message names the dataset as package code named it, and nothing more."""
+
+
+class PinnedLookups:
+    """The lookups of one delivery or read, as the supervisor answers them: by name, in the package, as pinned."""
+
+    def __init__(self, store: Store, context: Context, package: str, owner: Owner) -> None:
+        self._store = store
+        self._context = context
+        self._package = package
+        self._owner = owner
+
+    def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
+        """The records of `keys` the dataset held at the owner's pinned commit, by key; a key it had none of is left out.
+
+        Raises `LookupFailedError` for a dataset the package has none of in the tenant.
+        """
+        with self._store.transaction(self._context) as tx:
+            found = tx.fetch_one(_Id, _DATASET_NAMED, {"name": f"{self._package}.{dataset}"})
+            if found is None:
+                raise LookupFailedError(f"no dataset {dataset} to look up")
+            looked_up = dataset_of(tx, found.id)
+            return snapshot.records_as_of(tx, looked_up, keys, self._commit(tx, looked_up, dataset))
+
+    def _commit(self, tx: Transaction, dataset: Dataset, name: str) -> int:
+        """The commit the owner's lookups of the dataset read: its pin's, else the dataset's last, pinned now and logged."""
+        found = _pinned(tx, self._owner, dataset.id)
+        if found is not None:
+            return found
+        made = _pin(tx, self._owner, dataset)
+        if made is None:  # another attempt pinned it first: its commit is read
+            return cast(int, _pinned(tx, self._owner, dataset.id))
+        log.info(
+            "tenant %s: %s pinned %s.%s at commit %d",
+            self._context.tenant_id,
+            _pin_reason(self._owner),
+            self._package,
+            name,
+            made,
+        )
+        return made
