@@ -13,7 +13,8 @@ that records the delivery's (decision 6's table):
 
 A failed delivery whose task an operator retried (`fcon retry`) is moved to waiting first, with
 fresh tries. Each block not done is marked started, its changes read (children split out, unless
-reversing), sent in one `deliver` frame (`session.run_deliver`) while a timer keeps the attempt's
+reversing), sent in one `deliver` frame (`session.run_deliver`), the route's transforms' lookups
+answered as the delivery pinned them (route-transforms, decision 4), while a timer keeps the attempt's
 lease alive, and its answers recorded. A host crash ends the attempt with a passing error and is
 counted on the task, the third failing both; a host over its time limit is a passing error; a
 slice or records that can no longer be read fail both as lasting. A lost task lease writes
@@ -32,6 +33,8 @@ from uuid import UUID
 from fcon_sdk.boundary.delivering import SentPiece
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Outcomes
+from fcon_server.data import lookups
+from fcon_server.data.lookups import PinnedLookups
 from fcon_server.data.snapshot import SnapshotError
 from fcon_server.delivery import ledger, operating, order, outgoing, parents, recording, sending
 from fcon_server.delivery.ledger import StateMoveError
@@ -360,8 +363,11 @@ def _send_block(sending_: _Sending, block: sending.BlockToSend) -> DeliverEnding
     if to_send.changes:
         host = sending_.host
         with stopped_past(host, sending_.timing.block_time_limit_s), sending.KeptAlive(store, context, attempt):
+            looked_up = PinnedLookups(
+                store, context, sending_.request.package, lookups.of_delivery(attempt.delivery_id)
+            )
             ending = session.run_deliver(
-                host.process, sending_.claimed, sending_.request, to_send, sending_.package_log
+                host.process, sending_.claimed, sending_.request, to_send, sending_.package_log, looked_up
             )
         if ending.crash is not None or sending_.host.process.stopped_for is not None:
             sending_.host.is_spent = True  # it ended, or the session stopped it
