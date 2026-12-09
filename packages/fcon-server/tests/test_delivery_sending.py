@@ -131,15 +131,15 @@ def test_a_record_left_unchanged_is_not_sent(warehouse: Ledger):
     assert [change.key for change in block.changes] == ["1002"]
 
 
-def test_a_deleted_record_is_sent_as_a_delete_of_its_key(warehouse: Ledger):
-    warehouse.seal(an_order(1001), an_order(1002))
+def test_a_deleted_record_is_sent_as_a_delete_with_its_last_stored_content(warehouse: Ledger):
+    warehouse.seal(an_order(1001), an_order(1002, amount="12.00"))
     warehouse.move(warehouse.deliveries()[0], "skipped")
     attempt = warehouse.started(warehouse.seal(an_order(1001), slices=[{"day": "2026-10-18"}]))
 
     block = warehouse.run(lambda tx: sending.block_changes(tx, attempt, 0))
 
-    assert [(change.key, change.op, change.fields) for change in block.changes] == [
-        ("1002", "delete", {"order_id": "1002"})
+    assert [(change.key, change.op, change.fields["amount"]) for change in block.changes] == [
+        ("1002", "delete", "12.00")
     ]
 
 
@@ -228,6 +228,22 @@ def test_the_pieces_sent_of_a_key_are_its_cross_references(warehouse: Ledger):
         "1001#0": None,
         "1001#1": "W-7",
     }
+
+
+def test_a_piece_deleted_is_no_longer_a_stored_piece(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001))
+
+    def a_piece_deleted(tx: Transaction) -> None:
+        values = {"route_id": warehouse.route_id, "dataset_id": warehouse.dataset_id, "delivery_id": delivery_id}
+        tx.insert(CROSS_REFERENCE, {**values, "key": "1001", "change_id": "1001#0", "applied_commit": 1})
+        tx.insert(
+            CROSS_REFERENCE,
+            {**values, "key": "1001", "change_id": "1001#1", "applied_commit": 1, "is_deleted": True},
+        )
+
+    warehouse.run(a_piece_deleted)
+
+    assert warehouse.run(lambda tx: sending.stored_pieces(tx, warehouse.route_id, "1001")) == {"1001#0": None}
 
 
 def released_1002(warehouse: Ledger) -> tuple[UUID, UUID]:

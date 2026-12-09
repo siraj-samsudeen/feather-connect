@@ -10,6 +10,7 @@ breaks the rules is a scripted stand-in (`ScriptedHost`), since the real host ke
 # pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
 # pyright: reportUnknownArgumentType=false
 
+import json
 import logging
 import threading
 import uuid
@@ -24,7 +25,7 @@ import pytest
 from server_kit import ScriptedHost, a_delivery
 
 from fcon_sdk.boundary.blocks import arrow_stream
-from fcon_sdk.boundary.delivering import CrossingOutcome, decode_changes
+from fcon_sdk.boundary.delivering import CrossingOutcome, SentPiece, decode_changes
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Change, ChangeBlock, Outcome, Outcomes
 from fcon_sdk.values import Partition
@@ -69,7 +70,10 @@ BLOCK = ChangeBlock(
     Partition({}),
     "changes",
     "d-1:0",
-    (Change("1", "upsert", "1", {"order_id": 1}, "d-1:0:1"), Change("2", "delete", "2", None, "d-1:0:2")),
+    (
+        Change("1#0", "upsert", "1", {"order_id": 1}, "d-1:0:1"),
+        Change("2#0", "delete", "2", None, "d-1:0:2", {"2#0": "W-2"}),
+    ),
 )
 
 
@@ -120,8 +124,20 @@ class TestARealHost:
 
         ending = run_deliver(host, claimed, package.request(), BLOCK)
 
-        assert ending == DeliverEnding(
-            "done", Outcomes({"1": Outcome("applied", dest_id="W-1"), "2": Outcome("applied", dest_id="W-2")})
+        assert ending.outcomes == Outcomes(
+            {"1#0": Outcome("applied", dest_id="W-1"), "2#0": Outcome("applied", dest_id="W-2")}
+        )
+
+    def test_the_pieces_sent_come_back_beside_their_outcomes(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask
+    ) -> None:
+        package.write()
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert ending.pieces == (
+            SentPiece("1#0", "upsert", "1", {"order_id": 1}),
+            SentPiece("2#0", "delete", "2", None),
         )
 
     def test_the_host_delivers_one_block_after_another(
@@ -178,12 +194,17 @@ class TestARealHost:
 
 def outcomes(*answers: CrossingOutcome) -> tuple[dict[str, object], bytes]:
     """An `outcomes` frame of these answers, written as a host would, whatever they say, the same change twice too."""
-    columns = {name: [getattr(each, name) for each in answers] for name in ("change_id", "status", "dest_id", "reason")}
+    names = ("change_id", "status", "dest_id", "reason", "op", "key")
+    columns = {name: [getattr(each, name) for each in answers] for name in names}
+    columns["record"] = [None if each.record is None else json.dumps(each.record) for each in answers]
     fields = [pa.field(name, pa.string()) for name in columns]
     return {"type": "outcomes"}, arrow_stream(fields, [pa.array(values, pa.string()) for values in columns.values()])
 
 
-BOTH = (CrossingOutcome("1", "applied"), CrossingOutcome("2", "already_current"))
+BOTH = (
+    CrossingOutcome("1#0", "applied", key="1", record={"order_id": 1}),
+    CrossingOutcome("2#0", "already_current", op="delete", key="2"),
+)
 
 
 class TestAHostThatBreaksTheRules:
@@ -212,12 +233,14 @@ class TestAHostThatBreaksTheRules:
     @pytest.mark.parametrize(
         ("answers", "reason"),
         [
-            ((CrossingOutcome("1", "applied"),), "1 change(s) of the block were not answered, the first 2"),
-            ((*BOTH, CrossingOutcome("9", "applied")), "an outcome answers 9, a change the block does not have"),
-            ((*BOTH, CrossingOutcome("1", "refused")), "the change 1 was answered twice"),
-            ((CrossingOutcome("1", "applied"), CrossingOutcome("2", "lost")), "a change cannot be lost"),
+            ((*BOTH, CrossingOutcome("9#0", "applied", key="9")), "the piece 9#0 is of a key the block does not have"),
+            ((*BOTH, CrossingOutcome("1#0", "refused", key="1")), "the piece 1#0 was answered twice"),
+            (
+                (CrossingOutcome("1#0", "applied", key="1"), CrossingOutcome("2#0", "lost", key="2")),
+                "a piece cannot be lost",
+            ),
         ],
-        ids=["missing", "unknown", "twice", "status"],
+        ids=["unknown-key", "twice", "status"],
     )
     def test_outcomes_that_do_not_answer_the_block_break_the_protocol(
         self, claimed: ClaimedTask, package: Package, answers: tuple[CrossingOutcome, ...], reason: str
@@ -251,13 +274,30 @@ class TestAHostThatBreaksTheRules:
 
     def test_dest_ids_and_reasons_are_masked_and_cut(self, claimed: ClaimedTask, package: Package) -> None:
         host = ScriptedHost(
-            outcomes(CrossingOutcome("1", "applied", f"id {TOKEN}"), CrossingOutcome("2", "refused", None, "x" * 5000))
+            outcomes(
+                CrossingOutcome("1#0", "applied", f"id {TOKEN}", key="1"),
+                CrossingOutcome("2#0", "refused", None, "x" * 5000, key="2"),
+            )
         )
 
         ending = run_deliver(host, claimed, package.request(), BLOCK)
 
-        assert ending.outcomes["1"].dest_id == "id ****"
-        assert len(ending.outcomes["2"].reason or "") == 2_000
+        assert ending.outcomes["1#0"].dest_id == "id ****"
+        assert len(ending.outcomes["2#0"].reason or "") == 2_000
+
+    def test_a_pieces_key_and_record_are_masked_again(self, claimed: ClaimedTask, package: Package) -> None:
+        sent = CrossingOutcome("1#0", "applied", key=f"1 {TOKEN}", record={"note": f"for {TOKEN}"})
+
+        ending = run_deliver(ScriptedHost(outcomes(sent)), claimed, package.request(), BLOCK)
+
+        assert ending.pieces == (SentPiece("1#0", "upsert", "1 ****", {"note": "for ****"}),)
+
+    def test_a_source_change_the_route_left_out_needs_no_outcome(self, claimed: ClaimedTask, package: Package) -> None:
+        host = ScriptedHost(outcomes(BOTH[0]))
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK)
+
+        assert (ending.outcome, list(ending.outcomes)) == ("done", ["1#0"])
 
     def test_a_lasting_end_keeps_its_reason_masked(self, claimed: ClaimedTask, package: Package) -> None:
         host = ScriptedHost(({"type": "end", "outcome": "lasting", "reason": f"refused {TOKEN}"}, b""))

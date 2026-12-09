@@ -29,6 +29,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from uuid import UUID
 
+from fcon_sdk.boundary.delivering import SentPiece
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Outcomes
 from fcon_server.data.snapshot import SnapshotError
@@ -343,9 +344,9 @@ def _database_failed(err: StoreError) -> str:
 
 
 def _send_block(sending_: _Sending, block: sending.BlockToSend) -> DeliverEnding | None:
-    """Sends one block: started, its children split out, found or written (or reversed), then recorded done.
+    """Sends one block: started, children split out, shaped and sent by the host, each piece's answer recorded.
 
-    Gives the host's ending when the block was not answered, else None.
+    The host runs the route's transforms, then finds or writes the pieces (or reverses them). Gives the host's ending when the block was not answered, else None.
     """
     store, context, attempt, reversing = sending_.store, sending_.context, sending_.attempt, sending_.request.reverse
     with store.transaction(context) as tx:
@@ -354,7 +355,8 @@ def _send_block(sending_: _Sending, block: sending.BlockToSend) -> DeliverEnding
         of = sending.block_changes(tx, attempt, block.number)
         changes = of.changes if reversing else parents.split_children(tx, attempt, of.changes)
         to_send = outgoing.change_block(tx, delivery, block.number, block.maybe_sent, changes)
-    outcomes = Outcomes()
+    outcomes: Outcomes = Outcomes()
+    pieces: tuple[SentPiece, ...] = ()
     if to_send.changes:
         host = sending_.host
         with stopped_past(host, sending_.timing.block_time_limit_s), sending.KeptAlive(store, context, attempt):
@@ -365,10 +367,10 @@ def _send_block(sending_: _Sending, block: sending.BlockToSend) -> DeliverEnding
             sending_.host.is_spent = True  # it ended, or the session stopped it
         if ending.outcome != "done":
             return ending
-        outcomes = ending.outcomes
+        outcomes, pieces = ending.outcomes, ending.pieces
     if reversing:  # a reverse records no block: it is sent whole again when cut short
         return None
-    answers = [outgoing.answer(change, outcomes) for change in changes]
+    answers = outgoing.answers(changes, pieces, outcomes)
     with store.transaction(context) as tx:
         recording.block_done(tx, attempt, block.number, answers, replaced_before=of.replaced, mask=sending_.mask)
     return None

@@ -134,6 +134,16 @@ def decode_changes(data: bytes, cap: int = DECODED_CAP) -> list[Change]:
 
 
 @dataclass(frozen=True)
+class SentPiece:
+    """A piece a route sent its destination, as the ledger keeps it: its change id, op, key and record."""
+
+    change_id: str
+    op: Op
+    key: str
+    record: Mapping[str, object] | None
+
+
+@dataclass(frozen=True)
 class CrossingOutcome:
     """A destination's answer for one piece as it crosses, with the piece sent: its op, key and record (masked)."""
 
