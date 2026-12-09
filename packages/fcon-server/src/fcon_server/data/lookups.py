@@ -103,6 +103,68 @@ def _pin(tx: Transaction, owner: Owner, dataset: Dataset) -> int | None:
     return commit
 
 
+@dataclass(frozen=True)
+class _Copied:
+    """A delivery's lookup pin, as a replay copies it."""
+
+    dataset_id: UUID
+    commit_number: int
+
+
+_DELIVERY_PINS = """
+    SELECT dataset_id, commit_number FROM fcon.lookup_pin
+    WHERE tenant_id = %(tenant_id)s AND delivery_id = %(delivery_id)s ORDER BY dataset_id
+"""
+
+
+def copy_pins(tx: Transaction, replayed_id: UUID, replay_id: UUID) -> None:
+    """Gives a replay the lookup pins of the delivery it replays, each with a snapshot pin of its own.
+
+    So the replay sends what that delivery looked up (#49 point 5: "retries and replays see the
+    same state"). The replayed delivery's snapshot pins may be gone, with it applied; a state
+    compacted away since then fails the replay's lookup, naming why, never giving newer state.
+    """
+    owner = of_delivery(replay_id)
+    for each in tx.fetch_all(_Copied, _DELIVERY_PINS, {"delivery_id": replayed_id}):
+        pin_id = snapshot.pin(tx, each.dataset_id, each.commit_number, _pin_reason(owner))
+        values = {"dataset_id": each.dataset_id, "commit_number": each.commit_number, "snapshot_pin_id": pin_id}
+        tx.insert(LOOKUP_PIN, {"delivery_id": replay_id, **values})
+
+
+@dataclass(frozen=True)
+class _Held:
+    """A lookup pin that still holds a snapshot pin."""
+
+    id: UUID
+    dataset_id: UUID
+    snapshot_pin_id: UUID
+    row_version: int
+
+
+_HELD: dict[OwnerColumn, LiteralString] = {
+    "delivery_id": """
+        SELECT id, dataset_id, snapshot_pin_id, row_version FROM fcon.lookup_pin
+        WHERE tenant_id = %(tenant_id)s AND delivery_id = %(owner_id)s AND snapshot_pin_id IS NOT NULL
+        ORDER BY id FOR UPDATE
+    """,
+    "read_id": """
+        SELECT id, dataset_id, snapshot_pin_id, row_version FROM fcon.lookup_pin
+        WHERE tenant_id = %(tenant_id)s AND read_id = %(owner_id)s AND snapshot_pin_id IS NOT NULL
+        ORDER BY id FOR UPDATE
+    """,
+}
+
+
+def release(tx: Transaction, owner: Owner) -> None:
+    """Lets go the snapshot pins of the owner's lookup pins: it will look nothing up again.
+
+    The lookup pins are kept, with their commits: they say what the owner looked up.
+    """
+    for held in tx.fetch_all(_Held, _HELD[owner.column], {"owner_id": owner.id}):
+        tx.update(LOOKUP_PIN, {"id": held.id}, {"snapshot_pin_id": None}, held.row_version)
+        snapshot.unpin(tx, held.dataset_id, held.snapshot_pin_id)
+
+
 class LookupFailedError(Exception):
     """A lookup that cannot be answered; the message names the dataset as package code named it, and nothing more."""
 

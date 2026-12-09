@@ -16,6 +16,8 @@ from server_kit import Ledger, a_catalog, an_order
 
 from fcon_server.data import lookups
 from fcon_server.data.lookups import LookupFailedError, PinnedLookups
+from fcon_server.delivery import operating
+from fcon_server.delivery.ledger import DeliveryState
 from fcon_server.store.context import Context
 from fcon_server.store.tables import LOOKUP_PIN
 from fcon_server.store.transaction import Store
@@ -184,3 +186,50 @@ def test_a_lookup_racing_another_attempts_first_reads_the_commit_that_attempt_pi
 
     assert answers == [{"1001": "10.00"}]
     assert snapshot_pins_of(warehouse) == 0
+
+
+# -- letting the snapshot pins go -------------------------------------------------------------------
+
+
+def test_a_failed_delivery_keeps_its_lookups_readable(warehouse: Ledger):
+    delivery_id = warehouse.seal(an_order(1001))
+    delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    warehouse.move(delivery_id, "applying", "failed")
+
+    assert snapshot_pins_of(warehouse) == 1
+
+
+@pytest.mark.parametrize(
+    "moves",
+    [
+        ("applying", "applied"),
+        ("skipped",),
+        ("applying", "failed", "superseded"),
+        ("applying", "applied", "reversing", "reversed"),
+    ],
+    ids=lambda moves: moves[-1],
+)
+def test_a_delivery_that_ends_lets_its_lookups_snapshot_pins_go(warehouse: Ledger, moves: tuple[DeliveryState, ...]):
+    delivery_id = warehouse.seal(an_order(1001))
+    delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    warehouse.move(delivery_id, *moves)
+
+    assert snapshot_pins_of(warehouse) == 0
+
+
+# -- a replay ---------------------------------------------------------------------------------------
+
+
+def test_a_replay_reads_what_the_delivery_it_replays_looked_up(warehouse: Ledger):
+    warehouse.read_in(an_order(2002, day="2026-10-19", amount="10.00"))
+    delivery_id = warehouse.seal(an_order(1001, day="2026-10-18"))
+    delivery_lookups(warehouse, delivery_id).records("orders", ["2002"])
+    warehouse.apply(delivery_id)
+    warehouse.read_in(an_order(2002, day="2026-10-19", amount="12.00"))
+
+    replay = warehouse.run(lambda tx: operating.replay(tx, delivery_id, "the warehouse lost it"))
+
+    assert amounts(delivery_lookups(warehouse, replay).records("orders", ["2002"])) == {"2002": "10.00"}
+    assert snapshot_pins_of(warehouse) == 1
