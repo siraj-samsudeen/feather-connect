@@ -5,7 +5,7 @@ Complete blocks, skipped deletes, the last try, unclassified errors, settings in
 
 # pyarrow ships no type information, so pyright cannot follow its calls.
 # pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
-# pyright: reportUnknownArgumentType=false
+# pyright: reportUnknownArgumentType=false, reportAttributeAccessIssue=false
 
 import logging
 from collections.abc import Mapping
@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import Any, ClassVar
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 import fcon_sdk as fc
@@ -324,6 +325,24 @@ def test_a_routes_table_transform_without_the_key_fails_the_delivery() -> None:
     flow.route("crm").transform_table(_without_key)
     result = MemoryEngine(ControlledClock()).run(flow)
     assert "a table without order_id" in (result.deliveries("crm")[-1].reason or "")
+
+
+def _first_lines_only(table: Any, ctx: fc.Context) -> Any:
+    return table.filter(pc.equal(table["line"], 1))
+
+
+def test_a_piece_a_table_transform_no_longer_makes_is_deleted() -> None:
+    source = _source()
+    engine = MemoryEngine(ControlledClock())
+    engine.run(_routes_with(_two_lines), sources={"orders": source})
+    source.put(_order(1001, updated_at=2))
+    flow = _routes_with(_two_lines)
+    flow.route("crm").transform_table(_first_lines_only)
+    result = engine.run(flow, sources={"orders": source})
+    assert [(each.op, each.change_id) for each in result.received("crm")] == [
+        ("upsert", "1001#0"),
+        ("delete", "1001#1"),
+    ]
 
 
 # -- lookups (spec route-transforms, design decision 5) ---------------------------------------------
