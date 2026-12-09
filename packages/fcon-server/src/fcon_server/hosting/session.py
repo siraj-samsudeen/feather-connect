@@ -10,8 +10,8 @@ in the `ack`. The task's end is given to the caller, the workers (#45), as a `Re
 into the engine's finish, retry, fail or cancel.
 
 A deliver task's block (engine-tasks, decision 7) goes in one `deliver` frame with its changes
-as Arrow; the host runs the route's transforms and answers with the destination's outcome of each piece
-it sent beside the piece, which `run_deliver` checks against the block's source keys and the
+as Arrow; the host runs the route's transforms, whose lookups are answered as a read's are, and
+answers with the destination's outcome of each piece it sent beside the piece, which `run_deliver` checks against the block's source keys and the
 statuses (a host could lie), or with an `end`. The deliver task
 (`fcon_server.worker.deliveries`) records each block's answers through the ledger.
 """
@@ -35,6 +35,7 @@ from fcon_sdk.core.partitions import slice_values
 from fcon_sdk.core.shape import Shape, invalid_reasons
 from fcon_sdk.engine.results import SetAside
 from fcon_sdk.values import JsonValue, Partition, is_count
+from fcon_server.data.lookups import LookupFailedError
 from fcon_server.data.reading import Read
 from fcon_server.data.versions import Dataset, ReadInProgressError
 from fcon_server.engine.claims import ClaimedTask
@@ -76,10 +77,16 @@ class Host(Protocol):
 
 
 class Lookups(Protocol):
-    """Where the supervisor finds the records a host looks up: by dataset name and keys, as of the pinned state (build 6)."""
+    """Where the supervisor finds the records a host looks up: by dataset name and keys, as of the pinned state.
+
+    `fcon_server.data.lookups.PinnedLookups` on a worker (route-transforms, decision 4).
+    """
 
     def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
-        """The records of `keys` the dataset has, by key; a key it has none of is left out."""
+        """The records of `keys` the dataset has, by key; a key it has none of is left out.
+
+        Raises `LookupFailedError` for a lookup it cannot answer, naming why.
+        """
         ...
 
 
@@ -138,6 +145,26 @@ def _storable(text: str) -> str:
 
 class _Lasting(Exception):
     """A read that can't go on whatever is tried: its reason becomes the task's lasting error."""
+
+
+def lookup_answer(lookups: Lookups, frame: Frame, block_cap: int) -> tuple[str, bytes, dict[str, object]]:
+    """The frame that answers a host's lookup: its type, body and fields.
+
+    The records found, as a block (`lookup_result`); or `lookup_failed` with the reason, for a
+    lookup `lookups` cannot answer, which fails the transform in the host. Raises `ProtocolError`
+    for a malformed lookup, and `_Lasting` for an answer over the block cap.
+    """
+    name, keys = frame.header.get("dataset"), frame.header.get("keys")
+    if not isinstance(name, str) or not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        raise ProtocolError("a lookup must name a dataset and give keys as texts")
+    try:
+        found = lookups.records(name, cast(list[str], keys))
+    except LookupFailedError as err:
+        return "lookup_failed", b"", {"reason": str(err)}
+    answer = encode_block([CrossingRecord(key, record) for key, record in found.items()])
+    if len(answer) > block_cap:
+        raise _Lasting(f"the answer to a lookup of {name} is over the block cap of {block_cap} bytes")
+    return "lookup_result", answer, {}
 
 
 def _checked(
@@ -260,15 +287,9 @@ class _Session:
         self.send("ack", cancel=cancel[0])
 
     def answer_lookup(self, lookups: Lookups, frame: Frame) -> None:
-        """Answers a lookup with the records found, as a block; raises `ProtocolError` for a malformed one."""
-        name, keys = frame.header.get("dataset"), frame.header.get("keys")
-        if not isinstance(name, str) or not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
-            raise ProtocolError("a lookup must name a dataset and give keys as texts")
-        found = lookups.records(name, cast(list[str], keys))
-        answer = encode_block([CrossingRecord(key, record) for key, record in found.items()])
-        if len(answer) > self.block_cap:
-            raise _Lasting(f"the answer to a lookup of {name} is over the block cap of {self.block_cap} bytes")
-        self.send("lookup_result", answer)
+        """Answers a lookup (`lookup_answer`); raises `ProtocolError` for a malformed one, `_Lasting` for one over the cap."""
+        kind, body, fields = lookup_answer(lookups, frame, self.block_cap)
+        self.send(kind, body, **fields)
 
     def log(self, frame: Frame) -> None:
         """Logs a line the package logged (`PackageLog`)."""
@@ -526,12 +547,21 @@ def _deliver_fields(request: DeliverRequest, block: ChangeBlock) -> dict[str, ob
     }
 
 
-def _block_answer(host: Host, request: DeliverRequest, block: ChangeBlock, package_log: PackageLog) -> DeliverEnding:
-    """Answers the host's log lines until it answers the block; raises `ProtocolError` for anything else it sends."""
+def _block_answer(
+    host: Host, request: DeliverRequest, block: ChangeBlock, package_log: PackageLog, lookups: Lookups | None
+) -> DeliverEnding:
+    """Answers the host's log lines and lookups until it answers the block.
+
+    Raises `ProtocolError` for anything else it sends (a lookup too, without `lookups`), and
+    `_Lasting` for a lookup's answer over the block cap.
+    """
     while (frame := _next_frame(host, request.block_cap)) is not None:
         match frame.type:
             case "log":
                 package_log.log(frame)
+            case "lookup" if lookups is not None:
+                kind, body, fields = lookup_answer(lookups, frame, request.block_cap)
+                write_frame(host.outgoing, {"type": kind, **fields}, body, request.block_cap)
             case "outcomes":
                 outcomes, pieces = _checked_outcomes(block, frame.body, request.block_cap, package_log.redactor)
                 return DeliverEnding("done", outcomes, pieces)
@@ -547,17 +577,20 @@ def _block_answer(host: Host, request: DeliverRequest, block: ChangeBlock, packa
     return DeliverEnding("crashed", crash=host.ended())
 
 
-def run_deliver(
+def run_deliver(  # noqa: PLR0913  # the block and its task, and what logs and answers the host's lines and lookups
     host: Host,
     claimed: ClaimedTask,
     request: DeliverRequest,
     block: ChangeBlock,
     package_log: PackageLog | None = None,
+    lookups: Lookups | None = None,
 ) -> DeliverEnding:
     """Sends one block of the claimed deliver task through `host`, and gives how it ended.
 
     `package_log` logs the package's lines; give the task's one for each of its blocks, so its
-    cap counts across them. Without one, the block gets its own.
+    cap counts across them. Without one, the block gets its own. `lookups` answers the route's
+    transforms' lookups, the delivery's pinned ones; without it, a lookup breaks the protocol.
+    A lookup's answer over the block cap ends the block lasting, the host stopped.
 
     The block goes in one `deliver` frame; the host answers with the destination's outcomes,
     each piece's source key checked against the block's, or an `end` saying why it could not. A host that
@@ -573,7 +606,10 @@ def run_deliver(
             encode_changes(block.changes),
             request.block_cap,
         )
-        ending = _block_answer(host, request, block, package_log or PackageLog(claimed, redactor))
+        ending = _block_answer(host, request, block, package_log or PackageLog(claimed, redactor), lookups)
+    except _Lasting as err:
+        host.stop("protocol")  # it waits for an answer that will not come
+        ending = DeliverEnding("lasting", reason=_storable(redactor.text(str(err))))
     except ProtocolError as err:
         host.stop("protocol")
         reason = _storable(redactor.text(f"the package host broke the protocol: {err}"))

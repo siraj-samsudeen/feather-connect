@@ -14,7 +14,7 @@ import json
 import logging
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from pathlib import Path
@@ -29,6 +29,7 @@ from fcon_sdk.boundary.delivering import CrossingOutcome, SentPiece, decode_chan
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Change, ChangeBlock, Outcome, Outcomes
 from fcon_sdk.values import Partition
+from fcon_server.data.lookups import LookupFailedError
 from fcon_server.engine.claims import ClaimedTask, claim
 from fcon_server.engine.settings import default_settings
 from fcon_server.engine.tasks import NewTask, add_task
@@ -84,9 +85,10 @@ class Package:
     folder: Path
     module: str = ""
 
-    def write(self, body: str = "") -> None:
+    def write(self, body: str = "", adding: str = "") -> None:
+        """The module: the warehouse with `body` in its `write`, and `adding` after its flow."""
         self.module = f"shop_flows_{uuid.uuid4().hex}"
-        code = WAREHOUSE.replace("        # BODY", "\n".join(" " * 8 + line for line in body.splitlines()))
+        code = WAREHOUSE.replace("        # BODY", "\n".join(" " * 8 + line for line in body.splitlines())) + adding
         (self.folder / f"{self.module}.py").write_text(code, encoding="utf-8")
 
     def request(self, **changes: object) -> DeliverRequest:
@@ -332,3 +334,71 @@ def test_the_cap_on_a_packages_log_lines_counts_across_a_tasks_blocks(
 
     assert f"task {claimed.id} logged more than 2 lines; the rest are dropped" in caplog.text
     assert caplog.text.count("fcon.flow.warehouse: writing") == 2
+
+
+# -- lookups (route-transforms, decision 4) ----------------------------------------------------------
+
+ADDS_NAME = """
+from dataclasses import replace
+
+@flow.route("warehouse").transform
+def add_name(change, ctx):
+    if change.op == "delete":
+        return change
+    customer = ctx.lookup("customers").get("c1")
+    return replace(change, record={**change.record, "customer": customer["name"]})
+"""
+LOOKUP: tuple[dict[str, object], bytes] = ({"type": "lookup", "dataset": "customers", "keys": ["c1"]}, b"")
+
+
+class Customers:
+    """The lookups a test's supervisor serves: one customer, of that name."""
+
+    def __init__(self, name: str = "Ada") -> None:
+        self.name = name
+
+    def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
+        return {"c1": {"id": "c1", "name": self.name}} if "c1" in keys else {}
+
+
+class NoCustomers:
+    """The lookups of a package that has no dataset "customers"."""
+
+    def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
+        raise LookupFailedError(f"no dataset {dataset} to look up")
+
+
+class TestLookups:
+    def test_a_route_transforms_lookup_is_answered_by_the_supervisor(
+        self, host: HostProcess, package: Package, claimed: ClaimedTask
+    ) -> None:
+        package.write(adding=ADDS_NAME)
+
+        ending = run_deliver(host, claimed, package.request(), BLOCK, lookups=Customers())
+
+        assert [piece.record for piece in ending.pieces if piece.op == "upsert"] == [{"order_id": 1, "customer": "Ada"}]
+
+    def test_a_lookup_that_cannot_be_answered_is_refused_naming_why(
+        self, claimed: ClaimedTask, package: Package
+    ) -> None:
+        host = ScriptedHost(LOOKUP, outcomes(*BOTH))
+
+        run_deliver(host, claimed, package.request(), BLOCK, lookups=NoCustomers())
+
+        refused = [frame for frame in host.told() if frame.type == "lookup_failed"]
+        assert [frame.header.get("reason") for frame in refused] == ["no dataset customers to look up"]
+
+    def test_a_lookups_answer_over_the_block_cap_ends_the_block_lasting(
+        self, claimed: ClaimedTask, package: Package
+    ) -> None:
+        host = ScriptedHost(LOOKUP)
+
+        long_named = Customers("A" * 10_000)
+
+        ending = run_deliver(host, claimed, package.request(block_cap=8_000), BLOCK, lookups=long_named)
+
+        assert (ending.outcome, ending.reason, host.stopped_for) == (
+            "lasting",
+            "the answer to a lookup of customers is over the block cap of 8000 bytes",
+            "protocol",
+        )
