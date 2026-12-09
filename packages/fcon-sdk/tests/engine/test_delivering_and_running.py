@@ -7,6 +7,8 @@ Complete blocks, skipped deletes, the last try, unclassified errors, settings in
 # pyright: reportMissingTypeStubs=false, reportUnknownMemberType=false, reportUnknownVariableType=false
 # pyright: reportUnknownArgumentType=false
 
+import logging
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -19,6 +21,7 @@ import fcon_sdk as fc
 from fcon_sdk.connectors import Deletes
 from fcon_sdk.declarations import Transform
 from fcon_sdk.engine import ControlledClock, EngineSettings, MemoryEngine, RetryPolicy, RunResult
+from fcon_sdk.engine.context import RunContext
 from fcon_sdk.testing import Faults, MemoryDestination, MemorySource
 
 START = datetime(2026, 11, 30, 9, 0, tzinfo=UTC)
@@ -321,3 +324,45 @@ def test_a_routes_table_transform_without_the_key_fails_the_delivery() -> None:
     flow.route("crm").transform_table(_without_key)
     result = MemoryEngine(ControlledClock()).run(flow)
     assert "a table without order_id" in (result.deliveries("crm")[-1].reason or "")
+
+
+# -- lookups (spec route-transforms, design decision 5) ---------------------------------------------
+
+CUSTOMERS: dict[str, dict[str, Mapping[str, object]]] = {"customers": {"1": {"customer_id": 1, "name": "Ada"}}}
+
+
+def _with_customer_name(change: fc.Change, ctx: RunContext) -> fc.Change:
+    record = change.record or {}
+    customer = ctx.lookup("customers").get(str(record["shop"])) or {}
+    return replace(change, record={**record, "customer_name": customer.get("name")})
+
+
+def _names(result: RunResult) -> list[object]:
+    return [(each.record or {}).get("customer_name") for each in result.received("crm")]
+
+
+def test_a_routes_transform_looks_up_a_dataset_given_to_the_run() -> None:
+    result = MemoryEngine(ControlledClock()).run(_routes_with(_with_customer_name), lookups=CUSTOMERS)
+    assert _names(result) == ["Ada", "Ada"]
+
+
+def test_a_lookup_reads_the_datasets_as_they_were_when_the_run_started() -> None:
+    given = {"customers": {"1": {"customer_id": 1, "name": "Ada"}}}
+
+    def renames_then_looks_up(change: fc.Change, ctx: RunContext) -> fc.Change:
+        given["customers"]["1"] = {"customer_id": 1, "name": "Ada Lovelace"}
+        return _with_customer_name(change, ctx)
+
+    result = MemoryEngine(ControlledClock()).run(_routes_with(renames_then_looks_up), lookups=given)
+    assert _names(result) == ["Ada", "Ada"]
+
+
+def test_a_lookup_gives_none_for_a_key_the_dataset_does_not_have() -> None:
+    customers = RunContext(None, logging.getLogger("fcon.test"), ControlledClock()).looking_up(CUSTOMERS)
+    assert customers.lookup("customers").get_many(["1", "2"]) == {"1": CUSTOMERS["customers"]["1"], "2": None}
+
+
+def test_a_lookup_of_a_dataset_not_given_to_the_run_names_it() -> None:
+    ctx = RunContext(None, logging.getLogger("fcon.test"), ControlledClock())
+    with pytest.raises(KeyError, match="no dataset customers to look up"):
+        ctx.lookup("customers")
