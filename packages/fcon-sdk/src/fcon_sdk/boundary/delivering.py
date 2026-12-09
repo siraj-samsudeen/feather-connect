@@ -1,11 +1,14 @@
 """A block of changes as it crosses to a host for a deliver task, and its outcomes as they come back (engine-tasks, decision 7).
 
 The changes are one Arrow IPC stream: each change's fields as columns, in the encoding of
-`columns` (a delete has none), beside the hub's columns: `_fcon_change_id`, `_fcon_op`,
-`_fcon_key`, `_fcon_idem` (its idempotency key), `_fcon_known` (the destination's ids of the
-key's pieces, JSON text) and `_fcon_maybe_sent`. The outcomes are an Arrow IPC stream of the
-columns `change_id`, `status`, `dest_id` and `reason`. Both are validated fully when read, as a
-crossing block is (`blocks`); whether the outcomes answer the block is the supervisor's check.
+`columns` (a delete has the key's last stored content, or none), beside the hub's columns:
+`_fcon_change_id`, `_fcon_op`, `_fcon_key`, `_fcon_idem` (its idempotency key), `_fcon_known`
+(the destination's ids of the key's pieces, JSON text) and `_fcon_maybe_sent`. The outcomes are
+an Arrow IPC stream of one row per piece the host sent after the route's transforms
+(route-transforms decision 1): its `change_id`, `status`, `dest_id` and `reason`, and the
+piece's `op`, `key` and `record` (JSON text), so the ledger keeps the exact payload. Both are
+validated fully when read, as a crossing block is (`blocks`); whether the outcomes answer the
+block is the supervisor's check.
 """
 
 # pyarrow ships no type information, so pyright cannot follow its calls; the tests check every way in and out.
@@ -39,7 +42,15 @@ _HUB = {
     MAYBE_SENT: pa.bool_(),
 }
 _OPS = frozenset(get_args(Op.__value__))
-_OUTCOME_COLUMNS = {"change_id": pa.string(), "status": pa.string(), "dest_id": pa.string(), "reason": pa.string()}
+_OUTCOME_COLUMNS = {
+    "change_id": pa.string(),
+    "status": pa.string(),
+    "dest_id": pa.string(),
+    "reason": pa.string(),
+    "op": pa.string(),
+    "key": pa.string(),
+    "record": pa.string(),  # JSON text, null for none
+}
 
 
 def encode_changes(changes: Sequence[Change]) -> bytes:
@@ -88,11 +99,16 @@ def _known(text: str) -> dict[str, str | None]:
 
 
 def _change(row: Mapping[str, Any], fields: Mapping[str, Any]) -> Change:
-    """The change a row holds, checked; raises `ProtocolError` for one the hub never sends."""
+    """The change a row holds, checked; raises `ProtocolError` for one the hub never sends.
+
+    A delete carries the key's last stored content, or no record when every field is null.
+    """
     op = _required(row, OP)
     if op not in _OPS:
         raise ProtocolError(f"a change's operation is {op}")
-    record = None if op == "delete" else {name: value_in(field, row[name]) for name, field in fields.items()}
+    record: dict[str, object] | None = {name: value_in(field, row[name]) for name, field in fields.items()}
+    if op == "delete" and all(value is None for value in record.values()):
+        record = None  # a delete without the key's last content
     return Change(
         _required(row, CHANGE_ID),
         op,
@@ -119,35 +135,71 @@ def decode_changes(data: bytes, cap: int = DECODED_CAP) -> list[Change]:
 
 @dataclass(frozen=True)
 class CrossingOutcome:
-    """A destination's answer for one change as it crosses: its change id, status, destination id and reason."""
+    """A destination's answer for one piece as it crosses, with the piece sent: its op, key and record (masked)."""
 
     change_id: str
     status: str
     dest_id: str | None = None
     reason: str | None = None
+    op: Op = "upsert"
+    key: str = ""
+    record: Mapping[str, object] | None = None
 
 
-def encode_outcomes(outcomes: Mapping[str, Outcome]) -> bytes:
-    """The outcomes, by change id, as one Arrow IPC stream of the four outcome columns."""
-    rows = [(change_id, each.status, each.dest_id, each.reason) for change_id, each in outcomes.items()]
+def encode_outcomes(pieces: Sequence[Change], outcomes: Mapping[str, Outcome]) -> bytes:
+    """The pieces sent, each with its outcome from `outcomes` (by change id), as one Arrow IPC stream.
+
+    A record crosses as JSON text, a value JSON has no type for as its text.
+    """
+    rows = [
+        (
+            piece.change_id,
+            outcomes[piece.change_id].status,
+            outcomes[piece.change_id].dest_id,
+            outcomes[piece.change_id].reason,
+            piece.op,
+            piece.key,
+            None if piece.record is None else json.dumps(piece.record, default=str, sort_keys=True),
+        )
+        for piece in pieces
+    ]
     fields = [pa.field(name, kind) for name, kind in _OUTCOME_COLUMNS.items()]
     arrays = [pa.array([row[at] for row in rows], kind) for at, kind in enumerate(_OUTCOME_COLUMNS.values())]
     return arrow_stream(fields, arrays)
 
 
+def _piece_record(text: str | None) -> dict[str, object] | None:
+    """A piece's record read back from its JSON text; raises `ProtocolError` for one that is not an object."""
+    if text is None:
+        return None
+    try:
+        record = json.loads(text)
+    except ValueError, RecursionError:
+        record = None
+    if not isinstance(record, dict):
+        raise ProtocolError("a piece's record is not an object")
+    return cast(dict[str, object], record)
+
+
 def _outcome(row: Mapping[str, Any]) -> CrossingOutcome:
-    """The outcome a row holds; raises `ProtocolError` for one without its change id or status."""
-    for name in ("change_id", "status"):
+    """The outcome a row holds; raises `ProtocolError` for one without its piece or status, or a piece no host sends."""
+    for name in ("change_id", "status", "op", "key"):
         if row[name] is None:
             raise ProtocolError(f"an outcome crossed without its {name}")
-    return CrossingOutcome(row["change_id"], row["status"], row["dest_id"], row["reason"])
+    if row["op"] not in _OPS:
+        raise ProtocolError(f"a piece's operation is {row['op']}")
+    record = _piece_record(row["record"])
+    return CrossingOutcome(
+        row["change_id"], row["status"], row["dest_id"], row["reason"], row["op"], row["key"], record
+    )
 
 
 def decode_outcomes(data: bytes, cap: int = DECODED_CAP) -> list[CrossingOutcome]:
-    """The outcomes of a block, as the host sent them (a stream even for none).
+    """The outcomes of a block with the pieces sent, as the host sent them (a stream even for none).
 
-    Raises `ProtocolError` for a body that is not Arrow IPC, has a column other than the four,
-    lacks one, holds more than `cap` bytes once read, or an outcome without its change id or status.
+    Raises `ProtocolError` for a body that is not Arrow IPC, has a column other than the
+    outcomes', lacks one, holds more than `cap` bytes once read, or an outcome without its piece
+    or status, or a piece no host sends.
     """
     table = read_table(data, cap, _OUTCOME_COLUMNS)
     if other := [name for name in table.schema.names if name not in _OUTCOME_COLUMNS]:

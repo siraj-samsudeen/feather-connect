@@ -7,15 +7,16 @@ idempotency key. After an upsert, each stored piece the record no longer makes g
 which bypasses the transforms. A delete arrives with the key's last stored content: `Skip`
 skips every stored piece, a change becomes one delete per stored piece, and a list fails, since
 a delete cannot be split. A route's table transforms run between the record transforms and the
-numbering, on the whole block (`block_pieces`, `core.table_transforms`). The in-memory engine and
-the package host both call these (design decisions 1 to 3), so the two cannot drift. Never sends
+numbering, on the whole block (`block_pieces`, `core.table_transforms`); `shaped_block` gives a
+block of the pieces and logs a transform's error. The in-memory engine and the package host and
+`fcon data deliver` all call these (design decisions 1 to 3), so the two cannot drift. Never sends
 anything itself.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from fcon_sdk.changes import Change
+from fcon_sdk.changes import Change, ChangeBlock
 from fcon_sdk.connectors import Context
 from fcon_sdk.core.keys import change_id, idem_key
 from fcon_sdk.core.pieces import piece_deletes
@@ -108,3 +109,17 @@ def block_pieces(changes: Sequence[Change], shaping: RouteShaping, ctx: Context,
     made = [(change, transformed_pieces(change, shaping.transforms, ctx)) for change in changes]
     made = table_transformed(made, shaping.table_transforms, ctx, shaping.key_field)
     return [piece for change, pieces in made for piece in numbered_pieces(change, pieces, block)]
+
+
+def shaped_block(block: ChangeBlock, shaping: RouteShaping, ctx: Context) -> ChangeBlock:
+    """`block` with the pieces the route sends (`block_pieces`) in place of its source changes.
+
+    A transform's error is logged on `ctx.log`, whose name is the route's, by its kind only,
+    never a record or a key (they can hold personal data), then raised.
+    """
+    try:
+        pieces = block_pieces(block.changes, shaping, ctx, block.block_key)
+    except Exception as err:
+        ctx.log.warning("a route transform failed with %s", type(err).__name__)
+        raise
+    return replace(block, changes=tuple(pieces))

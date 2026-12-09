@@ -36,6 +36,7 @@ UPSERT = Change(
     True,
 )
 DELETE = Change("1002", "delete", "1002", None, "d-1:0:1002")
+LAST_CONTENT = Change("1003#0", "delete", "1003", {"order_id": 1003, "total": 5}, "d-1:0:1003", {"1003#0": "W-1003"})
 
 
 def arrow_stream(table: Any) -> bytes:
@@ -61,6 +62,11 @@ def hub(**changed: Any) -> dict[str, Any]:
 class TestChangesCrossing:
     def test_changes_cross_with_their_hub_fields_unchanged(self) -> None:
         assert decode_changes(encode_changes([UPSERT, DELETE])) == [UPSERT, DELETE]
+
+    def test_a_delete_crosses_with_the_keys_last_stored_content(self) -> None:
+        (crossed,) = decode_changes(encode_changes([LAST_CONTENT]))
+
+        assert crossed.record == {"order_id": 1003, "total": 5}
 
     def test_no_changes_make_an_empty_body(self) -> None:
         assert encode_changes([]) == b""
@@ -100,25 +106,33 @@ class TestChangesCrossing:
 
 def outcome_columns(**changed: Any) -> dict[str, Any]:
     columns: dict[str, Any] = {
-        "change_id": pa.array(["1"], pa.string()),
+        "change_id": pa.array(["1#0"], pa.string()),
         "status": pa.array(["applied"], pa.string()),
         "dest_id": pa.array([None], pa.string()),
         "reason": pa.array([None], pa.string()),
+        "op": pa.array(["upsert"], pa.string()),
+        "key": pa.array(["1"], pa.string()),
+        "record": pa.array(['{"order_id": 1}'], pa.string()),
     }
     return columns | changed
 
 
-class TestOutcomesCrossing:
-    def test_outcomes_cross_unchanged(self) -> None:
-        outcomes = Outcomes({"1": Outcome("applied", dest_id="W-1"), "2": Outcome("refused", reason="no stock")})
+LINE = Change("1001#1", "upsert", "1001-2", {"sku": "A-7", "at": datetime(2026, 10, 18, tzinfo=UTC)}, "d-1:0:x")
 
-        assert decode_outcomes(encode_outcomes(outcomes)) == [
-            CrossingOutcome("1", "applied", "W-1", None),
-            CrossingOutcome("2", "refused", None, "no stock"),
+
+class TestOutcomesCrossing:
+    def test_each_piece_crosses_with_its_outcome(self) -> None:
+        outcomes = Outcomes({"1001#1": Outcome("applied", dest_id="W-1"), "1002": Outcome("refused", reason="gone")})
+
+        assert decode_outcomes(encode_outcomes([LINE, DELETE], outcomes)) == [
+            CrossingOutcome(
+                "1001#1", "applied", "W-1", None, "upsert", "1001-2", {"sku": "A-7", "at": "2026-10-18 00:00:00+00:00"}
+            ),
+            CrossingOutcome("1002", "refused", None, "gone", "delete", "1002", None),
         ]
 
     def test_no_outcomes_read_back_as_none(self) -> None:
-        assert decode_outcomes(encode_outcomes(Outcomes())) == []
+        assert decode_outcomes(encode_outcomes([], Outcomes())) == []
 
     def test_a_column_no_host_writes_is_refused(self) -> None:
         with pytest.raises(ProtocolError, match="the outcomes' column answer is not one a host writes"):
@@ -131,7 +145,20 @@ class TestOutcomesCrossing:
         with pytest.raises(ProtocolError, match="the block has no status column of texts"):
             decode_outcomes(arrow_stream(pa.table(columns)))
 
-    @pytest.mark.parametrize("column", ["change_id", "status"])
-    def test_an_outcome_without_its_change_or_status_is_refused(self, column: str) -> None:
+    @pytest.mark.parametrize("column", ["change_id", "status", "op", "key"])
+    def test_an_outcome_without_its_piece_or_status_is_refused(self, column: str) -> None:
         with pytest.raises(ProtocolError, match=f"an outcome crossed without its {column}"):
             decode_outcomes(arrow_stream(pa.table(outcome_columns(**{column: pa.array([None], pa.string())}))))
+
+    @pytest.mark.parametrize(
+        ("changed", "reason"),
+        [
+            ({"op": pa.array(["merge"], pa.string())}, "a piece's operation is merge"),
+            ({"record": pa.array(["[1]"], pa.string())}, "a piece's record is not an object"),
+            ({"record": pa.array(["{no"], pa.string())}, "a piece's record is not an object"),
+        ],
+        ids=["operation", "record-list", "record-not-json"],
+    )
+    def test_a_piece_no_host_sends_is_refused(self, changed: dict[str, Any], reason: str) -> None:
+        with pytest.raises(ProtocolError, match=reason):
+            decode_outcomes(arrow_stream(pa.table(outcome_columns(**changed))))
