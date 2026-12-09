@@ -148,8 +148,12 @@ def test_deletes_of_one_commit_read_its_last_content_once(warehouse: Ledger, mon
     warehouse.move(warehouse.deliveries()[0], "skipped")
     attempt = warehouse.started(warehouse.seal(an_order(1001), slices=[{"day": "2026-10-18"}]))
     reads: list[int] = []
-    read_content = sending.content_as_of
-    monkeypatch.setattr(sending, "content_as_of", lambda *args: reads.append(args[3]) or read_content(*args))
+
+    def counted(tx: Transaction, dataset: Dataset, partition_id: UUID, commit_number: int) -> snapshot.Content:
+        reads.append(commit_number)
+        return snapshot.content_as_of(tx, dataset, partition_id, commit_number)
+
+    monkeypatch.setattr(sending, "content_as_of", counted)
 
     block = warehouse.run(lambda tx: sending.block_changes(tx, attempt, 0))
 

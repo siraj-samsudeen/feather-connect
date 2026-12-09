@@ -9,8 +9,8 @@ import psycopg
 import pytest
 from server_kit import Ledger, a_catalog, an_order
 
-from fcon_server.data.versions import check_version_blocks
 from fcon_sdk.changes import ChangeBlock
+from fcon_server.data.versions import check_version_blocks
 from fcon_server.delivery import ledger, operating, order, outgoing, recording, sending, starting
 from fcon_server.delivery.ledger import StateMoveError
 from fcon_server.delivery.making import NewDelivery, add_delivery
