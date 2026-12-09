@@ -395,6 +395,17 @@ class TestLookups:
         assert [each.record["name"] for each in decode_block(frames[1].body)] == ["Ada", "Ada"]
         assert decode_block(frames[1].body)[0].record["c2"] is None
 
+    def test_a_lookup_the_supervisor_cannot_answer_fails_the_transform_naming_why(self, package: WritePackage) -> None:
+        refused: tuple[dict[str, object], bytes] = (
+            {"type": "lookup_failed", "reason": "no dataset customers to look up"},
+            b"",
+        )
+
+        frames = host(read_task(package(LOOKING_UP)), refused, refused, ACK, refused, ACK)
+
+        [first, *_] = decode_block(next(frame for frame in frames if frame.type == "block").body)
+        assert "KeyError: 'no dataset customers to look up'" in str(first.invalid)
+
     def test_a_lookup_answered_with_anything_else_breaks_the_protocol(self, package: WritePackage) -> None:
         with pytest.raises(ProtocolError, match="a lookup was answered with ack"):
             host(read_task(package(LOOKING_UP)), ACK)
