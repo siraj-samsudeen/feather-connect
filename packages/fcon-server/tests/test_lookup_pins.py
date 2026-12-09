@@ -16,6 +16,7 @@ from server_kit import Ledger, a_catalog, an_order
 
 from fcon_server.data import lookups
 from fcon_server.data.lookups import LookupFailedError, PinnedLookups
+from fcon_server.data.reading import start_read
 from fcon_server.delivery import operating
 from fcon_server.delivery.ledger import DeliveryState
 from fcon_server.store.context import Context
@@ -233,3 +234,18 @@ def test_a_replay_reads_what_the_delivery_it_replays_looked_up(warehouse: Ledger
 
     assert amounts(delivery_lookups(warehouse, replay).records("orders", ["2002"])) == {"2002": "10.00"}
     assert snapshot_pins_of(warehouse) == 1
+
+
+# -- a read -----------------------------------------------------------------------------------------
+
+
+def test_a_sealed_read_lets_its_lookups_snapshot_pins_go(warehouse: Ledger):
+    warehouse.read_in(an_order(1001))
+    read = start_read(warehouse.store, warehouse.tenant, warehouse.dataset)
+    owner = lookups.of_read(read.read_id)
+    PinnedLookups(warehouse.store, warehouse.tenant, package_of(warehouse), owner).records("orders", ["1001"])
+    read.add([an_order(1002)])
+
+    read.seal()
+
+    assert snapshot_pins_of(warehouse) == 0
