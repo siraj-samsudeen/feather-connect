@@ -8,7 +8,8 @@ every delivery of the route that may start, oldest first (one another sender hol
 its lease passes: a sender killed part-way leaves it so), after releasing the route's children
 whose parent arrived and setting aside those past the route's `parent-wait-limit`. For each block
 not done: it records the block as started, runs the route's transforms on its source changes as
-the package host does (`fcon_sdk.core.route_pieces`), asks a "search_first" destination's `find()`
+the package host does (`fcon_sdk.core.route_pieces`), their lookups answered as the delivery
+pinned them (route-transforms, decision 4), asks a "search_first" destination's `find()`
 about the pieces an earlier attempt may have sent, writes the rest (or reverses them, for a
 delivery being reversed) while a timer on a connection of its own renews the attempt's lease,
 then records each piece's answer and the piece sent. A passing error (a `Retry`, a connection's, the database busy or unreachable, or a row changed
@@ -25,7 +26,7 @@ from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO
+from typing import Self, TextIO
 from uuid import UUID
 
 import psycopg
@@ -43,9 +44,12 @@ from fcon_sdk.boundary.context import masked
 from fcon_sdk.boundary.delivering import SentPiece
 from fcon_sdk.boundary.secrets import Redactor
 from fcon_sdk.changes import Change, Fail, Outcomes, Retry
+from fcon_sdk.connectors import Lookup
 from fcon_sdk.core.route_pieces import RouteShaping, shaped_block
 from fcon_sdk.core.sending import outcomes_of
 from fcon_sdk.settings import Settings
+from fcon_server.data import lookups
+from fcon_server.data.lookups import DatasetLookup, PinnedLookups
 from fcon_server.data.snapshot import SnapshotError
 from fcon_server.delivery import ledger, listing, operating, order, outgoing, parents, recording, sending
 from fcon_server.delivery.ledger import Delivery, DeliveryState, StateMoveError
@@ -63,16 +67,31 @@ UNSHAPED = RouteShaping((), (), "")  # a route without transforms: it sends each
 
 
 class DestinationContext:
-    """The `ctx` a destination's call gets: its settings in force, a logger by the route's name, the clock."""
+    """The `ctx` a route's transforms and destination get: settings in force, a logger by the route's name, the clock, lookups."""
 
     def __init__(self, settings: Settings | None, name: str) -> None:
         self.settings = settings
         self.log = logging.getLogger(f"fcon.flow.{name}")
         self.cancelled = False
+        self._lookups: PinnedLookups | None = None
 
     def clock(self) -> datetime:
         """The time now, in UTC."""
         return datetime.now(UTC)
+
+    def looking_up(self, lookups: PinnedLookups) -> Self:
+        """This context, set to answer lookups as the delivery being sent pinned them."""
+        self._lookups = lookups
+        return self
+
+    def lookup(self, name: str) -> Lookup:
+        """The dataset `name`'s records by key, as the delivery being sent pinned it (route-transforms, decision 4).
+
+        Raises `KeyError`, a programming error of the transform, outside a delivery.
+        """
+        if self._lookups is None:
+            raise KeyError(f"no dataset {name} to look up outside a delivery")
+        return DatasetLookup(self._lookups, name)
 
 
 @dataclass(frozen=True)
@@ -83,6 +102,7 @@ class Sender:
     ctx: DestinationContext
     mask: Redactor
     shaping: RouteShaping = UNSHAPED
+    package: str = ""  # the project's package, whose datasets its transforms look up
 
 
 @dataclass(frozen=True)
@@ -152,7 +172,9 @@ def _sender(
     if destination.settings is not None:
         resolved = destination.settings.resolve(project=run_values(project).get(local, {}), secrets=secrets)
         settings = resolved.values
-    return Sender(destination, DestinationContext(settings, local), Redactor(secrets.values()), shaping)
+    return Sender(
+        destination, DestinationContext(settings, local), Redactor(secrets.values()), shaping, project.package
+    )
 
 
 def deliver(settings: DatabaseSettings, name: str, folder: Path, out: TextIO) -> int:
@@ -278,7 +300,8 @@ def send_block(session: Session, attempt: Started, block: sending.BlockToSend) -
     if to_send.changes:
         with sending.KeptAlive(store, context, attempt, every=LEASE / 3):
             if not reversing:  # a reverse sends the pieces the ledger recorded, never transformed again
-                to_send = shaped_block(to_send, sender.shaping, sender.ctx)
+                pinned = PinnedLookups(store, context, sender.package, lookups.of_delivery(attempt.delivery_id))
+                to_send = shaped_block(to_send, sender.shaping, sender.ctx.looking_up(pinned))
             outcomes = outcomes_of(sender.destination, sender.ctx, to_send, reversing=reversing)
     if reversing:  # a reverse records no block: it is sent whole again when cut short
         return

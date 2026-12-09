@@ -95,7 +95,8 @@ class Warehouse(fc.Destination):
             for change in block.changes:
                 seen = {"route": self.name, "kind": block.kind, "key": change.key}
                 deleted = {"op": "delete"} if change.op == "delete" else {}
-                sent.write(json.dumps(seen | deleted) + "\\n")
+                noted = {"note": change.record["note"]} if change.record and "note" in change.record else {}
+                sent.write(json.dumps(seen | deleted | noted) + "\\n")
                 status = "refused" if _marker("refuse-" + change.key) else "applied"
                 outcomes[change.change_id] = fc.Outcome(status, dest_id="W-" + change.key, reason="no such sku")
         return fc.Outcomes(outcomes)
@@ -133,6 +134,15 @@ def broken(change, ctx):
     if _marker("broken-transform"):
         raise TypeError("order " + change.key + " cannot be shaped")
     return change
+
+
+@warehouse.transform
+def noted(change, ctx):
+    """With the marker "noted", the note of the order's line, looked up in the dataset "lines" (or "nowhere")."""
+    if not _marker("noted") or change.op == "delete":
+        return change
+    line = ctx.lookup("nowhere" if _marker("nowhere") else "lines").get(str(change.record["line_id"]))
+    return fc.Change(change.change_id, change.op, change.key, {**change.record, "note": line["note"]}, change.idem_key)
 lines_flow = fc.Flow(
     "lines-out",
     lines,
@@ -410,6 +420,42 @@ def test_a_routes_transform_error_fails_the_delivery_logged_by_its_kind(
     assert code == 1
     assert "a route transform failed with TypeError" in caplog.text
     assert "1001" not in caplog.text
+
+
+def test_a_routes_transform_looks_up_another_dataset_of_the_package(fcon: Fcon, project: Path):
+    (project / "noted").touch()
+    read(fcon, project, "lines", {"line_id": 1, "order_id": 1001, "note": "gift"})
+    read(fcon, project, "orders", {"order_id": 1001, "line_id": 1})
+
+    fcon("data", "deliver", WAREHOUSE)
+
+    assert [each.get("note") for each in sent(project)] == ["gift"]
+
+
+def test_a_delivery_tried_again_looks_up_what_its_first_attempt_did(fcon: Fcon, project: Path):
+    (project / "noted").touch()
+    read(fcon, project, "lines", {"line_id": 1, "order_id": 1001, "note": "gift"})
+    read(fcon, project, "orders", {"order_id": 1001, "line_id": 1})
+    (project / "retry").touch()
+    fcon("data", "deliver", WAREHOUSE)
+    (project / "retry").unlink()
+    read(fcon, project, "lines", {"line_id": 1, "order_id": 1001, "note": "wrapped"})
+
+    fcon("data", "deliver", WAREHOUSE)
+
+    assert [each.get("note") for each in sent(project)] == ["gift"]
+
+
+def test_a_lookup_of_a_dataset_the_package_has_none_of_fails_the_delivery_naming_it(fcon: Fcon, project: Path):
+    (project / "noted").touch()
+    (project / "nowhere").touch()
+    read(fcon, project, "orders", {"order_id": 1001, "line_id": 1})
+
+    code, _, _ = fcon("data", "deliver", WAREHOUSE)
+
+    assert code == delivering.SOME_FAILED
+    [attempt] = deliveries(fcon)[0]["attempts"]
+    assert attempt["error_message"] == "'no dataset nowhere to look up'"
 
 
 def test_the_lease_is_renewed_while_a_block_is_in_flight(fcon: Fcon, project: Path, monkeypatch: pytest.MonkeyPatch):
@@ -803,3 +849,8 @@ def test_the_help_says_workers_deliver_and_this_command_sends_without_one(capsys
 
     text = " ".join(capsys.readouterr().out.split())
     assert "without a worker" in text and "On workers, the deliver task does this" in text
+
+
+def test_a_lookup_outside_a_delivery_is_a_programming_error():
+    with pytest.raises(KeyError, match="no dataset lines to look up outside a delivery"):
+        delivering.DestinationContext(None, "warehouse").lookup("lines")
