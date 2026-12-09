@@ -166,6 +166,53 @@ def release(tx: Transaction, owner: Owner) -> None:
         snapshot.unpin(tx, held.dataset_id, held.snapshot_pin_id)
 
 
+@dataclass(frozen=True)
+class LookedUp:
+    """A dataset an owner looked up, as shown: its full name, its version at the pinned commit, and that commit.
+
+    `version` is the number of the dataset's newest version at or below the commit; None before its first.
+    """
+
+    dataset: str
+    version: int | None
+    commit: int
+
+
+@dataclass(frozen=True)
+class _LookedUpRow:
+    """A lookup pin as shown, with its owner's id."""
+
+    owner_id: UUID
+    dataset: str
+    version: int | None
+    commit: int
+
+
+_LOOKED_UP_COLUMNS = """
+    e.name AS dataset, p.commit_number AS commit,
+    (SELECT v.number FROM fcon.version v
+     WHERE v.tenant_id = %(tenant_id)s AND v.dataset_id = p.dataset_id AND v.commit_number <= p.commit_number
+     ORDER BY v.commit_number DESC LIMIT 1) AS version
+    FROM fcon.lookup_pin p JOIN fcon.catalog_entry e ON e.tenant_id = %(tenant_id)s AND e.id = p.dataset_id
+"""
+_LOOKED_UP: dict[OwnerColumn, LiteralString] = {
+    "delivery_id": "SELECT p.delivery_id AS owner_id,"
+    + _LOOKED_UP_COLUMNS
+    + "WHERE p.tenant_id = %(tenant_id)s AND p.delivery_id = ANY(%(owner_ids)s) ORDER BY e.name",
+    "read_id": "SELECT p.read_id AS owner_id,"
+    + _LOOKED_UP_COLUMNS
+    + "WHERE p.tenant_id = %(tenant_id)s AND p.read_id = ANY(%(owner_ids)s) ORDER BY e.name",
+}
+
+
+def looked_up(tx: Transaction, column: OwnerColumn, owner_ids: Sequence[UUID]) -> dict[UUID, list[LookedUp]]:
+    """What each of these deliveries, or reads, looked up, by its id, each dataset by name; an owner that looked nothing up is left out."""
+    found: dict[UUID, list[LookedUp]] = {}
+    for row in tx.fetch_all(_LookedUpRow, _LOOKED_UP[column], {"owner_ids": list(owner_ids)}):
+        found.setdefault(row.owner_id, []).append(LookedUp(row.dataset, row.version, row.commit))
+    return found
+
+
 class LookupFailedError(Exception):
     """A lookup that cannot be answered; the message names the dataset as package code named it, and nothing more."""
 

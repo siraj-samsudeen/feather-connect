@@ -127,6 +127,45 @@ def test_versions_with_records_lists_what_each_version_changed(
     ]
 
 
+def test_versions_with_records_says_what_each_versions_read_looked_up_before_its_records(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+    read(capsys, tmp_path, an_order(1001, amount="11.00"))
+    with psycopg.connect(database) as connection:  # the second read's transforms looked up the orders at commit 1
+        connection.execute(
+            "INSERT INTO fcon.lookup_pin (tenant_id, id, read_id, dataset_id, commit_number, created_at, created_by,"
+            " updated_at, updated_by, row_version)"
+            " SELECT tenant_id, gen_random_uuid(), read_id, dataset_id, 1, now(), 'system:test', now(), 'system:test', 1"
+            " FROM fcon.version WHERE number = 2"
+        )
+
+    _, out, _ = fcon(capsys, "data", "versions", DATASET, "--records")
+
+    assert [line for line in out.splitlines() if line.startswith("    ")] == [
+        "    1001 added",
+        f"    looked up {DATASET} as of version 1 (commit 1)",
+        "    1001 changed",
+    ]
+
+
+def test_a_dataset_looked_up_before_its_first_version_is_said_to_have_none(
+    database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
+):
+    read(capsys, tmp_path, an_order(1001))
+    with psycopg.connect(database) as connection:  # the read's transforms looked up the orders before any commit
+        connection.execute(
+            "INSERT INTO fcon.lookup_pin (tenant_id, id, read_id, dataset_id, commit_number, created_at, created_by,"
+            " updated_at, updated_by, row_version)"
+            " SELECT tenant_id, gen_random_uuid(), read_id, dataset_id, 0, now(), 'system:test', now(), 'system:test', 1"
+            " FROM fcon.version WHERE number = 1"
+        )
+
+    _, out, _ = fcon(capsys, "data", "versions", DATASET, "--records")
+
+    assert f"    looked up {DATASET} as of no version (commit 0)" in out.splitlines()
+
+
 def test_a_slice_whose_only_read_was_refused_has_no_versions(
     database: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ):

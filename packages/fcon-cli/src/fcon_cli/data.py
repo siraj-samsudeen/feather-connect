@@ -299,8 +299,16 @@ def _check_kept(store: Store, context: Context, options: ReadOptions, given: Dat
 # -- fcon data versions -------------------------------------------------------
 
 
+def _version_text(number: int | None) -> str:
+    """A looked-up dataset's version as a line names it: its number, or none before its first."""
+    return "no version" if number is None else f"version {number}"
+
+
 def versions(settings: DatabaseSettings, name: str, out: TextIO, *, with_records: bool = False) -> None:
     """Print on `out` each slice of the dataset by name, then a line per stored version, its records under it.
+
+    With the records, each dataset the version's read looked up comes first, as of the version and
+    commit it was pinned at (route-transforms, decision 4).
 
     Raises ProblemError when the catalog has no dataset of that name.
     """
@@ -320,6 +328,11 @@ def versions(settings: DatabaseSettings, name: str, out: TextIO, *, with_records
                 file=out,
             )
             if with_records:
+                for pin in version.lookups:
+                    print(
+                        f"    looked up {pin.dataset} as of {_version_text(pin.version)} (commit {pin.commit})",
+                        file=out,
+                    )
                 for record in version_records(store, context, dataset, version.id):
                     print(f"    {record.key} {record.change}", file=out)
 

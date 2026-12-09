@@ -15,9 +15,10 @@ import pytest
 from server_kit import Ledger, a_catalog, an_order
 
 from fcon_server.data import lookups
-from fcon_server.data.lookups import DatasetLookup, LookupFailedError, PinnedLookups
+from fcon_server.data.listing import slices_with_versions
+from fcon_server.data.lookups import DatasetLookup, LookedUp, LookupFailedError, PinnedLookups
 from fcon_server.data.reading import start_read
-from fcon_server.delivery import operating
+from fcon_server.delivery import listing, operating
 from fcon_server.delivery.ledger import DeliveryState
 from fcon_server.store.context import Context
 from fcon_server.store.tables import LOOKUP_PIN
@@ -269,3 +270,32 @@ def test_a_dataset_lookup_of_a_dataset_the_package_has_none_of_is_a_programming_
 
     with pytest.raises(KeyError, match="no dataset customers to look up"):
         DatasetLookup(delivery_lookups(warehouse, delivery_id), "customers").get("7")
+
+
+# -- what is shown ----------------------------------------------------------------------------------
+
+
+def test_a_delivery_is_listed_with_the_version_and_commit_of_each_dataset_it_looked_up(warehouse: Ledger):
+    package = package_of(warehouse)
+    delivery_id = warehouse.seal(an_order(1001))
+    delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+    warehouse.read_in(an_order(1001, amount="12.00"))
+
+    found = warehouse.run(lambda tx: listing.deliveries(tx, f"{package}.warehouse"))
+
+    [shown] = [each for each in found.deliveries if each.id == delivery_id]
+    assert shown.lookups == [LookedUp(f"{package}.orders", 1, 1)]
+
+
+def test_a_version_is_listed_with_the_version_and_commit_of_each_dataset_its_read_looked_up(warehouse: Ledger):
+    package = package_of(warehouse)
+    warehouse.read_in(an_order(1001))
+    read = start_read(warehouse.store, warehouse.tenant, warehouse.dataset)
+    owner = lookups.of_read(read.read_id)
+    PinnedLookups(warehouse.store, warehouse.tenant, package, owner).records("orders", ["1001"])
+    read.add([an_order(1002)])
+    read.seal()
+
+    [shown] = slices_with_versions(warehouse.store, warehouse.tenant, warehouse.dataset)
+
+    assert [version.lookups for version in shown.versions] == [[], [LookedUp(f"{package}.orders", 1, 1)]]

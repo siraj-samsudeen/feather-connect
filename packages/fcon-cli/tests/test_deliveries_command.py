@@ -432,6 +432,16 @@ def test_a_routes_transform_looks_up_another_dataset_of_the_package(fcon: Fcon, 
     assert [each.get("note") for each in sent(project)] == ["gift"]
 
 
+def test_a_delivery_lists_what_its_transforms_looked_up(fcon: Fcon, project: Path):
+    (project / "noted").touch()
+    read(fcon, project, "lines", {"line_id": 1, "order_id": 1001, "note": "gift"})
+    read(fcon, project, "orders", {"order_id": 1001, "line_id": 1})
+
+    fcon("data", "deliver", WAREHOUSE)
+
+    assert deliveries(fcon)[0]["lookups"] == [{"dataset": "shop-flows.lines", "version": 1, "commit": 1}]
+
+
 def test_a_delivery_tried_again_looks_up_what_its_first_attempt_did(fcon: Fcon, project: Path):
     (project / "noted").touch()
     read(fcon, project, "lines", {"line_id": 1, "order_id": 1001, "note": "gift"})
