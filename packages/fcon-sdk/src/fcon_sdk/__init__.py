@@ -10,7 +10,7 @@ the command line (ADR 0002).
 from fcon_sdk.catalog import catalog_definitions, write_catalog
 from fcon_sdk.change_detection import Cursor, Events, Full
 from fcon_sdk.changes import Block, Change, ChangeBlock, Fail, Outcome, Outcomes, Retry, SourceChange
-from fcon_sdk.connectors import Context, Destination, Source, implements
+from fcon_sdk.connectors import Context, Destination, Lookup, Source, implements
 from fcon_sdk.contract import CONTRACT, SUPPORTED_CONTRACTS, check_contract
 from fcon_sdk.declarations import Dataset, Flow, ParentRoute, Route
 from fcon_sdk.errors import FlowCodeError
@@ -41,6 +41,7 @@ __all__ = [
     "FlowCodeError",
     "Full",
     "Layer",
+    "Lookup",
     "Outcome",
     "Outcomes",
     "ParentRoute",

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from logging import Logger
 from typing import ClassVar, Literal, Protocol
 
-from fcon_sdk.changes import Block, Change, ChangeBlock, Outcome, Outcomes
+from fcon_sdk.changes import Block, Change, ChangeBlock, Outcome, Outcomes, Record
 from fcon_sdk.settings import Secret, Settings
 from fcon_sdk.values import Partition, Position
 
@@ -34,6 +34,21 @@ _DESCRIBED = (str, int, float, bool, type(None))
 # a mistake (a password in an attribute) never reaches the catalog.
 _SECRET_LOOKING = re.compile(r"password|passwd|secret|token|api_?key|credential|dsn", re.IGNORECASE)
 _URL_WITH_USER = re.compile(r"://[^/\s]*@")
+
+
+class Lookup(Protocol):
+    """Another dataset's records by key, as a transform reads them through `ctx.lookup(name)` (#49 point 5).
+
+    The host's lookup asks the supervisor; the in-memory engine's reads the records the test gave the run.
+    """
+
+    def get(self, key: str) -> Record | None:
+        """The record of `key`, or None when the dataset has none."""
+        ...
+
+    def get_many(self, keys: Sequence[str]) -> dict[str, Record | None]:
+        """The records of `keys`, None for each the dataset has none of."""
+        ...
 
 
 class Context(Protocol):
