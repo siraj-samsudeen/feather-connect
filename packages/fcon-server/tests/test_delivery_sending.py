@@ -143,6 +143,19 @@ def test_a_deleted_record_is_sent_as_a_delete_with_its_last_stored_content(wareh
     ]
 
 
+def test_deletes_of_one_commit_read_its_last_content_once(warehouse: Ledger, monkeypatch: pytest.MonkeyPatch):
+    warehouse.seal(an_order(1001), an_order(1002), an_order(1003))
+    warehouse.move(warehouse.deliveries()[0], "skipped")
+    attempt = warehouse.started(warehouse.seal(an_order(1001), slices=[{"day": "2026-10-18"}]))
+    reads: list[int] = []
+    read_content = sending.content_as_of
+    monkeypatch.setattr(sending, "content_as_of", lambda *args: reads.append(args[3]) or read_content(*args))
+
+    block = warehouse.run(lambda tx: sending.block_changes(tx, attempt, 0))
+
+    assert ([change.key for change in block.changes], reads) == (["1002", "1003"], [1])
+
+
 def test_a_crash_after_a_block_resumes_at_the_next_maybe_sent(
     warehouse: Ledger, database_url: str, set_setting: Callable[[Context, UUID, str, str], None]
 ):

@@ -8,7 +8,7 @@ ledger's `Answer`, with the piece's key and record as sent.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 
 from fcon_sdk.boundary.delivering import SentPiece
@@ -87,15 +87,19 @@ def answers(changes: Sequence[sending.Change], pieces: Sequence[SentPiece], outc
     by_key = {change.key: change for change in changes}
     found: list[Answer] = []
     for piece in pieces:
-        outcome = outcomes[piece.change_id]
-        answered = Answer.to(
-            by_key[key_of(piece.change_id)],
-            outcome.status,
-            dest_id=outcome.dest_id,
-            reason=outcome.reason,
-            payload=piece.record,
-        )
+        source, outcome = by_key[key_of(piece.change_id)], outcomes[piece.change_id]
+        where = (source.block_number, source.row_index, source.commit_number, source.origin)
         found.append(
-            replace(answered, change_id=piece.change_id, op=piece.op, payload=piece.record, sent_key=piece.key)
+            Answer(
+                piece.change_id,
+                source.key,
+                piece.op,
+                piece.record,
+                outcome.status,
+                outcome.dest_id,
+                outcome.reason,
+                *where,
+                sent_key=piece.key,
+            )
         )
     return found

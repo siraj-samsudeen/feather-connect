@@ -30,9 +30,9 @@
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
-- [ ] 3.1 The host's deliver frame answers the pieces it sent (change id, op, key, record) beside the outcomes, masked; the supervisor records outcomes and payloads per piece and refuses a piece whose source key the block did not hold
-- [ ] 3.2 The server builds source changes, not pieces: one per key, a delete carrying the key's last stored content and its stored pieces; the server no longer builds one change per stored row with index 0 only
-- [ ] 3.3 A reverse sends the pieces the ledger recorded, never rerunning the transform
+- [x] 3.1 The host's deliver frame answers the pieces it sent (change id, op, key, record) beside the outcomes, masked; the supervisor records outcomes and payloads per piece and refuses a piece whose source key the block did not hold
+- [x] 3.2 The server builds source changes, not pieces: one per key, a delete carrying the key's last stored content and its stored pieces; the server no longer builds one change per stored row with index 0 only
+- [x] 3.3 A reverse sends the pieces the ledger recorded, never rerunning the transform
 - [ ] 3.4 `fcon.lookup_pin` migration (expand-only; tenant-led indexes on delivery, version, dataset); its snapshot pin removed when the delivery ends applied, skipped, superseded or reversed, and when the version is sealed
 - [ ] 3.5 A lookup of a dataset name another tenant has, or none has, fails the transform naming the dataset, nothing more (Threats); tested
 - [ ] 3.6 The shared contract suite covers a split, a piece that disappears, a delete of a split key and a skipped delete, on both engines
