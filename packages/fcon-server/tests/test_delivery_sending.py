@@ -8,7 +8,7 @@ which every service checks.
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID
@@ -143,21 +143,25 @@ def test_a_deleted_record_is_sent_as_a_delete_with_its_last_stored_content(wareh
     ]
 
 
-def test_deletes_of_one_commit_read_its_last_content_once(warehouse: Ledger, monkeypatch: pytest.MonkeyPatch):
+def test_a_blocks_deletes_of_one_commit_read_only_their_keys_last_content_once(
+    warehouse: Ledger, monkeypatch: pytest.MonkeyPatch
+):
     warehouse.seal(an_order(1001), an_order(1002), an_order(1003))
     warehouse.move(warehouse.deliveries()[0], "skipped")
     attempt = warehouse.started(warehouse.seal(an_order(1001), slices=[{"day": "2026-10-18"}]))
-    reads: list[int] = []
+    reads: list[tuple[int, list[str]]] = []
 
-    def counted(tx: Transaction, dataset: Dataset, partition_id: UUID, commit_number: int) -> snapshot.Content:
-        reads.append(commit_number)
-        return snapshot.content_as_of(tx, dataset, partition_id, commit_number)
+    def counted(
+        tx: Transaction, dataset: Dataset, partition_id: UUID, keys: Collection[str], commit_number: int
+    ) -> snapshot.Content:
+        reads.append((commit_number, sorted(keys)))
+        return snapshot.slice_records_as_of(tx, dataset, partition_id, keys, commit_number)
 
-    monkeypatch.setattr(sending, "content_as_of", counted)
+    monkeypatch.setattr(sending, "slice_records_as_of", counted)
 
     block = warehouse.run(lambda tx: sending.block_changes(tx, attempt, 0))
 
-    assert ([change.key for change in block.changes], reads) == (["1002", "1003"], [1])
+    assert ([change.key for change in block.changes], reads) == (["1002", "1003"], [(1, ["1002", "1003"])])
 
 
 def test_a_crash_after_a_block_resumes_at_the_next_maybe_sent(

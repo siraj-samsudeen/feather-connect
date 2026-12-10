@@ -38,7 +38,7 @@ import psycopg
 from fcon_sdk.core.keys import change_id, record_key
 from fcon_sdk.core.sending import is_maybe_sent
 from fcon_server.data.blocks import BlockRecord, decode_records
-from fcon_server.data.snapshot import SnapshotError, content_as_of
+from fcon_server.data.snapshot import SnapshotError, slice_records_as_of
 from fcon_server.delivery import ledger
 from fcon_server.delivery.ledger import Delivery
 from fcon_server.delivery.order import LEASE, Started
@@ -282,7 +282,7 @@ def block_changes(tx: Transaction, attempt: Started, block: int) -> BlockOfChang
         changes = _state_changes(tx, delivery, block, attempt)
     else:
         changes = _released_changes(tx, delivery, block, attempt.block_size)
-    changes = _with_last_content(tx, delivery, changes, attempt)
+    changes = _with_last_content(tx, delivery, changes)
     if not is_guarded(tx, delivery):
         return BlockOfChanges(block, changes, 0)
     newer = held_newer(tx, delivery.route_id, [(change.change_id, change.commit_number) for change in changes])
@@ -332,26 +332,32 @@ def _recorded_pieces(tx: Transaction, delivery: Delivery, block: int) -> list[Ch
     return pieces
 
 
-def _with_last_content(tx: Transaction, delivery: Delivery, changes: list[Change], attempt: Started) -> list[Change]:
+def _with_last_content(tx: Transaction, delivery: Delivery, changes: list[Change]) -> list[Change]:
     """The changes with each delete carrying its key's last stored content, for the route's transforms (decision 2).
 
     The content is the delivery's slice as of the commit before the delete's own, read once per
-    commit and attempt; a key the slice did not hold then keeps only its key. Raises
-    `SnapshotError` when that state can no longer be read.
+    commit of the block and only for its deletes' keys, and kept no longer than the block; a key
+    the slice did not hold then keeps only its key. A reversing delivery's pieces go as the
+    ledger recorded them, so they are never given it. Raises `SnapshotError` when that state can
+    no longer be read.
     """
-    if not any(change.op == "delete" for change in changes):
+    deletes = [change for change in changes if change.op == "delete"]
+    if not deletes or delivery.state == "reversing":
         return changes
     dataset = dataset_of(tx, delivery.dataset_id)
-    contents: dict[int, dict[str, dict[str, Any]]] = attempt.cache.setdefault("last_content", {})
-    kept: list[Change] = []
-    for change in changes:
-        if change.op == "delete":
-            before = change.commit_number - 1
-            if before not in contents:
-                contents[before] = content_as_of(tx, dataset, delivery.partition_id, before)
-            change = replace(change, fields=contents[before].get(change.key, change.fields))
-        kept.append(change)
-    return kept
+    keys_by_commit: dict[int, set[str]] = {}
+    for change in deletes:
+        keys_by_commit.setdefault(change.commit_number - 1, set()).add(change.key)
+    contents = {
+        before: slice_records_as_of(tx, dataset, delivery.partition_id, keys, before)
+        for before, keys in keys_by_commit.items()
+    }
+    return [
+        replace(change, fields=contents[change.commit_number - 1].get(change.key, change.fields))
+        if change.op == "delete"
+        else change
+        for change in changes
+    ]
 
 
 def is_guarded(tx: Transaction, delivery: Delivery) -> bool:

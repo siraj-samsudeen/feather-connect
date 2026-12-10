@@ -287,6 +287,19 @@ def test_a_reverse_sends_the_pieces_the_ledger_recorded_never_the_record_again(r
     ]
 
 
+def test_a_reverse_sends_a_pieces_delete_as_recorded_never_with_the_keys_last_content(reversible: Ledger):
+    reversible.seal(an_order(1001, amount="10.00"))
+    reversible.move(reversible.deliveries()[0], "skipped")
+    delivery_id = reversible.seal(an_order(1001, amount="12.00"))
+    split_into_lines(reversible, delivery_id)
+    reversible.run(lambda tx: operating.reverse(tx, delivery_id, "posted twice"))
+    attempt = reversible.started(delivery_id)
+
+    changes = reversible.run(lambda tx: sending.block_changes(tx, attempt, 0)).changes
+
+    assert [each.fields for each in changes if each.op == "delete"] == [{}]
+
+
 def test_a_reverse_sends_a_pieces_delete_without_a_record(reversible: Ledger):
     delivery_id = reversible.seal(an_order(1001))
     split_into_lines(reversible, delivery_id)
