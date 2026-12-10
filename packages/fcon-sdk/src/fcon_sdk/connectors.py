@@ -144,7 +144,9 @@ class Destination(_Connector):
         """The outcome of a change an earlier attempt may have sent, found at the destination by its `change_id`.
 
         Required when `repeat_safe` is "search_first". None when it was not sent; for a delete,
-        `already_current` when the record is gone.
+        `already_current` when the record is gone. Search by `change_id`, never by `key`: the
+        pieces of a record a route transform split share its key (`1001#0`, `1001#1`), so a search
+        by key would answer for a piece never sent. The connector kit's checks catch it.
         """
         raise NotImplementedError
 
