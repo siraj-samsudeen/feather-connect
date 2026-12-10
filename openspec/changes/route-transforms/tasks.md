@@ -19,9 +19,9 @@
 
 ### Pinned lookups (Postgres engine)
 
-- [ ] 2.11 route-transforms "A retry still sends the name the first attempt saw": route transforms in the host's deliver frame (decision 1); `fcon.lookup_pin` and the supervisor's lookup answers during deliveries (decision 4); the pin shown with the delivery — red → green → commit
-- [ ] 2.12 route-transforms "A replay sends the name the first delivery saw": a replay copies its delivery's pins — red → green → commit
-- [ ] 2.13 route-transforms "A version says which customers it was cleaned with": lookups answered during reads, pinned per read and shown with the version — red → green → commit
+- [x] 2.11 route-transforms "A retry still sends the name the first attempt saw": route transforms in the host's deliver frame (decision 1); `fcon.lookup_pin` and the supervisor's lookup answers during deliveries (decision 4); the pin shown with the delivery — red → green → commit
+- [x] 2.12 route-transforms "A replay sends the name the first delivery saw": a replay copies its delivery's pins — red → green → commit
+- [x] 2.13 route-transforms "A version says which customers it was cleaned with": lookups answered during reads, pinned per read and shown with the version — red → green → commit
 
 ### The check
 
@@ -33,8 +33,8 @@
 - [x] 3.1 The host's deliver frame answers the pieces it sent (change id, op, key, record) beside the outcomes, masked; the supervisor records outcomes and payloads per piece and refuses a piece whose source key the block did not hold
 - [x] 3.2 The server builds source changes, not pieces: one per key, a delete carrying the key's last stored content and its stored pieces; the server no longer builds one change per stored row with index 0 only
 - [x] 3.3 A reverse sends the pieces the ledger recorded, never rerunning the transform
-- [ ] 3.4 `fcon.lookup_pin` migration (expand-only; tenant-led indexes on delivery, version, dataset); its snapshot pin removed when the delivery ends applied, skipped, superseded or reversed, and when the version is sealed
-- [ ] 3.5 A lookup of a dataset name another tenant has, or none has, fails the transform naming the dataset, nothing more (Threats); tested
+- [x] 3.4 `fcon.lookup_pin` migration (expand-only; tenant-led indexes on delivery, version, dataset); its snapshot pin removed when the delivery ends applied, skipped, superseded or reversed, and when the version is sealed
+- [x] 3.5 A lookup of a dataset name another tenant has, or none has, fails the transform naming the dataset, nothing more (Threats); tested
 - [ ] 3.6 The shared contract suite covers a split, a piece that disappears, a delete of a split key and a skipped delete, on both engines
 - [ ] 3.7 The connector kit's `find()` by `change_id` for a split piece (#49 round 6, level 3) documented and tested
 - [ ] 3.8 Logs: a route transform's error with its route and kind; each lookup pin made, with dataset and commit number; piece deletes counted per block; never a record or key (tested)
