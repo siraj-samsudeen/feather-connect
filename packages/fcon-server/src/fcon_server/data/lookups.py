@@ -61,27 +61,38 @@ _DATASET_NAMED = """
 
 @dataclass(frozen=True)
 class _Pinned:
-    """The commit a lookup pin fixes."""
+    """A lookup pin: the commit it fixes, and the snapshot pin keeping that commit readable, None once let go."""
 
+    id: UUID
     commit_number: int
+    snapshot_pin_id: UUID | None
+    row_version: int
 
 
 _PINNED: dict[OwnerColumn, LiteralString] = {
     "delivery_id": """
-        SELECT commit_number FROM fcon.lookup_pin
-        WHERE tenant_id = %(tenant_id)s AND delivery_id = %(owner_id)s AND dataset_id = %(dataset_id)s
+        SELECT id, commit_number, snapshot_pin_id, row_version FROM fcon.lookup_pin
+        WHERE tenant_id = %(tenant_id)s AND delivery_id = %(owner_id)s AND dataset_id = %(dataset_id)s FOR UPDATE
     """,
     "read_id": """
-        SELECT commit_number FROM fcon.lookup_pin
-        WHERE tenant_id = %(tenant_id)s AND read_id = %(owner_id)s AND dataset_id = %(dataset_id)s
+        SELECT id, commit_number, snapshot_pin_id, row_version FROM fcon.lookup_pin
+        WHERE tenant_id = %(tenant_id)s AND read_id = %(owner_id)s AND dataset_id = %(dataset_id)s FOR UPDATE
     """,
 }
 
 
-def _pinned(tx: Transaction, owner: Owner, dataset_id: UUID) -> int | None:
-    """The commit the owner's pin of the dataset fixes; None before its first lookup."""
-    found = tx.fetch_one(_Pinned, _PINNED[owner.column], {"owner_id": owner.id, "dataset_id": dataset_id})
-    return None if found is None else found.commit_number
+def _pinned(tx: Transaction, owner: Owner, dataset_id: UUID) -> _Pinned | None:
+    """The owner's pin of the dataset, its row locked until the transaction ends; None before its first lookup."""
+    return tx.fetch_one(_Pinned, _PINNED[owner.column], {"owner_id": owner.id, "dataset_id": dataset_id})
+
+
+def _held_again(tx: Transaction, owner: Owner, dataset_id: UUID, pinned: _Pinned) -> None:
+    """Gives a lookup pin whose snapshot pin was let go a new one at its commit: a cleaned-up read is tried again.
+
+    If compaction removed that state meanwhile, reading it fails saying so, never giving newer state.
+    """
+    pin_id = snapshot.pin(tx, dataset_id, pinned.commit_number, _pin_reason(owner))
+    tx.update(LOOKUP_PIN, {"id": pinned.id}, {"snapshot_pin_id": pin_id}, pinned.row_version)
 
 
 def _pin_reason(owner: Owner) -> str:
@@ -239,13 +250,18 @@ class PinnedLookups:
             return snapshot.records_as_of(tx, looked_up, keys, self._commit(tx, looked_up, dataset))
 
     def _commit(self, tx: Transaction, dataset: Dataset, name: str) -> int:
-        """The commit the owner's lookups of the dataset read: its pin's, else the dataset's last, pinned now and logged."""
+        """The commit the owner's lookups of the dataset read: its pin's, else the dataset's last, pinned now and logged.
+
+        A pin whose snapshot pin was let go, by a read cleaned up before this retry, holds its commit again.
+        """
         found = _pinned(tx, self._owner, dataset.id)
         if found is not None:
-            return found
+            if found.snapshot_pin_id is None:
+                _held_again(tx, self._owner, dataset.id, found)
+            return found.commit_number
         made = _pin(tx, self._owner, dataset)
         if made is None:  # another attempt pinned it first: its commit is read
-            return cast(int, _pinned(tx, self._owner, dataset.id))
+            return cast(_Pinned, _pinned(tx, self._owner, dataset.id)).commit_number
         log.info(
             "tenant %s: %s pinned %s.%s at commit %d",
             self._context.tenant_id,

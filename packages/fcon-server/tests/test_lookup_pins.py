@@ -252,6 +252,35 @@ def test_a_sealed_read_lets_its_lookups_snapshot_pins_go(warehouse: Ledger):
     assert snapshot_pins_of(warehouse) == 0
 
 
+def read_lookups(warehouse: Ledger, read_id: UUID) -> PinnedLookups:
+    """The lookups of the read, as its package looks datasets up."""
+    return PinnedLookups(warehouse.store, warehouse.tenant, package_of(warehouse), lookups.of_read(read_id))
+
+
+def test_a_cleaned_up_read_lets_its_lookups_snapshot_pins_go(warehouse: Ledger):
+    warehouse.read_in(an_order(1001))
+    read = start_read(warehouse.store, warehouse.tenant, warehouse.dataset)
+    read_lookups(warehouse, read.read_id).records("orders", ["1001"])
+    read.add([an_order(1002)])
+
+    read.clean_up()
+
+    assert snapshot_pins_of(warehouse) == 0
+
+
+def test_a_read_retried_after_its_clean_up_holds_the_commit_its_first_attempt_pinned(warehouse: Ledger):
+    warehouse.read_in(an_order(1001, amount="10.00"))
+    read = start_read(warehouse.store, warehouse.tenant, warehouse.dataset)
+    read_lookups(warehouse, read.read_id).records("orders", ["1001"])
+    read.clean_up()
+    warehouse.read_in(an_order(1001, amount="12.00"))
+
+    found = read_lookups(warehouse, read.read_id).records("orders", ["1001"])
+
+    assert amounts(found) == {"1001": "10.00"}
+    assert snapshot_pins_of(warehouse) == 1
+
+
 # -- a lookup in the hub's own process (`fcon data deliver`) ----------------------------------------
 
 
