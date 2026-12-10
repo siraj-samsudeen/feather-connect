@@ -4,7 +4,8 @@ The hub cannot know which datasets a transform looks up without running it, so t
 of a dataset by a delivery or a read pins that dataset's last commit number: one `lookup_pin` row
 per owner and dataset, read first and else written with `ON CONFLICT DO NOTHING` and read back,
 so a retry, and an attempt racing this one, get the same number. A snapshot pin keeps that state
-readable. Lookups are answered from the snapshot as of the pinned commit.
+readable. Lookups are answered from the snapshot as of the pinned commit. A delivery that has
+ended, or a read sealed, looks nothing up: its snapshot pins were let go (`release`).
 
 A dataset is named as package code names it, in its own package: "customers" is
 `<package>.customers`, found only in the context's tenant (convention 11).
@@ -19,6 +20,7 @@ from uuid import UUID
 from fcon_sdk.changes import Record
 from fcon_server.data import snapshot
 from fcon_server.data.versions import Dataset
+from fcon_server.delivery import ledger
 from fcon_server.delivery.routes import dataset_of
 from fcon_server.store.context import Context
 from fcon_server.store.tables import LOOKUP_PIN
@@ -93,6 +95,34 @@ def _held_again(tx: Transaction, owner: Owner, dataset_id: UUID, pinned: _Pinned
     """
     pin_id = snapshot.pin(tx, dataset_id, pinned.commit_number, _pin_reason(owner))
     tx.update(LOOKUP_PIN, {"id": pinned.id}, {"snapshot_pin_id": pin_id}, pinned.row_version)
+
+
+@dataclass(frozen=True)
+class _State:
+    """A delivery's state."""
+
+    state: str
+
+
+# Shared, so a move to a final state, which lets the delivery's pins go, waits for this lookup's pin.
+_DELIVERY_STATE = """
+    SELECT state FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND id = %(owner_id)s FOR SHARE
+"""
+_READ_SEALED = """
+    SELECT 'sealed' AS state FROM fcon.version
+    WHERE tenant_id = %(tenant_id)s AND read_id = %(owner_id)s AND state = 'sealed' LIMIT 1
+"""
+
+
+def _ended(tx: Transaction, owner: Owner) -> str | None:
+    """Why the owner looks nothing up any more: a delivery in a final state, or a read sealed; None while it may.
+
+    Its snapshot pins were let go then, so a pin taken now would never be.
+    """
+    if owner.column == "delivery_id":
+        found = tx.fetch_one(_State, _DELIVERY_STATE, {"owner_id": owner.id})
+        return "the delivery has ended" if found is not None and found.state in ledger.FINAL else None
+    return "the read is sealed" if tx.fetch_one(_State, _READ_SEALED, {"owner_id": owner.id}) else None
 
 
 def _pin_reason(owner: Owner) -> str:
@@ -225,7 +255,7 @@ def looked_up(tx: Transaction, column: OwnerColumn, owner_ids: Sequence[UUID]) -
 
 
 class LookupFailedError(Exception):
-    """A lookup that cannot be answered; the message names the dataset as package code named it, and nothing more."""
+    """A lookup that cannot be answered; the message names the dataset as package code named it, and why."""
 
 
 class PinnedLookups:
@@ -240,14 +270,20 @@ class PinnedLookups:
     def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
         """The records of `keys` the dataset held at the owner's pinned commit, by key; a key it had none of is left out.
 
-        Raises `LookupFailedError` for a dataset the package has none of in the tenant.
+        Raises `LookupFailedError` for a dataset the package has none of in the tenant, an owner
+        that has ended (its pins let go), and a state compaction removed since it was pinned.
         """
         with self._store.transaction(self._context) as tx:
+            if (why := _ended(tx, self._owner)) is not None:
+                raise LookupFailedError(f"no lookup of {dataset}: {why}")
             found = tx.fetch_one(_Id, _DATASET_NAMED, {"name": f"{self._package}.{dataset}"})
             if found is None:
                 raise LookupFailedError(f"no dataset {dataset} to look up")
             looked_up = dataset_of(tx, found.id)
-            return snapshot.records_as_of(tx, looked_up, keys, self._commit(tx, looked_up, dataset))
+            try:
+                return snapshot.records_as_of(tx, looked_up, keys, self._commit(tx, looked_up, dataset))
+            except snapshot.SnapshotError as err:
+                raise LookupFailedError(f"{dataset} cannot be looked up as pinned: {err}") from None
 
     def _commit(self, tx: Transaction, dataset: Dataset, name: str) -> int:
         """The commit the owner's lookups of the dataset read: its pin's, else the dataset's last, pinned now and logged.

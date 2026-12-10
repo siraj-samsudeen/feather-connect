@@ -14,7 +14,7 @@ from uuid import UUID
 import pytest
 from server_kit import Ledger, a_catalog, an_order
 
-from fcon_server.data import lookups
+from fcon_server.data import lookups, snapshot
 from fcon_server.data.listing import slices_with_versions
 from fcon_server.data.lookups import DatasetLookup, LookedUp, LookupFailedError, PinnedLookups
 from fcon_server.data.reading import start_read
@@ -237,6 +237,56 @@ def test_a_replay_reads_what_the_delivery_it_replays_looked_up(warehouse: Ledger
     assert snapshot_pins_of(warehouse) == 1
 
 
+# -- an owner that has ended looks nothing up -------------------------------------------------------
+
+
+@pytest.mark.parametrize("looked_up_before", [False, True], ids=["first lookup", "pinned before"])
+def test_a_lookup_by_a_delivery_that_has_ended_fails_taking_no_snapshot_pin(warehouse: Ledger, looked_up_before: bool):
+    delivery_id = warehouse.seal(an_order(1001))
+    if looked_up_before:
+        delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+    warehouse.apply(delivery_id)
+
+    with pytest.raises(LookupFailedError, match="no lookup of orders: the delivery has ended"):
+        delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    assert snapshot_pins_of(warehouse) == 0
+
+
+@dataclass(frozen=True)
+class _Slice:
+    id: UUID
+
+
+def slice_of_day(warehouse: Ledger, day: str) -> UUID:
+    """The id of the dataset's slice of that day."""
+    found = warehouse.run(
+        lambda tx: tx.fetch_one(
+            _Slice,
+            "SELECT id FROM fcon.partition WHERE tenant_id = %(tenant_id)s AND dataset_id = %(dataset_id)s"
+            " AND \"values\" ->> 'day' = %(day)s",
+            {"dataset_id": warehouse.dataset_id, "day": day},
+        )
+    )
+    assert found is not None
+    return found.id
+
+
+def test_a_lookup_of_state_compaction_removed_fails_naming_why(warehouse: Ledger):
+    warehouse.read_in(an_order(2002, day="2026-10-19", amount="10.00"))
+    looked_up_slice = slice_of_day(warehouse, "2026-10-19")
+    snapshot.compact(warehouse.store, warehouse.tenant, warehouse.dataset, looked_up_slice)
+    delivery_id = warehouse.seal(an_order(1001, day="2026-10-18"))
+    delivery_lookups(warehouse, delivery_id).records("orders", ["2002"])
+    warehouse.apply(delivery_id)
+    warehouse.read_in(an_order(2002, day="2026-10-19", amount="12.00"))
+    snapshot.compact(warehouse.store, warehouse.tenant, warehouse.dataset, looked_up_slice)
+    replay = warehouse.run(lambda tx: operating.replay(tx, delivery_id, "the warehouse lost it"))
+
+    with pytest.raises(LookupFailedError, match="orders cannot be looked up as pinned: the base of .* is expired"):
+        delivery_lookups(warehouse, replay).records("orders", ["2002"])
+
+
 # -- a read -----------------------------------------------------------------------------------------
 
 
@@ -279,6 +329,18 @@ def test_a_read_retried_after_its_clean_up_holds_the_commit_its_first_attempt_pi
 
     assert amounts(found) == {"1001": "10.00"}
     assert snapshot_pins_of(warehouse) == 1
+
+
+def test_a_lookup_by_a_sealed_read_fails_taking_no_snapshot_pin(warehouse: Ledger):
+    warehouse.read_in(an_order(1001))
+    read = start_read(warehouse.store, warehouse.tenant, warehouse.dataset)
+    read.add([an_order(1002)])
+    read.seal()
+
+    with pytest.raises(LookupFailedError, match="no lookup of orders: the read is sealed"):
+        read_lookups(warehouse, read.read_id).records("orders", ["1001"])
+
+    assert snapshot_pins_of(warehouse) == 0
 
 
 # -- a lookup in the hub's own process (`fcon data deliver`) ----------------------------------------
