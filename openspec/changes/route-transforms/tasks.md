@@ -1,6 +1,6 @@
 ## 1. First-time setup — only what this change adds to `acceptance-tests/`
 
-- [ ] 1.1 The flow-tests page object learns: orders with a total, a customer and items; a route's record transform (to cents, leave out test orders, split per item with or without deletes, send under a made key, add the customer's name) and table transform (round totals); another dataset given to the run; what a route received per line or key, deletes included. The delivery project and `support/engine_work.py` learn: a route transform that adds the customer's name, a dataset transform that does the same, a customers dataset with versions, a delivery's and a version's lookup pins. The project-commands page object learns: change the dataset transform with or without raising `transform_version`. The texts the steps rely on live in the page objects
+- [x] 1.1 The flow-tests page object learns: orders with a total, a customer and items; a route's record transform (to cents, leave out test orders, split per item with or without deletes, send under a made key, add the customer's name) and table transform (round totals); another dataset given to the run; what a route received per line or key, deletes included. The delivery project and `support/engine_work.py` learn: a route transform that adds the customer's name, a dataset transform that does the same, a customers dataset with versions, a delivery's and a version's lookup pins. The project-commands page object learns: change the dataset transform with or without raising `transform_version`. The texts the steps rely on live in the page objects
 
 ## 2. Step definitions — one task per pending step group; each = fails for the right reason → implement → passes → commit
 
@@ -39,5 +39,5 @@
 - [ ] 3.7 The connector kit's `find()` by `change_id` for a split piece (#49 round 6, level 3) documented and tested
 - [ ] 3.8 Logs: a route transform's error with its route and kind; each lookup pin made, with dataset and commit number; piece deletes counted per block; never a record or key (tested)
 - [ ] 3.9 Docs: `docs/requirements.md` § 7 rows R4.1 and R4.3 (convention 18), `docs/architecture.md` (lookups at the pinned commit), the decorators' descriptions (a transform should not read the clock)
-- [ ] 3.10 Comment on issue 55 asking the owner to move derived datasets (R4.4) to issue 56 or after it, once the human agrees to post it
+- [x] 3.10 Comment on issue 55 asking the owner to move derived datasets (R4.4) to issue 56 or after it, once the human agrees to post it
 - [ ] 3.11 `openspec validate route-transforms --type change --strict` before archive
