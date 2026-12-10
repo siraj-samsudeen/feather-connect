@@ -1,6 +1,7 @@
 """Tests of `fcon check`: every finding about the project's files and declarations, offline (design decision 5)."""
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -288,3 +289,28 @@ def test_a_transform_changed_without_a_new_version_is_a_warning(project: Path, f
             "fix": "If the change should remake stored records, raise the dataset's transform_version.",
         }
     ]
+
+
+def test_a_changed_transform_with_a_raised_version_is_no_warning(project: Path, fcon: Fcon) -> None:
+    _built(project)
+    _edit(project, "return change\n", _TRANSFORM_DOES_NOW + "\n")
+    _edit(project, "change=fc.Full()", _RAISED)
+
+    assert _codes(fcon) == []
+
+
+def test_a_catalog_that_cannot_be_read_is_no_warning(project: Path, fcon: Fcon) -> None:
+    _built(project).write_text('{"datasets": "none"}', encoding="utf-8")
+    _edit(project, "return change\n", _TRANSFORM_DOES_NOW + "\n")
+
+    assert _codes(fcon) == []
+
+
+def test_the_transforms_are_compared_with_the_newest_build(project: Path, fcon: Fcon) -> None:
+    older = _built(project, "shop-flows-0.0.9.catalog.json")
+    _edit(project, "return change\n", _TRANSFORM_DOES_NOW + "\n")
+    newer = project / "dist" / "shop-flows-0.1.0.catalog.json"
+    write_catalog(newer, declarations(Project(project, "shop-flows", "0.1.0")), package="shop-flows", version="0.1.0")
+    os.utime(older, (0, 0))
+
+    assert _codes(fcon) == []
