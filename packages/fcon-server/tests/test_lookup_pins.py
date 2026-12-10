@@ -18,11 +18,12 @@ from fcon_server.data import lookups, snapshot
 from fcon_server.data.listing import slices_with_versions
 from fcon_server.data.lookups import DatasetLookup, LookedUp, LookupFailedError, PinnedLookups
 from fcon_server.data.reading import start_read
+from fcon_server.data.versions import Dataset
 from fcon_server.delivery import listing, operating
 from fcon_server.delivery.ledger import DeliveryState
 from fcon_server.store.context import Context
 from fcon_server.store.tables import LOOKUP_PIN
-from fcon_server.store.transaction import Store
+from fcon_server.store.transaction import Store, Transaction
 
 pytestmark = pytest.mark.database
 
@@ -273,6 +274,35 @@ def test_a_later_lookup_of_the_attempt_answers_from_what_its_first_read(warehous
     found = attempts_lookups.records("orders", ["1001"])
 
     assert amounts(found) == {"1001": "10.00"}
+
+
+@dataclass(frozen=True)
+class _Id:
+    id: UUID
+
+
+# What an attempt's lease renewal takes on its delivery's row, failing at once when another holds it.
+_LOCK_NOW = "SELECT id FROM fcon.delivery WHERE tenant_id = %(tenant_id)s AND id = %(id)s FOR UPDATE NOWAIT"
+
+
+def test_a_deliverys_row_is_not_locked_while_its_lookup_reads_the_dataset(
+    warehouse: Ledger, monkeypatch: pytest.MonkeyPatch
+):
+    delivery_id = warehouse.seal(an_order(1001))
+    real = snapshot.dataset_as_of
+    renewals: list[UUID] = []
+
+    def read_while_renewing(tx: Transaction, dataset: Dataset, commit_number: int) -> snapshot.Content:
+        locked = warehouse.run(lambda other: other.fetch_one(_Id, _LOCK_NOW, {"id": delivery_id}))
+        assert locked is not None
+        renewals.append(locked.id)
+        return real(tx, dataset, commit_number)
+
+    monkeypatch.setattr(snapshot, "dataset_as_of", read_while_renewing)
+
+    delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    assert renewals == [delivery_id]
 
 
 # -- an owner that has ended looks nothing up -------------------------------------------------------

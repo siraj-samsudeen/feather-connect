@@ -285,18 +285,32 @@ class PinnedLookups:
         return {key: content[key] for key in keys if key in content}
 
     def _read(self, dataset: str) -> snapshot.Content:
-        """The dataset's whole content at the owner's pinned commit, pinned at this first lookup; raises as `records`."""
+        """The dataset's whole content at the owner's pinned commit, pinned at this first lookup; raises as `records`.
+
+        The pin is taken in a short transaction of its own, which holds the delivery's row shared,
+        and the content read in another once it commits: the snapshot pin keeps that state
+        readable, and the attempt's lease renewal, which locks the row, never waits for the read.
+        """
         with self._store.transaction(self._context) as tx:
-            if (why := _ended(tx, self._owner)) is not None:
-                raise LookupFailedError(f"no lookup of {dataset}: {why}")
-            found = tx.fetch_one(_Id, _DATASET_NAMED, {"name": f"{self._package}.{dataset}"})
-            if found is None:
-                raise LookupFailedError(f"no dataset {dataset} to look up")
-            looked_up = dataset_of(tx, found.id)
+            looked_up, commit = self._pinned_commit(tx, dataset)
+        with self._store.transaction(self._context) as tx:
             try:
-                return snapshot.dataset_as_of(tx, looked_up, self._commit(tx, looked_up, dataset))
+                return snapshot.dataset_as_of(tx, looked_up, commit)
             except snapshot.SnapshotError as err:
                 raise LookupFailedError(f"{dataset} cannot be looked up as pinned: {err}") from None
+
+    def _pinned_commit(self, tx: Transaction, dataset: str) -> tuple[Dataset, int]:
+        """The looked-up dataset and the commit the owner's lookups of it read, pinned now when not yet.
+
+        Raises `LookupFailedError` for an owner that has ended and a dataset the package has none of.
+        """
+        if (why := _ended(tx, self._owner)) is not None:
+            raise LookupFailedError(f"no lookup of {dataset}: {why}")
+        found = tx.fetch_one(_Id, _DATASET_NAMED, {"name": f"{self._package}.{dataset}"})
+        if found is None:
+            raise LookupFailedError(f"no dataset {dataset} to look up")
+        looked_up = dataset_of(tx, found.id)
+        return looked_up, self._commit(tx, looked_up, dataset)
 
     def _commit(self, tx: Transaction, dataset: Dataset, name: str) -> int:
         """The commit the owner's lookups of the dataset read: its pin's, else the dataset's last, pinned now and logged.
