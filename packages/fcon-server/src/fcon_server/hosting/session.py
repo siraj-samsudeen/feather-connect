@@ -504,6 +504,8 @@ def _checked_skipped(keys: set[str], answered: set[str], skipped: list[str]) -> 
     """Refuses a block's answer unless each source key has a piece or is listed as skipped by the route's transforms, not both.
 
     Raises `ProtocolError` naming the first key that breaks it, and for a skipped key the block does not have.
+    It catches a host that leaves source keys neither answered nor skipped; what the host says its
+    transforms skipped is taken as said, since no check can make a hostile host run them.
     """
     for key in skipped:
         if key not in keys:
@@ -520,7 +522,8 @@ def _checked_outcomes(
     """The host's outcomes and the pieces it sent, when each piece is of a source key the block holds, answered once.
 
     Every source key has a piece, or the host lists it as one the route's transforms skipped
-    (`_checked_skipped`), so a change is never marked sent unanswered. Destination ids,
+    (`_checked_skipped`): this catches a host that leaves keys neither answered nor skipped; it
+    cannot make a hostile host run the transforms. Destination ids,
     reasons, keys and records are masked again (package code could bypass the host's masking),
     texts cut. Raises `ProtocolError` otherwise, and for a body that does not decode.
     """
