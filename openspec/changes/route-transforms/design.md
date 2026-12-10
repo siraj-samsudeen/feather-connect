@@ -88,12 +88,14 @@ one row in a new `fcon.lookup_pin` (tenant, delivery or read, looked-up dataset,
 the `snapshot_pin` that keeps that state readable), written with `ON CONFLICT DO NOTHING` on
 (tenant, owner, dataset) and read back, so concurrent and later attempts get the same number. The
 supervisor answers lookups with `snapshot.record_as_of` at that number, batched per block. A
-retry, or an operator's retry, finds the pin; a replay copies the pins of the delivery it replays
-when it is made (#49 point 5: "retries and replays see the same state"), keeping their snapshot
-pins. A read's
-pins are recorded on the version it seals (#49 round 1: "a version records the commit numbers of
-what its dataset transforms looked up"). The snapshot pin is removed when the delivery ends applied,
-skipped, superseded or reversed, and when the version is sealed.
+retry, or an operator's retry, finds the pin; a replay copies the commit numbers of the delivery it
+replays when it is made (#49 point 5: "retries and replays see the same state") and takes fresh
+snapshot pins at them, since the replayed delivery's own were let go when it ended; if compaction
+removed that state meanwhile, the lookup fails saying so. A read's pins are kept under the read,
+whose sealed versions carry its id, so a read that seals several slices pins each dataset once
+(#49 round 1: "a version records the commit numbers of what its dataset transforms looked up").
+The snapshot pin is let go when the delivery ends applied, skipped, superseded, reversed or lost,
+and when the read is sealed; the row stays, saying what was looked up.
 
 *Rejected:* pinning every dataset of the tenant when the delivery is made: it pins datasets no
 transform reads, and blocks compaction for all of them. Also rejected: a declared list of lookups
@@ -141,8 +143,8 @@ the built catalog already records what was shipped.
 
 ## Migration Plan
 
-One expand-only migration: `fcon.lookup_pin`, indexed on (tenant, delivery), (tenant, version) and
-(tenant, dataset). Nothing existing changes; the previous release ignores the table. A package
+One expand-only migration: `fcon.lookup_pin`, indexed on (tenant, delivery), (tenant, read),
+(tenant, dataset) and (tenant, snapshot pin). Nothing existing changes; the previous release ignores the table. A package
 without route transforms behaves as today, so there is no flag: undoing the release leaves only an
 unused table.
 
