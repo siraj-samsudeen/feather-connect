@@ -273,7 +273,12 @@ class Route:
         return self.name or ""
 
     def transform(self, function: Transform) -> Transform:
-        """Attaches a route transform: `fn(change, ctx)` returns a change, a list of changes (not for a delete), or `Skip`."""
+        """Attaches a route transform: `fn(change, ctx)` returns a change, a list of changes (not for a delete), or `Skip`.
+
+        It should not read the clock or random values: a retry runs it again on the same block
+        and must make the same pieces. Data it needs from another dataset comes through
+        `ctx.lookup`, which a retry answers as the first attempt saw it.
+        """
         self.transforms.append(function)
         return function
 
@@ -281,7 +286,8 @@ class Route:
         """Attaches a route table transform: `fn(table, ctx)` gets a block's upserts as an Arrow table and returns one.
 
         It runs after the route's record transforms; the n-th row of a key is that key's piece n,
-        and deletes never reach it (`fcon_sdk.core.table_transforms`).
+        and deletes never reach it (`fcon_sdk.core.table_transforms`). Like a record transform, it
+        should not read the clock or random values: a retry must make the same pieces.
         """
         self.table_transforms.append(function)
         return function
