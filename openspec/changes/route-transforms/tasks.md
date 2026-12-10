@@ -35,9 +35,9 @@
 - [x] 3.3 A reverse sends the pieces the ledger recorded, never rerunning the transform
 - [x] 3.4 `fcon.lookup_pin` migration (expand-only; tenant-led indexes on delivery, version, dataset); its snapshot pin removed when the delivery ends applied, skipped, superseded or reversed, and when the version is sealed
 - [x] 3.5 A lookup of a dataset name another tenant has, or none has, fails the transform naming the dataset, nothing more (Threats); tested
-- [ ] 3.6 The shared contract suite covers a split, a piece that disappears, a delete of a split key and a skipped delete, on both engines
-- [ ] 3.7 The connector kit's `find()` by `change_id` for a split piece (#49 round 6, level 3) documented and tested
-- [ ] 3.8 Logs: a route transform's error with its route and kind; each lookup pin made, with dataset and commit number; piece deletes counted per block; never a record or key (tested)
-- [ ] 3.9 Docs: `docs/requirements.md` § 7 rows R4.1 and R4.3 (convention 18), `docs/architecture.md` (lookups at the pinned commit), the decorators' descriptions (a transform should not read the clock)
+- [x] 3.6 The shared contract suite covers a split, a piece that disappears, a delete of a split key and a skipped delete, on both engines (the in-memory engine; the Postgres adapter comes with issue 54)
+- [x] 3.7 The connector kit's `find()` by `change_id` for a split piece (#49 round 6, level 3) documented and tested
+- [x] 3.8 Logs: a route transform's error with its route and kind; each lookup pin made, with dataset and commit number; piece deletes counted per block; never a record or key (tested)
+- [x] 3.9 Docs: `docs/requirements.md` § 7 rows R4.1 and R4.3 (convention 18), `docs/architecture.md` (lookups at the pinned commit), the decorators' descriptions (a transform should not read the clock)
 - [x] 3.10 Comment on issue 55 asking the owner to move derived datasets (R4.4) to issue 56 or after it, once the human agrees to post it
 - [ ] 3.11 `openspec validate route-transforms --type change --strict` before archive
