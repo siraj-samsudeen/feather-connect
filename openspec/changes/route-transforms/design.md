@@ -48,8 +48,10 @@ dataset (#49, level 3); showing the pins on the dashboard (issue 86 may read the
 
 The supervisor sends the block's stored changes, one per source key; the host runs the route's
 transforms, then `find`/`write`, and answers with the outcomes **and the pieces it sent** (change
-id, op, key, record), so the ledger keeps the exact payload per piece as it does today. Block keys
-stay stable (#49 round 3): a block's pieces stay in that block.
+id, op, key, record), so the ledger keeps the exact payload per piece as it does today, and the
+source keys its transforms skipped: the supervisor refuses an answer that leaves a source key
+neither answered nor skipped. Block keys stay stable (#49 round 3): a block's pieces stay in that
+block.
 
 *Rejected:* a separate "transform" frame whose result the supervisor records before asking for the
 write. It costs a round trip per block and gains nothing: a retry reruns the transform anyway, on
@@ -95,7 +97,9 @@ removed that state meanwhile, the lookup fails saying so. A read's pins are kept
 whose sealed versions carry its id, so a read that seals several slices pins each dataset once
 (#49 round 1: "a version records the commit numbers of what its dataset transforms looked up").
 The snapshot pin is let go when the delivery ends applied, skipped, superseded, reversed or lost,
-and when the read is sealed; the row stays, saying what was looked up.
+and when the read is sealed or cleaned up (a retry of the read pins the same commit again); the
+row stays, saying what was looked up. A delivery that has ended, or a read sealed, looks nothing
+up. An attempt reads a looked-up dataset's content once, at its first lookup.
 
 *Rejected:* pinning every dataset of the tenant when the delivery is made: it pins datasets no
 transform reads, and blocks compaction for all of them. Also rejected: a declared list of lookups

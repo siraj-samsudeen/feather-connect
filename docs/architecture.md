@@ -142,8 +142,11 @@ only, and answers with its records as of a commit pinned at the delivery's (or t
 lookup of that dataset: one `fcon.lookup_pin` row, written once, with a snapshot pin that keeps
 that state from compaction. A retry finds the pin and sees the same state; a replay copies the
 pins of the delivery it replays. The snapshot pin is let go when the delivery ends or the read is
-sealed; the row stays, saying what was looked up. The in-memory engine answers lookups from the
-state the other datasets had when the run started.
+sealed or cleaned up (a retried read pins the same commit again); the row stays, saying what was
+looked up, and an owner that has ended looks nothing up. An attempt reads each looked-up dataset
+once, at its first lookup. The host answers a block with each piece's outcome and the source keys
+its transforms skipped; a key with neither breaks the protocol. The in-memory engine answers
+lookups from the state the other datasets had when the run started.
 
 ## Workers
 
