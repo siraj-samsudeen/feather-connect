@@ -39,7 +39,7 @@ from fcon_sdk.changes import (
     SourceChange,
 )
 from fcon_sdk.contract import check_contract
-from fcon_sdk.core.route_pieces import RouteShaping, shaped_block
+from fcon_sdk.core.route_pieces import RouteShaping, shaped_block, skipped_keys
 from fcon_sdk.core.sending import outcomes_of
 from fcon_sdk.core.shape import invalid_reasons
 from fcon_sdk.declarations import Dataset, Route
@@ -317,7 +317,8 @@ def _run_deliver(task: DeliverTask, body: bytes, wire: Wire) -> tuple[str, bytes
 
     The block's source changes go through the route's transforms first (`shaped_block`); a
     reverse sends the pieces the ledger recorded as they come, never transformed again. The
-    outcomes answer each piece sent, beside the piece itself. Raises `ProtocolError` for a body
+    outcomes answer each piece sent, beside the piece itself, then name the source keys the
+    transforms skipped (`skipped_keys`). Raises `ProtocolError` for a body
     the hub never sends, and `MemoryError`.
     """
     changes = tuple(decode_changes(body))
@@ -332,7 +333,8 @@ def _run_deliver(task: DeliverTask, body: bytes, wire: Wire) -> tuple[str, bytes
     except Exception as err:  # noqa: BLE001  # every error of the package's classed, as `_ended` says
         return "end", b"", _ended(err, "the destination asked to try again")
     pieces = _masked_pieces(wire.redactor, sent.changes)
-    return "outcomes", encode_outcomes(pieces, _masked_outcomes(wire.redactor, outcomes)), {}
+    skipped = skipped_keys(block, sent)  # keys the supervisor sent: echoed as they came, to be matched
+    return "outcomes", encode_outcomes(pieces, _masked_outcomes(wire.redactor, outcomes), skipped), {}
 
 
 def _run(frame: Frame, wire: Wire) -> tuple[str, bytes, dict[str, object]] | None:

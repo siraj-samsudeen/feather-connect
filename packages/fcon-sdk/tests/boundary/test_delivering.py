@@ -17,6 +17,7 @@ import pyarrow as pa
 import pytest
 
 from fcon_sdk.boundary.delivering import (
+    BlockAnswer,
     CrossingOutcome,
     decode_changes,
     decode_outcomes,
@@ -113,6 +114,7 @@ def outcome_columns(**changed: Any) -> dict[str, Any]:
         "op": pa.array(["upsert"], pa.string()),
         "key": pa.array(["1"], pa.string()),
         "record": pa.array(['{"order_id": 1}'], pa.string()),
+        "skipped_key": pa.array([None], pa.string()),
     }
     return columns | changed
 
@@ -124,7 +126,7 @@ class TestOutcomesCrossing:
     def test_each_piece_crosses_with_its_outcome(self) -> None:
         outcomes = Outcomes({"1001#1": Outcome("applied", dest_id="W-1"), "1002": Outcome("refused", reason="gone")})
 
-        assert decode_outcomes(encode_outcomes([LINE, DELETE], outcomes)) == [
+        assert decode_outcomes(encode_outcomes([LINE, DELETE], outcomes)).outcomes == [
             CrossingOutcome(
                 "1001#1", "applied", "W-1", None, "upsert", "1001-2", {"sku": "A-7", "at": "2026-10-18 00:00:00+00:00"}
             ),
@@ -132,7 +134,16 @@ class TestOutcomesCrossing:
         ]
 
     def test_no_outcomes_read_back_as_none(self) -> None:
-        assert decode_outcomes(encode_outcomes([], Outcomes())) == []
+        assert decode_outcomes(encode_outcomes([], Outcomes())) == BlockAnswer([], [])
+
+    def test_a_source_key_the_transforms_skipped_crosses_beside_the_pieces(self) -> None:
+        outcomes = Outcomes({"1001#1": Outcome("applied", dest_id="W-1")})
+
+        assert decode_outcomes(encode_outcomes([LINE], outcomes, skipped=["1003"])).skipped == ["1003"]
+
+    def test_a_skipped_key_crossing_with_a_piece_is_refused(self) -> None:
+        with pytest.raises(ProtocolError, match="a skipped key crossed with a piece"):
+            decode_outcomes(arrow_stream(pa.table(outcome_columns(skipped_key=pa.array(["1"], pa.string())))))
 
     def test_a_column_no_host_writes_is_refused(self) -> None:
         with pytest.raises(ProtocolError, match="the outcomes' column answer is not one a host writes"):

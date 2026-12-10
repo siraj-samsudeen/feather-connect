@@ -11,7 +11,8 @@ into the engine's finish, retry, fail or cancel.
 
 A deliver task's block (engine-tasks, decision 7) goes in one `deliver` frame with its changes
 as Arrow; the host runs the route's transforms, whose lookups are answered as a read's are, and
-answers with the destination's outcome of each piece it sent beside the piece, which `run_deliver` checks against the block's source keys and the
+answers with the destination's outcome of each piece it sent beside the piece, and the source
+keys its transforms skipped, which `run_deliver` checks against the block's source keys and the
 statuses (a host could lie), or with an `end`. The deliver task
 (`fcon_server.worker.deliveries`) records each block's answers through the ledger.
 """
@@ -499,19 +500,35 @@ class DeliverEnding:
     crash: Crash | None = None
 
 
+def _checked_skipped(keys: set[str], answered: set[str], skipped: list[str]) -> None:
+    """Refuses a block's answer unless each source key has a piece or is listed as skipped by the route's transforms, not both.
+
+    Raises `ProtocolError` naming the first key that breaks it, and for a skipped key the block does not have.
+    """
+    for key in skipped:
+        if key not in keys:
+            raise ProtocolError(f"the skipped key {key} is not one the block has")
+        if key in answered:
+            raise ProtocolError(f"the source key {key} was answered and skipped")
+    if unanswered := sorted(keys - answered - set(skipped)):
+        raise ProtocolError(f"the source key {unanswered[0]} was neither answered nor skipped")
+
+
 def _checked_outcomes(
     block: ChangeBlock, body: bytes, cap: int, redactor: Redactor
 ) -> tuple[Outcomes, tuple[SentPiece, ...]]:
     """The host's outcomes and the pieces it sent, when each piece is of a source key the block holds, answered once.
 
-    A source change the route's transforms left out has no piece. Destination ids, reasons, keys
-    and records are masked again (package code could bypass the host's masking), texts cut.
-    Raises `ProtocolError` otherwise, and for a body that does not decode.
+    Every source key has a piece, or the host lists it as one the route's transforms skipped
+    (`_checked_skipped`), so a change is never marked sent unanswered. Destination ids,
+    reasons, keys and records are masked again (package code could bypass the host's masking),
+    texts cut. Raises `ProtocolError` otherwise, and for a body that does not decode.
     """
     keys = {change.key for change in block.changes}
     answered = Outcomes()
     pieces: list[SentPiece] = []
-    for each in decode_outcomes(body, DECODED_PER_BODY * cap):
+    answer = decode_outcomes(body, DECODED_PER_BODY * cap)
+    for each in answer.outcomes:
         if key_of(each.change_id) not in keys:
             raise ProtocolError(f"the piece {each.change_id} is of a key the block does not have")
         if each.change_id in answered:
@@ -525,6 +542,7 @@ def _checked_outcomes(
         )
         record = None if each.record is None else masked(redactor, each.record)
         pieces.append(SentPiece(each.change_id, each.op, _storable(redactor.text(each.key)), record))
+    _checked_skipped(keys, {key_of(piece.change_id) for piece in pieces}, answer.skipped)
     return answered, tuple(pieces)
 
 

@@ -590,6 +590,14 @@ def rounded(table, ctx):
     return table.append_column("rounded", pa.array([True] * table.num_rows))
 """
 
+SKIPS_TWO = """
+route = flow.route("warehouse")
+
+@route.transform
+def without_two(change, ctx):
+    return fc.Skip if change.key == "2" else change
+"""
+
 FAILING_TRANSFORM = """
 route = flow.route("warehouse")
 
@@ -620,7 +628,12 @@ def deliver_task(module: str, changes: list[Change] = CHANGES, **changed: object
 
 def answered(frames: list[Frame]) -> list[CrossingOutcome]:
     (outcomes,) = [frame for frame in frames if frame.type == "outcomes"]
-    return decode_outcomes(outcomes.body)
+    return decode_outcomes(outcomes.body).outcomes
+
+
+def skipped(frames: list[Frame]) -> list[str]:
+    (outcomes,) = [frame for frame in frames if frame.type == "outcomes"]
+    return decode_outcomes(outcomes.body).skipped
 
 
 class TestADelivery:
@@ -666,6 +679,9 @@ class TestADelivery:
         outcomes = answered(host(deliver_task(package(WAREHOUSE + SPLIT_PER_LINE))))
 
         assert outcomes[1].record == {"order_id": 1, "line": 2, "note": "for ****"}
+
+    def test_a_source_key_the_route_transforms_skipped_is_answered_as_skipped(self, package: WritePackage) -> None:
+        assert skipped(host(deliver_task(package(WAREHOUSE + SKIPS_TWO)))) == ["2"]
 
     def test_a_route_table_transform_shapes_the_upserts_by_the_datasets_key(self, package: WritePackage) -> None:
         outcomes = answered(host(deliver_task(package(WAREHOUSE + ROUNDED))))

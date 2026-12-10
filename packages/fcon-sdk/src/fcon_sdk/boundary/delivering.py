@@ -6,9 +6,10 @@ The changes are one Arrow IPC stream: each change's fields as columns, in the en
 (the destination's ids of the key's pieces, JSON text) and `_fcon_maybe_sent`. The outcomes are
 an Arrow IPC stream of one row per piece the host sent after the route's transforms
 (route-transforms decision 1): its `change_id`, `status`, `dest_id` and `reason`, and the
-piece's `op`, `key` and `record` (JSON text), so the ledger keeps the exact payload. Both are
-validated fully when read, as a crossing block is (`blocks`); whether the outcomes answer the
-block is the supervisor's check.
+piece's `op`, `key` and `record` (JSON text), so the ledger keeps the exact payload; then one
+row per source key the route's transforms skipped (no piece), naming it in `skipped_key`, every
+other column null. Both are validated fully when read, as a crossing block is (`blocks`);
+whether the outcomes answer the block is the supervisor's check.
 """
 
 # pyarrow ships no type information, so pyright cannot follow its calls; the tests check every way in and out.
@@ -50,7 +51,9 @@ _OUTCOME_COLUMNS = {
     "op": pa.string(),
     "key": pa.string(),
     "record": pa.string(),  # JSON text, null for none
+    "skipped_key": pa.string(),  # a source key the transforms skipped, on a row of its own
 }
+_PIECE_COLUMNS = ("change_id", "status", "dest_id", "reason", "op", "key", "record")
 
 
 def encode_changes(changes: Sequence[Change]) -> bytes:
@@ -156,12 +159,12 @@ class CrossingOutcome:
     record: Mapping[str, object] | None = None
 
 
-def encode_outcomes(pieces: Sequence[Change], outcomes: Mapping[str, Outcome]) -> bytes:
-    """The pieces sent, each with its outcome from `outcomes` (by change id), as one Arrow IPC stream.
+def encode_outcomes(pieces: Sequence[Change], outcomes: Mapping[str, Outcome], skipped: Sequence[str] = ()) -> bytes:
+    """The pieces sent, each with its outcome from `outcomes` (by change id), then the `skipped` source keys, as one Arrow IPC stream.
 
     A record crosses as JSON text, a value JSON has no type for as its text.
     """
-    rows = [
+    rows: list[tuple[str | None, ...]] = [
         (
             piece.change_id,
             outcomes[piece.change_id].status,
@@ -170,9 +173,11 @@ def encode_outcomes(pieces: Sequence[Change], outcomes: Mapping[str, Outcome]) -
             piece.op,
             piece.key,
             None if piece.record is None else json.dumps(piece.record, default=str, sort_keys=True),
+            None,
         )
         for piece in pieces
     ]
+    rows += [(None,) * len(_PIECE_COLUMNS) + (key,) for key in skipped]
     fields = [pa.field(name, kind) for name, kind in _OUTCOME_COLUMNS.items()]
     arrays = [pa.array([row[at] for row in rows], kind) for at, kind in enumerate(_OUTCOME_COLUMNS.values())]
     return arrow_stream(fields, arrays)
@@ -191,6 +196,14 @@ def _piece_record(text: str | None) -> dict[str, object] | None:
     return cast(dict[str, object], record)
 
 
+@dataclass(frozen=True)
+class BlockAnswer:
+    """A host's answer to a block: each piece sent with its outcome, and the source keys its transforms skipped."""
+
+    outcomes: list[CrossingOutcome]
+    skipped: list[str]
+
+
 def _outcome(row: Mapping[str, Any]) -> CrossingOutcome:
     """The outcome a row holds; raises `ProtocolError` for one without its piece or status, or a piece no host sends."""
     for name in ("change_id", "status", "op", "key"):
@@ -204,14 +217,22 @@ def _outcome(row: Mapping[str, Any]) -> CrossingOutcome:
     )
 
 
-def decode_outcomes(data: bytes, cap: int = DECODED_CAP) -> list[CrossingOutcome]:
-    """The outcomes of a block with the pieces sent, as the host sent them (a stream even for none).
+def decode_outcomes(data: bytes, cap: int = DECODED_CAP) -> BlockAnswer:
+    """The outcomes of a block with the pieces sent, and the source keys skipped, as the host sent them (a stream even for none).
 
     Raises `ProtocolError` for a body that is not Arrow IPC, has a column other than the
-    outcomes', lacks one, holds more than `cap` bytes once read, or an outcome without its piece
-    or status, or a piece no host sends.
+    outcomes', lacks one, holds more than `cap` bytes once read, an outcome without its piece
+    or status, a piece no host sends, or a skipped key on a row with a piece.
     """
     table = read_table(data, cap, _OUTCOME_COLUMNS)
     if other := [name for name in table.schema.names if name not in _OUTCOME_COLUMNS]:
         raise ProtocolError(f"the outcomes' column {other[0]} is not one a host writes")
-    return [_outcome(row) for row in rows_of(table)]
+    answer = BlockAnswer([], [])
+    for row in rows_of(table):
+        if row["skipped_key"] is None:
+            answer.outcomes.append(_outcome(row))
+        elif any(row[name] is not None for name in _PIECE_COLUMNS):
+            raise ProtocolError("a skipped key crossed with a piece")
+        else:
+            answer.skipped.append(row["skipped_key"])
+    return answer

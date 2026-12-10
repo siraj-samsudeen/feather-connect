@@ -9,7 +9,8 @@ skips every stored piece, a change becomes one delete per stored piece, and a li
 a delete cannot be split. A route's table transforms run between the record transforms and the
 numbering, on the whole block (`block_pieces`, `core.table_transforms`); `shaped_block` gives a
 block of the pieces and logs a transform's error; `block_pieces` logs a block's count of piece
-deletes. The in-memory engine and the package host and
+deletes; `skipped_keys` names the source keys left with no piece, which a host answers beside
+the pieces' outcomes. The in-memory engine and the package host and
 `fcon data deliver` all call these (design decisions 1 to 3), so the two cannot drift. Never sends
 anything itself.
 """
@@ -19,7 +20,7 @@ from dataclasses import dataclass, replace
 
 from fcon_sdk.changes import Change, ChangeBlock
 from fcon_sdk.connectors import Context
-from fcon_sdk.core.keys import change_id, idem_key
+from fcon_sdk.core.keys import change_id, idem_key, key_of
 from fcon_sdk.core.pieces import piece_deletes
 from fcon_sdk.core.table_transforms import table_transformed
 from fcon_sdk.declarations import Transform
@@ -134,3 +135,13 @@ def shaped_block(block: ChangeBlock, shaping: RouteShaping, ctx: Context) -> Cha
         ctx.log.warning("a route transform failed with %s", type(err).__name__)
         raise
     return replace(block, changes=tuple(pieces))
+
+
+def skipped_keys(block: ChangeBlock, sent: ChangeBlock) -> list[str]:
+    """The source keys of `block` that `sent`, the pieces its transforms made, has no piece of: the keys they skipped.
+
+    A host lists them beside the pieces' outcomes, so the supervisor can tell a change skipped
+    from one a host left unanswered.
+    """
+    answered = {key_of(piece.change_id) for piece in sent.changes}
+    return [change.key for change in block.changes if change.key not in answered]

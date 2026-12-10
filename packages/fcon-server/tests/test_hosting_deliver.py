@@ -194,11 +194,13 @@ class TestARealHost:
         assert (ending.outcome, ending.crash.kind, ending.crash.caused_by_task) == ("crashed", "time_limit", True)
 
 
-def outcomes(*answers: CrossingOutcome) -> tuple[dict[str, object], bytes]:
-    """An `outcomes` frame of these answers, written as a host would, whatever they say, the same change twice too."""
+def outcomes(*answers: CrossingOutcome, skipped: tuple[str, ...] = ()) -> tuple[dict[str, object], bytes]:
+    """An `outcomes` frame of these answers and skipped source keys, written as a host would, whatever they say."""
     names = ("change_id", "status", "dest_id", "reason", "op", "key")
-    columns = {name: [getattr(each, name) for each in answers] for name in names}
+    columns: dict[str, list[str | None]] = {name: [getattr(each, name) for each in answers] for name in names}
     columns["record"] = [None if each.record is None else json.dumps(each.record) for each in answers]
+    columns = {name: values + [None] * len(skipped) for name, values in columns.items()}
+    columns["skipped_key"] = [None] * len(answers) + list(skipped)
     fields = [pa.field(name, pa.string()) for name in columns]
     return {"type": "outcomes"}, arrow_stream(fields, [pa.array(values, pa.string()) for values in columns.values()])
 
@@ -207,6 +209,10 @@ BOTH = (
     CrossingOutcome("1#0", "applied", key="1", record={"order_id": 1}),
     CrossingOutcome("2#0", "already_current", op="delete", key="2"),
 )
+
+
+SKIPPED_NINE = "9"  # a source key, listed as skipped, of a change the block does not have
+SKIPPED_ONE = "1"
 
 
 class TestAHostThatBreaksTheRules:
@@ -241,13 +247,17 @@ class TestAHostThatBreaksTheRules:
                 (CrossingOutcome("1#0", "applied", key="1"), CrossingOutcome("2#0", "lost", key="2")),
                 "a piece cannot be lost",
             ),
+            ((BOTH[0],), "the source key 2 was neither answered nor skipped"),
+            ((*BOTH, SKIPPED_NINE), "the skipped key 9 is not one the block has"),
+            ((*BOTH, SKIPPED_ONE), "the source key 1 was answered and skipped"),
         ],
-        ids=["unknown-key", "twice", "status"],
+        ids=["unknown-key", "twice", "status", "unanswered", "skipped-unknown", "answered-and-skipped"],
     )
     def test_outcomes_that_do_not_answer_the_block_break_the_protocol(
-        self, claimed: ClaimedTask, package: Package, answers: tuple[CrossingOutcome, ...], reason: str
+        self, claimed: ClaimedTask, package: Package, answers: tuple[CrossingOutcome | str, ...], reason: str
     ) -> None:
-        host = ScriptedHost(outcomes(*answers))
+        pieces = tuple(each for each in answers if isinstance(each, CrossingOutcome))
+        host = ScriptedHost(outcomes(*pieces, skipped=tuple(each for each in answers if isinstance(each, str))))
 
         ending = run_deliver(host, claimed, package.request(), BLOCK)
 
@@ -290,12 +300,12 @@ class TestAHostThatBreaksTheRules:
     def test_a_pieces_key_and_record_are_masked_again(self, claimed: ClaimedTask, package: Package) -> None:
         sent = CrossingOutcome("1#0", "applied", key=f"1 {TOKEN}", record={"note": f"for {TOKEN}"})
 
-        ending = run_deliver(ScriptedHost(outcomes(sent)), claimed, package.request(), BLOCK)
+        ending = run_deliver(ScriptedHost(outcomes(sent, skipped=("2",))), claimed, package.request(), BLOCK)
 
         assert ending.pieces == (SentPiece("1#0", "upsert", "1 ****", {"note": "for ****"}),)
 
-    def test_a_source_change_the_route_left_out_needs_no_outcome(self, claimed: ClaimedTask, package: Package) -> None:
-        host = ScriptedHost(outcomes(BOTH[0]))
+    def test_a_source_change_the_route_skipped_needs_no_outcome(self, claimed: ClaimedTask, package: Package) -> None:
+        host = ScriptedHost(outcomes(BOTH[0], skipped=("2",)))
 
         ending = run_deliver(host, claimed, package.request(), BLOCK)
 
