@@ -8,7 +8,8 @@ which bypasses the transforms. A delete arrives with the key's last stored conte
 skips every stored piece, a change becomes one delete per stored piece, and a list fails, since
 a delete cannot be split. A route's table transforms run between the record transforms and the
 numbering, on the whole block (`block_pieces`, `core.table_transforms`); `shaped_block` gives a
-block of the pieces and logs a transform's error. The in-memory engine and the package host and
+block of the pieces and logs a transform's error; `block_pieces` logs a block's count of piece
+deletes. The in-memory engine and the package host and
 `fcon data deliver` all call these (design decisions 1 to 3), so the two cannot drift. Never sends
 anything itself.
 """
@@ -103,12 +104,22 @@ def block_pieces(changes: Sequence[Change], shaping: RouteShaping, ctx: Context,
 
     Each change goes through the record transforms, then the block's upserts through the table
     transforms at once, then each change's pieces are numbered with their deletes
-    (`numbered_pieces`). Raises `TypeError`, a programming error that fails the delivery, for
-    what either kind of transform must not return.
+    (`numbered_pieces`). Logs on `ctx.log` how many stored pieces the block's upserts no longer
+    make, when any, by count only. Raises `TypeError`, a programming error that fails the
+    delivery, for what either kind of transform must not return.
     """
     made = [(change, transformed_pieces(change, shaping.transforms, ctx)) for change in changes]
     made = table_transformed(made, shaping.table_transforms, ctx, shaping.key_field)
-    return [piece for change, pieces in made for piece in numbered_pieces(change, pieces, block)]
+    sent: list[Change] = []
+    piece_deletes_made = 0
+    for change, pieces in made:
+        numbered = numbered_pieces(change, pieces, block)
+        if change.op == "upsert":
+            piece_deletes_made += sum(1 for piece in numbered if piece.op == "delete")
+        sent += numbered
+    if piece_deletes_made:
+        ctx.log.info("block %s: %d pieces no longer made, deleted", block, piece_deletes_made)
+    return sent
 
 
 def shaped_block(block: ChangeBlock, shaping: RouteShaping, ctx: Context) -> ChangeBlock:

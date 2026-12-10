@@ -1,5 +1,6 @@
 """The core's route transform rule: what a route sends for one source change (`fcon_sdk.core.route_pieces`; spec route-transforms)."""
 
+import logging
 from collections.abc import Mapping
 from dataclasses import replace
 
@@ -8,7 +9,7 @@ import pytest
 import fcon_sdk as fc
 from fcon_sdk.changes import Op
 from fcon_sdk.core.keys import change_id, idem_key
-from fcon_sdk.core.route_pieces import route_pieces
+from fcon_sdk.core.route_pieces import RouteShaping, block_pieces, route_pieces
 
 BLOCK = "d1:0"
 ITEMS = ("pen", "ink")
@@ -115,3 +116,23 @@ def test_a_delete_of_a_key_never_sent_sends_nothing(ctx: fc.Context):
 
 def test_a_delete_the_transform_skips_skips_every_piece(ctx: fc.Context):
     assert route_pieces(order("delete", STORED), [leave_out], ctx, BLOCK) == []
+
+
+# -- what is logged ---------------------------------------------------------------------------------
+
+
+def test_the_piece_deletes_of_a_block_are_counted_in_one_line(ctx: fc.Context, caplog: pytest.LogCaptureFixture):
+    other = replace(order(stored=STORED), key="1002", change_id="1002#0", dest_ids={"1002#0": "a", "1002#2": "b"})
+    caplog.set_level(logging.INFO, logger="fcon.test")
+
+    block_pieces([order(stored=STORED), other], RouteShaping([], [], "order_id"), ctx, BLOCK)
+
+    assert [record.getMessage() for record in caplog.records] == [f"block {BLOCK}: 2 pieces no longer made, deleted"]
+
+
+def test_a_block_without_piece_deletes_logs_nothing(ctx: fc.Context, caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.INFO, logger="fcon.test")
+
+    block_pieces([order("delete", STORED)], RouteShaping([], [], "order_id"), ctx, BLOCK)
+
+    assert caplog.records == []
