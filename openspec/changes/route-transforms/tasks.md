@@ -25,8 +25,8 @@
 
 ### The check
 
-- [ ] 2.14 project-commands "A changed transform with the same version is named": transform fingerprints in the catalog, the warning in `fcon check` (decision 6) — red → green → commit
-- [ ] 2.15 project-commands "A new transform version silences the warning" — red → green → commit
+- [x] 2.14 project-commands "A changed transform with the same version is named": transform fingerprints in the catalog, the warning in `fcon check` (decision 6) — red → green → commit
+- [x] 2.15 project-commands "A new transform version silences the warning" — red → green → commit
 
 ## 3. What no scenario drives — each arrives with the inner test that needs it
 
