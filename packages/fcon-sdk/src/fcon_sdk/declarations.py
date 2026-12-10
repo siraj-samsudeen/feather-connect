@@ -277,7 +277,8 @@ class Route:
 
         It should not read the clock or random values: a retry runs it again on the same block
         and must make the same pieces. Data it needs from another dataset comes through
-        `ctx.lookup`, which a retry answers as the first attempt saw it.
+        `ctx.lookup`, which a retry answers as the first attempt saw it; `get_many` looks many keys
+        up in one question, where `get` asks one each.
         """
         self.transforms.append(function)
         return function
@@ -287,7 +288,8 @@ class Route:
 
         It runs after the route's record transforms; the n-th row of a key is that key's piece n,
         and deletes never reach it (`fcon_sdk.core.table_transforms`). Like a record transform, it
-        should not read the clock or random values: a retry must make the same pieces.
+        should not read the clock or random values: a retry must make the same pieces. Look the
+        table's keys up at once, with `ctx.lookup(name).get_many(keys)`: one question, not one per row.
         """
         self.table_transforms.append(function)
         return function

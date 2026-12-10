@@ -259,13 +259,19 @@ class LookupFailedError(Exception):
 
 
 class PinnedLookups:
-    """The lookups of one delivery or read, as the supervisor answers them: by name, in the package, as pinned."""
+    """The lookups of one attempt of a delivery or read, as the supervisor answers them: by name, in the package, as pinned.
+
+    Make one per attempt: each looked-up dataset's content at the pinned commit is read once, at
+    its first lookup, and every later lookup of the attempt is answered from it. The content
+    never changes (the commit is pinned), so keeping it costs memory, never freshness.
+    """
 
     def __init__(self, store: Store, context: Context, package: str, owner: Owner) -> None:
         self._store = store
         self._context = context
         self._package = package
         self._owner = owner
+        self._content: dict[str, snapshot.Content] = {}  # each dataset looked up, by its name in the package
 
     def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
         """The records of `keys` the dataset held at the owner's pinned commit, by key; a key it had none of is left out.
@@ -273,6 +279,13 @@ class PinnedLookups:
         Raises `LookupFailedError` for a dataset the package has none of in the tenant, an owner
         that has ended (its pins let go), and a state compaction removed since it was pinned.
         """
+        content = self._content.get(dataset)
+        if content is None:
+            content = self._content[dataset] = self._read(dataset)
+        return {key: content[key] for key in keys if key in content}
+
+    def _read(self, dataset: str) -> snapshot.Content:
+        """The dataset's whole content at the owner's pinned commit, pinned at this first lookup; raises as `records`."""
         with self._store.transaction(self._context) as tx:
             if (why := _ended(tx, self._owner)) is not None:
                 raise LookupFailedError(f"no lookup of {dataset}: {why}")
@@ -281,7 +294,7 @@ class PinnedLookups:
                 raise LookupFailedError(f"no dataset {dataset} to look up")
             looked_up = dataset_of(tx, found.id)
             try:
-                return snapshot.records_as_of(tx, looked_up, keys, self._commit(tx, looked_up, dataset))
+                return snapshot.dataset_as_of(tx, looked_up, self._commit(tx, looked_up, dataset))
             except snapshot.SnapshotError as err:
                 raise LookupFailedError(f"{dataset} cannot be looked up as pinned: {err}") from None
 

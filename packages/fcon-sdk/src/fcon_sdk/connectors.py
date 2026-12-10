@@ -40,6 +40,8 @@ class Lookup(Protocol):
     """Another dataset's records by key, as a transform reads them through `ctx.lookup(name)` (#49 point 5).
 
     The host's lookup asks the supervisor; the in-memory engine's reads the records the test gave the run.
+    `get_many` asks for many keys in one question, where `get` asks one each: a transform that
+    looks up a block's keys should gather them and call `get_many` once.
     """
 
     def get(self, key: str) -> Record | None:

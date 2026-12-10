@@ -237,22 +237,6 @@ def test_a_replay_reads_what_the_delivery_it_replays_looked_up(warehouse: Ledger
     assert snapshot_pins_of(warehouse) == 1
 
 
-# -- an owner that has ended looks nothing up -------------------------------------------------------
-
-
-@pytest.mark.parametrize("looked_up_before", [False, True], ids=["first lookup", "pinned before"])
-def test_a_lookup_by_a_delivery_that_has_ended_fails_taking_no_snapshot_pin(warehouse: Ledger, looked_up_before: bool):
-    delivery_id = warehouse.seal(an_order(1001))
-    if looked_up_before:
-        delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
-    warehouse.apply(delivery_id)
-
-    with pytest.raises(LookupFailedError, match="no lookup of orders: the delivery has ended"):
-        delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
-
-    assert snapshot_pins_of(warehouse) == 0
-
-
 @dataclass(frozen=True)
 class _Slice:
     id: UUID
@@ -270,6 +254,41 @@ def slice_of_day(warehouse: Ledger, day: str) -> UUID:
     )
     assert found is not None
     return found.id
+
+
+# -- one read of a looked-up dataset per attempt ---------------------------------------------------
+
+
+def test_a_later_lookup_of_the_attempt_answers_from_what_its_first_read(warehouse: Ledger):
+    warehouse.read_in(an_order(2002, day="2026-10-19"))
+    looked_up_slice = slice_of_day(warehouse, "2026-10-19")
+    snapshot.compact(warehouse.store, warehouse.tenant, warehouse.dataset, looked_up_slice)
+    delivery_id = warehouse.seal(an_order(1001, day="2026-10-18", amount="10.00"))
+    attempts_lookups = delivery_lookups(warehouse, delivery_id)
+    attempts_lookups.records("orders", ["2002"])
+    warehouse.run(lambda tx: lookups.release(tx, lookups.of_delivery(delivery_id)))
+    warehouse.read_in(an_order(2002, day="2026-10-19", amount="12.00"))
+    snapshot.compact(warehouse.store, warehouse.tenant, warehouse.dataset, looked_up_slice)  # the pinned state is gone
+
+    found = attempts_lookups.records("orders", ["1001"])
+
+    assert amounts(found) == {"1001": "10.00"}
+
+
+# -- an owner that has ended looks nothing up -------------------------------------------------------
+
+
+@pytest.mark.parametrize("looked_up_before", [False, True], ids=["first lookup", "pinned before"])
+def test_a_lookup_by_a_delivery_that_has_ended_fails_taking_no_snapshot_pin(warehouse: Ledger, looked_up_before: bool):
+    delivery_id = warehouse.seal(an_order(1001))
+    if looked_up_before:
+        delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+    warehouse.apply(delivery_id)
+
+    with pytest.raises(LookupFailedError, match="no lookup of orders: the delivery has ended"):
+        delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
+
+    assert snapshot_pins_of(warehouse) == 0
 
 
 def test_a_lookup_of_state_compaction_removed_fails_naming_why(warehouse: Ledger):

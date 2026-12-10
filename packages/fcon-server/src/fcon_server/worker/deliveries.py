@@ -91,7 +91,7 @@ class _Timing:
 
 @dataclass(frozen=True)
 class _Sending:
-    """A deliver task under way: where it runs, its claim, its host, what the host is handed, its started attempt."""
+    """A deliver task under way: where it runs, its claim, its host, what the host is handed, its started attempt and its lookups."""
 
     store: Store
     context: Context
@@ -101,6 +101,7 @@ class _Sending:
     attempt: Started
     timing: _Timing
     package_log: PackageLog  # one per task, so the cap on its package's lines counts across its blocks
+    lookups: PinnedLookups  # one per attempt, so each looked-up dataset is read once
 
     @property
     def claimed(self) -> ClaimedTask:
@@ -236,7 +237,8 @@ def _delivered(  # noqa: PLR0913  # the task, where it runs, its host, what the 
     if isinstance(answer, Started):
         package_log = PackageLog(task.claimed, Redactor(request.secrets.values()))
         request = replace(request, reverse=started_state == "reversing")  # as it started, not as first read
-        return _send(_Sending(store, context, task, host, request, answer, timing, package_log))
+        pinned = PinnedLookups(store, context, request.package, lookups.of_delivery(answer.delivery_id))
+        return _send(_Sending(store, context, task, host, request, answer, timing, package_log, pinned))
     return _wait(store, context, task, answer, timing.jitter)
 
 
@@ -363,11 +365,8 @@ def _send_block(sending_: _Sending, block: sending.BlockToSend) -> DeliverEnding
     if to_send.changes:
         host = sending_.host
         with stopped_past(host, sending_.timing.block_time_limit_s), sending.KeptAlive(store, context, attempt):
-            looked_up = PinnedLookups(
-                store, context, sending_.request.package, lookups.of_delivery(attempt.delivery_id)
-            )
             ending = session.run_deliver(
-                host.process, sending_.claimed, sending_.request, to_send, sending_.package_log, looked_up
+                host.process, sending_.claimed, sending_.request, to_send, sending_.package_log, sending_.lookups
             )
         if ending.crash is not None or sending_.host.process.stopped_for is not None:
             sending_.host.is_spent = True  # it ended, or the session stopped it

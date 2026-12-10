@@ -237,8 +237,9 @@ def work(session: Session, attempt: Started) -> tuple[Delivery, DeliveryState]:
     try:
         with store.transaction(context) as tx:
             blocks = sending.blocks_to_send(tx, attempt)
+        pinned = PinnedLookups(store, context, session.sender.package, lookups.of_delivery(attempt.delivery_id))
         for block in blocks:
-            send_block(session, attempt, block)
+            send_block(session, attempt, block, pinned)
         with store.transaction(context) as tx:
             if delivery.state == "reversing":
                 operating.end_reverse(tx, attempt)
@@ -283,10 +284,11 @@ def _masked_piece(mask: Redactor, piece: Change) -> SentPiece:
     return SentPiece(piece.change_id, piece.op, mask.text(piece.key), record)
 
 
-def send_block(session: Session, attempt: Started, block: sending.BlockToSend) -> None:
+def send_block(session: Session, attempt: Started, block: sending.BlockToSend, pinned: PinnedLookups) -> None:
     """Sends one block: started, children split out, shaped by the route's transforms, sent, each piece's answer kept.
 
     The destination finds or writes the pieces, or reverses them for a delivery being reversed.
+    The transforms look up through `pinned`, the attempt's lookups, which read each dataset once.
     """
     store, context, sender = session.store, session.context, session.sender
     with store.transaction(context) as tx:
@@ -300,7 +302,6 @@ def send_block(session: Session, attempt: Started, block: sending.BlockToSend) -
     if to_send.changes:
         with sending.KeptAlive(store, context, attempt, every=LEASE / 3):
             if not reversing:  # a reverse sends the pieces the ledger recorded, never transformed again
-                pinned = PinnedLookups(store, context, sender.package, lookups.of_delivery(attempt.delivery_id))
                 to_send = shaped_block(to_send, sender.shaping, sender.ctx.looking_up(pinned))
             outcomes = outcomes_of(sender.destination, sender.ctx, to_send, reversing=reversing)
     if reversing:  # a reverse records no block: it is sent whole again when cut short
