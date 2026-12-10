@@ -40,4 +40,4 @@
 - [x] 3.8 Logs: a route transform's error with its route and kind; each lookup pin made, with dataset and commit number; piece deletes counted per block; never a record or key (tested)
 - [x] 3.9 Docs: `docs/requirements.md` § 7 rows R4.1 and R4.3 (convention 18), `docs/architecture.md` (lookups at the pinned commit), the decorators' descriptions (a transform should not read the clock)
 - [x] 3.10 Comment on issue 55 asking the owner to move derived datasets (R4.4) to issue 56 or after it, once the human agrees to post it
-- [ ] 3.11 `openspec validate route-transforms --type change --strict` before archive
+- [x] 3.11 `openspec validate route-transforms --type change --strict` before archive
