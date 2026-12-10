@@ -261,9 +261,10 @@ class LookupFailedError(Exception):
 class PinnedLookups:
     """The lookups of one attempt of a delivery or read, as the supervisor answers them: by name, in the package, as pinned.
 
-    Make one per attempt: each looked-up dataset's content at the pinned commit is read once, at
-    its first lookup, and every later lookup of the attempt is answered from it. The content
-    never changes (the commit is pinned), so keeping it costs memory, never freshness.
+    Make one per attempt: each key's record at the pinned commit is read once, at its first
+    lookup, with the other keys that lookup asks and has not seen; a later lookup of the key in
+    the attempt is answered from it. The state never changes (the commit is pinned, its snapshot
+    pin held until the owner ends), so keeping it costs memory for the keys looked up, never freshness.
     """
 
     def __init__(self, store: Store, context: Context, package: str, owner: Owner) -> None:
@@ -271,7 +272,7 @@ class PinnedLookups:
         self._context = context
         self._package = package
         self._owner = owner
-        self._content: dict[str, snapshot.Content] = {}  # each dataset looked up, by its name in the package
+        self._seen: dict[tuple[str, str], Mapping[str, object] | None] = {}  # by dataset name and key; None: none
 
     def records(self, dataset: str, keys: Sequence[str]) -> Mapping[str, Mapping[str, object]]:
         """The records of `keys` the dataset held at the owner's pinned commit, by key; a key it had none of is left out.
@@ -279,23 +280,23 @@ class PinnedLookups:
         Raises `LookupFailedError` for a dataset the package has none of in the tenant, an owner
         that has ended (its pins let go), and a state compaction removed since it was pinned.
         """
-        content = self._content.get(dataset)
-        if content is None:
-            content = self._content[dataset] = self._read(dataset)
-        return {key: content[key] for key in keys if key in content}
+        if missing := [key for key in dict.fromkeys(keys) if (dataset, key) not in self._seen]:
+            found = self._read(dataset, missing)
+            self._seen |= {(dataset, key): found.get(key) for key in missing}
+        return {key: record for key in keys if (record := self._seen[dataset, key]) is not None}
 
-    def _read(self, dataset: str) -> snapshot.Content:
-        """The dataset's whole content at the owner's pinned commit, pinned at this first lookup; raises as `records`.
+    def _read(self, dataset: str, keys: Sequence[str]) -> snapshot.Content:
+        """The records of `keys` at the owner's pinned commit of the dataset, pinned at its first lookup; raises as `records`.
 
         The pin is taken in a short transaction of its own, which holds the delivery's row shared,
-        and the content read in another once it commits: the snapshot pin keeps that state
+        and the records read in another once it commits: the snapshot pin keeps that state
         readable, and the attempt's lease renewal, which locks the row, never waits for the read.
         """
         with self._store.transaction(self._context) as tx:
             looked_up, commit = self._pinned_commit(tx, dataset)
         with self._store.transaction(self._context) as tx:
             try:
-                return snapshot.dataset_as_of(tx, looked_up, commit)
+                return snapshot.records_as_of(tx, looked_up, keys, commit)
             except snapshot.SnapshotError as err:
                 raise LookupFailedError(f"{dataset} cannot be looked up as pinned: {err}") from None
 

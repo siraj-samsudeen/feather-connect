@@ -12,7 +12,7 @@ read, never the audit log. Sealing writes the versions this reads; the `fcon dat
 --as-of` command calls `record_as_of`.
 """
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 from uuid import UUID
@@ -281,16 +281,18 @@ def record_as_of(store: Store, context: Context, dataset: Dataset, key: str, com
     return None
 
 
-def dataset_as_of(tx: Transaction, dataset: Dataset, commit_number: int) -> Content:
-    """Every record the dataset held at its commit `commit_number`, by key, across its slices.
+def records_as_of(tx: Transaction, dataset: Dataset, keys: Sequence[str], commit_number: int) -> Content:
+    """The records of `keys` the dataset held at its commit `commit_number`, by key; a key it had none of is left out.
 
-    For a transform's lookups, which read it once per attempt (`lookups.PinnedLookups`). Raises
+    For a transform's lookups, the keys an attempt has not looked up yet: only those keys are
+    kept while each slice is read, so memory goes with the keys, not the dataset. Raises
     `SnapshotError` as `slice_as_of` does, for any slice it reads.
     """
     _check_commit(tx, dataset, commit_number)
+    wanted = set(keys)
     found: Content = {}
     for partition in _partitions(tx, dataset):
-        found |= _as_of(tx, dataset, partition, commit_number)
+        found |= _as_of(tx, dataset, partition, commit_number, wanted)
     return found
 
 

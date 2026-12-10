@@ -7,7 +7,7 @@ commit, from the snapshot.
 
 import logging
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -260,7 +260,7 @@ def slice_of_day(warehouse: Ledger, day: str) -> UUID:
 # -- one read of a looked-up dataset per attempt ---------------------------------------------------
 
 
-def test_a_later_lookup_of_the_attempt_answers_from_what_its_first_read(warehouse: Ledger):
+def test_a_key_the_attempt_looked_up_before_is_answered_as_it_was_then(warehouse: Ledger):
     warehouse.read_in(an_order(2002, day="2026-10-19"))
     looked_up_slice = slice_of_day(warehouse, "2026-10-19")
     snapshot.compact(warehouse.store, warehouse.tenant, warehouse.dataset, looked_up_slice)
@@ -271,9 +271,27 @@ def test_a_later_lookup_of_the_attempt_answers_from_what_its_first_read(warehous
     warehouse.read_in(an_order(2002, day="2026-10-19", amount="12.00"))
     snapshot.compact(warehouse.store, warehouse.tenant, warehouse.dataset, looked_up_slice)  # the pinned state is gone
 
-    found = attempts_lookups.records("orders", ["1001"])
+    found = attempts_lookups.records("orders", ["2002"])
 
-    assert amounts(found) == {"1001": "10.00"}
+    assert amounts(found) == {"2002": "10.00"}
+
+
+def test_an_attempt_reads_only_the_keys_it_has_not_looked_up_yet(warehouse: Ledger, monkeypatch: pytest.MonkeyPatch):
+    delivery_id = warehouse.seal(an_order(1001), an_order(2002))
+    real = snapshot.records_as_of
+    asked: list[list[str]] = []
+
+    def counted(tx: Transaction, dataset: Dataset, keys: Sequence[str], commit_number: int) -> snapshot.Content:
+        asked.append(sorted(keys))
+        return real(tx, dataset, keys, commit_number)
+
+    monkeypatch.setattr(snapshot, "records_as_of", counted)
+    attempts_lookups = delivery_lookups(warehouse, delivery_id)
+    attempts_lookups.records("orders", ["2002", "9999"])
+
+    found = attempts_lookups.records("orders", ["2002", "9999", "1001"])
+
+    assert (sorted(found), asked) == (["1001", "2002"], [["2002", "9999"], ["1001"]])
 
 
 @dataclass(frozen=True)
@@ -289,16 +307,18 @@ def test_a_deliverys_row_is_not_locked_while_its_lookup_reads_the_dataset(
     warehouse: Ledger, monkeypatch: pytest.MonkeyPatch
 ):
     delivery_id = warehouse.seal(an_order(1001))
-    real = snapshot.dataset_as_of
+    real = snapshot.records_as_of
     renewals: list[UUID] = []
 
-    def read_while_renewing(tx: Transaction, dataset: Dataset, commit_number: int) -> snapshot.Content:
+    def read_while_renewing(
+        tx: Transaction, dataset: Dataset, keys: Sequence[str], commit_number: int
+    ) -> snapshot.Content:
         locked = warehouse.run(lambda other: other.fetch_one(_Id, _LOCK_NOW, {"id": delivery_id}))
         assert locked is not None
         renewals.append(locked.id)
-        return real(tx, dataset, commit_number)
+        return real(tx, dataset, keys, commit_number)
 
-    monkeypatch.setattr(snapshot, "dataset_as_of", read_while_renewing)
+    monkeypatch.setattr(snapshot, "records_as_of", read_while_renewing)
 
     delivery_lookups(warehouse, delivery_id).records("orders", ["1001"])
 

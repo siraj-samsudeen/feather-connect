@@ -89,7 +89,7 @@ The hub cannot know which datasets a transform will look up without running it. 
 one row in a new `fcon.lookup_pin` (tenant, delivery or read, looked-up dataset, commit number,
 the `snapshot_pin` that keeps that state readable), written with `ON CONFLICT DO NOTHING` on
 (tenant, owner, dataset) and read back, so concurrent and later attempts get the same number. The
-supervisor answers lookups with `snapshot.record_as_of` at that number, batched per block. A
+supervisor answers lookups with `snapshot.records_as_of` at that number, for the keys asked. A
 retry, or an operator's retry, finds the pin; a replay copies the commit numbers of the delivery it
 replays when it is made (#49 point 5: "retries and replays see the same state") and takes fresh
 snapshot pins at them, since the replayed delivery's own were let go when it ended; if compaction
@@ -99,7 +99,10 @@ whose sealed versions carry its id, so a read that seals several slices pins eac
 The snapshot pin is let go when the delivery ends applied, skipped, superseded, reversed or lost,
 and when the read is sealed or cleaned up (a retry of the read pins the same commit again); the
 row stays, saying what was looked up. A delivery that has ended, or a read sealed, looks nothing
-up. An attempt reads a looked-up dataset's content once, at its first lookup.
+up. The cost goes with the keys looked up, not the dataset's size: an attempt reads each key once,
+with the other keys of the same lookup (`get_many` batches them), keeping only those keys while
+it reads each slice, and answers a key asked again from what it read. The pin is taken in a short
+transaction, apart from the read, so the delivery's row is never held while slices are read.
 
 *Rejected:* pinning every dataset of the tenant when the delivery is made: it pins datasets no
 transform reads, and blocks compaction for all of them. Also rejected: a declared list of lookups
