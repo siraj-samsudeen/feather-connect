@@ -6,7 +6,7 @@ name: feather-connect
 
 services:
   db:
-    image: postgres:18
+    image: postgres:19
     environment:
       POSTGRES_USER: feather
       POSTGRES_PASSWORD: feather
